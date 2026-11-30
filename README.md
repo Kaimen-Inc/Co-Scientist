@@ -318,12 +318,8 @@ Cost is estimated via `co_scientist/llm/routing.py`'s `PRICE_TABLE`; unknown mod
 | Tool / function call *(required)* | ✅    | ✅ native OpenAI; on other endpoints it must be supported or the run fails |
 | Extended reasoning          | ✅ `[thinking]` budgets: a token budget on models before 4.6, an effort tier on newer ones | ✅ OpenAI reasoning models use `reasoning_effort`; Gemini uses optional `[llm.gemini]` semantic levels |
 | Prompt-cache breakpoints    | ✅          | ❌ (stripped before sending)                               |
-| Batch API (50%-off ranking) | ❌ not wired: the client in `llm/batch.py` is Anthropic-only and never called | ❌ |
 
-> The Batch API row is designed, not yet wired.
-> `BatchPool` in [`llm/batch.py`](co_scientist/llm/batch.py) is unit-tested but never instantiated by the Supervisor or the Ranking agent.
-> `[ranking] batch_below_decile` and `batch_submit_every_seconds` are not read by any code.
-> Every tournament match runs synchronously, on every provider.
+> There is no Batch API support: every tournament match runs synchronously, on every provider.
 
 > For direct OpenAI and generic OpenAI-compatible endpoints, the reasoning-model check is a name heuristic ([`openai_client.py`](co_scientist/llm/openai_client.py) `_is_reasoning_model`). Model ids that do not match it still work, but do not receive a numeric `[thinking]` budget translated to `reasoning_effort`. The named Gemini provider uses its explicit semantic configuration instead.
 
@@ -453,6 +449,8 @@ Set an absolute path, or one starting with `~`, to put the data anywhere else.
 A setting that no section declares, a value of the wrong type or out of range, and an unknown `[llm] provider`, `[web_search] provider` or `[embeddings] provider` are errors that name the file and the key.
 A misspelled `budjet_usd` therefore stops the run instead of leaving you on the default budget.
 So does a `budget_usd` that is `nan` or not above 0, and a `concurrency` of 0.
+A setting that older default files carried but that no code ever read (for example `[lease] heartbeat_seconds` or the whole `[code_exec]` section) is reported as no longer existing.
+Delete it: it never had an effect.
 
 `[run] budget_tokens` counts the output plus the input that was not served from a cache.
 `anthropic`, `claude_cli` and `codex_cli` report cache reads and writes beside the plain input, so those are left out of the count and priced into `budget_usd` instead.
@@ -601,7 +599,7 @@ scripts/
   smoke_installed_package.py   # checks a built wheel from a clean environment
 reference/      # gitignored; paper source materials (pseudocode, prompts, diagrams)
 data/           # gitignored; runtime artifacts (SQLite, FAISS, transcripts)
-vendor/         # gitignored; a clone of google-deepmind/science-skills (not pinned or checked)
+vendor/         # gitignored; clone of google-deepmind/science-skills
 ```
 
 ## Development

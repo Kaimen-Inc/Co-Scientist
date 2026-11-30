@@ -99,7 +99,6 @@ class StorageCfg(_Section):
 
 class ScienceSkillsCfg(_Section):
     path: str = "./vendor/science-skills"
-    pinned_commit: str = ""
 
 
 class EmbeddingsCfg(_Section):
@@ -120,7 +119,6 @@ class EmbeddingsCfg(_Section):
 
 
 class VectorsCfg(_Section):
-    backend: str = "faiss"
     dedup_cosine_threshold: float = Field(default=0.92, gt=0, le=1)
     cluster_threshold: _NonNegativeFloat = 0.15
     full_recluster_every_matches: PositiveInt = 20
@@ -132,12 +130,9 @@ class RankingCfg(_Section):
     elo_initial: int = 1200
     debate_when_matches_lt: NonNegativeInt = 2
     debate_when_elo_delta_lt: NonNegativeInt = 50
-    # The next two are not read by any code: BatchPool (llm/batch.py) is not wired.
-    batch_below_decile: bool = True
-    batch_submit_every_seconds: int = 1800
+    # The random pull takes whatever p_new and p_close leave.
     p_new: _Fraction = 0.4
     p_close: _Fraction = 0.4
-    p_random: float = 0.2
 
 
 class TerminationCfg(_Section):
@@ -224,9 +219,7 @@ class ThinkingCfg(_Section):
 class ToolLoopCfg(_Section):
     generation_max_iters: PositiveInt = 8
     reflection_max_iters: PositiveInt = 8
-    ranking_max_iters: int = 3
     evolution_max_iters: PositiveInt = 6
-    metareview_max_iters: int = 12
     parallel_cap: PositiveInt = 4
     tool_timeout_seconds: PositiveInt = 30
 
@@ -238,15 +231,10 @@ class RetryCfg(_Section):
     max_attempts_timeout: PositiveInt = 3
     base_ms: NonNegativeInt = 1000
     cap_ms: NonNegativeInt = 60_000
-    per_call_timeout_seconds: int = 120
-    per_call_timeout_thinking_seconds: int = 300
 
 
 class LeaseCfg(_Section):
     default_seconds: PositiveInt = 300
-    reflection_seconds: int = 600
-    metareview_final_seconds: int = 1800
-    heartbeat_seconds: int = 60
     max_attempts: PositiveInt = 3
 
 
@@ -259,12 +247,6 @@ class WebFetchCfg(_Section):
     max_bytes: PositiveInt = 5_000_000
     timeout_seconds: PositiveInt = 30
     user_agent: str = "co-scientist/0.1"
-
-
-class CodeExecCfg(_Section):
-    provider: str = "local"
-    local_cpu_seconds: int = 30
-    local_mem_mb: int = 512
 
 
 class SafetyCfg(_Section):
@@ -285,12 +267,6 @@ class OpenAIProviderCfg(_Section):
     such as `provider = "openrouter"` is used, this only needs to be set
     if you want to override the preset's base_url.
     """
-
-    base_url: str | None = None
-
-
-class AnthropicProviderCfg(_Section):
-    """Anthropic provider settings. `base_url` is rarely used; honored if set."""
 
     base_url: str | None = None
 
@@ -404,9 +380,8 @@ class LLMCfg(_Section):
       every major vendor behind one key, which is what makes per-agent
       multi-vendor routing possible in a single session. Set OPENROUTER_API_KEY
       (or OPENAI_API_KEY). Optional attribution in [llm.openrouter].
-    - "anthropic" — Claude via the official Anthropic SDK. Cache breakpoints,
-      extended thinking, and the Batch API client in `llm/batch.py` (not
-      wired yet: nothing calls it) are only available under this provider.
+    - "anthropic": Claude via the official Anthropic SDK. Cache breakpoints
+      and extended thinking are only available under this provider.
     - "openai" — OpenAI Chat Completions. Extended reasoning is translated
       to `reasoning_effort` for the o-series models; cache breakpoints are
       stripped.
@@ -427,7 +402,6 @@ class LLMCfg(_Section):
 
     provider: str = DEFAULT_PROVIDER
     openai: OpenAIProviderCfg = Field(default_factory=OpenAIProviderCfg)
-    anthropic: AnthropicProviderCfg = Field(default_factory=AnthropicProviderCfg)
     openrouter: OpenRouterProviderCfg = Field(default_factory=OpenRouterProviderCfg)
     gemini: GeminiProviderCfg = Field(default_factory=GeminiProviderCfg)
     claude_cli: ClaudeCliCfg = Field(default_factory=ClaudeCliCfg)
@@ -498,7 +472,6 @@ class Config(_Section):
     lease: LeaseCfg = Field(default_factory=LeaseCfg)
     web_search: WebSearchCfg = Field(default_factory=WebSearchCfg)
     web_fetch: WebFetchCfg = Field(default_factory=WebFetchCfg)
-    code_exec: CodeExecCfg = Field(default_factory=CodeExecCfg)
     safety: SafetyCfg = Field(default_factory=SafetyCfg)
     llm: LLMCfg = Field(default_factory=LLMCfg)
     web_ui: WebUICfg = Field(default_factory=WebUICfg)
@@ -572,15 +545,41 @@ def _read_toml(path: Path, *, required: bool = False) -> dict[str, Any]:
         raise ConfigError(f"{path}: cannot be read: {e.strerror or e}") from e
 
 
+# Settings removed because no code ever read them, as `section.key` or a whole
+# section. A config file copied from an older default still names them, and is told
+# so instead of being offered a similarly named setting that does something else.
+_RETIRED = frozenset({
+    "science_skills.pinned_commit",
+    "vectors.backend",
+    "ranking.batch_below_decile",
+    "ranking.batch_submit_every_seconds",
+    "ranking.p_random",
+    "tool_loop.ranking_max_iters",
+    "tool_loop.metareview_max_iters",
+    "retry.per_call_timeout_seconds",
+    "retry.per_call_timeout_thinking_seconds",
+    "lease.reflection_seconds",
+    "lease.metareview_final_seconds",
+    "lease.heartbeat_seconds",
+    "llm.anthropic",
+    "code_exec",
+})
+
+
 def _problems(error: ValidationError, source: str) -> list[str]:
     """One readable line per problem: where, which key, and what is wrong with it."""
     lines = []
     for err in error.errors():
         loc = err["loc"]
+        dotted = ".".join(map(str, loc))
         message = err["msg"]
         if err["type"] == "extra_forbidden":
-            message = "unknown setting" + _did_you_mean(loc)
-        lines.append(f"{source}: {'.'.join(map(str, loc))}: {message}")
+            message = (
+                "no longer exists (nothing ever read it): delete it"
+                if dotted in _RETIRED
+                else "unknown setting" + _did_you_mean(loc)
+            )
+        lines.append(f"{source}: {dotted}: {message}")
     return lines
 
 
