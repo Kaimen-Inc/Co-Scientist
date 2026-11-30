@@ -117,7 +117,7 @@ class ModelsCfg(BaseModel):
     Values go verbatim to the vendor SDK, or to the CLI's `--model` flag, so
     they must match the family in `[llm] provider`. The defaults are OpenRouter
     ids to match the default provider; every one is in
-    `routing.OPENROUTER_PRICE_TABLE`, so cost estimates and the degrade chain
+    `routing.PRICE_TABLE`, so cost estimates and the degrade chain
     both resolve.
 
     Two tiers is the whole design — a stronger model for the reasoning-heavy

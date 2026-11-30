@@ -162,8 +162,9 @@ def get_provider(
 ) -> LLMProvider:
     """Construct the backend configured in `cfg.llm.provider`.
 
-    Selection is case-insensitive. Unknown values fall back to `anthropic`
-    with a warning so older configs continue to work.
+    Selection is case-insensitive. A blank value selects `DEFAULT_PROVIDER`
+    (currently `openrouter`, see config.py); an unknown value falls back to the
+    same provider with a warning. It does not fall back to `anthropic`.
     """
     from ..logging import get_logger
 

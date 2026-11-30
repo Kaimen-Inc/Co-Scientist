@@ -147,7 +147,7 @@ DEGRADE_CHAINS: tuple[list[str], ...] = (
     ["opus", "sonnet", "haiku"],
     [
         # OpenRouter spells the Haiku tier with a dot; using the dashed form
-        # here would degrade onto an id that misses OPENROUTER_PRICE_TABLE.
+        # here would degrade onto an id that misses PRICE_TABLE.
         "anthropic/claude-opus-4-7",
         "anthropic/claude-sonnet-4-6",
         "anthropic/claude-haiku-4.5",

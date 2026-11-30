@@ -54,3 +54,24 @@ def test_render_ranking_pairwise() -> None:
 def test_render_unknown_template_raises() -> None:
     with pytest.raises(KeyError):
         prompts.render("nonexistent.template")
+
+
+def test_render_missing_variable_renders_blank_instead_of_raising() -> None:
+    """The environment uses ChainableUndefined, so a forgotten variable is "".
+
+    `render`'s docstring used to say it raises. Pinning the real behaviour keeps
+    the docstring honest, and documents the trap it implies: a misspelled
+    variable name yields a prompt with a silently blank section.
+    """
+    # A real template rendered without most of its variables: no error, and the
+    # static text around the blank sections is intact.
+    out = prompts.render("metareview.final", goal="G")
+    assert "Top-ranked hypotheses" in out
+    assert "Undefined" not in out
+
+    # The three ways a template can touch a missing variable, on a throwaway
+    # template so this does not depend on any prompt's wording.
+    probe = prompts._env().from_string(
+        "[{{ a }}][{{ a.b.c }}][{% if a %}yes{% else %}no{% endif %}][{{ a | default('d') }}]"
+    )
+    assert probe.render() == "[][][no][d]"
