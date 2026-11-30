@@ -5,7 +5,7 @@ There are two failure domains in this project and they want opposite backoff:
 **HTTP** (`anthropic_client.py`, `openai_client.py`) — failures arrive as SDK
 exceptions carrying a status code and often a `Retry-After` header. A metered
 API rate-limits per minute, so seconds of backoff suffice. `RetryPolicy` +
-`with_retry` cover this half; 4xx other than 429 never retries.
+`with_retry` cover this half; 4xx other than 408, 409 and 429 never retries.
 
 **Subprocess** (`cli_backend/`) — there is no HTTP client in the request path,
 so failures are classified from exit codes and message text. A subscription
@@ -43,8 +43,13 @@ T = TypeVar("T")
 #
 # - 429: respect Retry-After, exp backoff
 # - 529 (overloaded): respect Retry-After, longer backoff
-# - 5xx, timeouts: standard exp backoff with jitter
-# - 4xx (except 429): never retry — propagate
+# - 5xx, and 409 (a lock timeout on the server): standard exp backoff with jitter
+# - timeouts, and 408 (the server gave up waiting for the request): the same,
+#   counted against `max_attempts_timeout`
+# - other 4xx: never retry, propagate
+#
+# The SDKs retry 408, 409, 429 and 5xx by themselves, but both clients are built
+# with `max_retries=0` so that `[retry]` is the only policy; it has to cover all of them.
 
 
 @dataclass
@@ -114,7 +119,7 @@ async def with_retry(
     *,
     policy: RetryPolicy,
 ) -> T:
-    """Run `fn` with the configured retry policy. Never retries 4xx (except 429)."""
+    """Run `fn` with the configured retry policy. Never retries 4xx (except 408, 409, 429)."""
 
     attempt_429 = 0
     attempt_529 = 0
@@ -146,7 +151,15 @@ async def with_retry(
                     ra if ra is not None else _backoff_ms(policy.base_ms * 2, policy.cap_ms * 2, attempt_529) / 1000
                 )
                 await asyncio.sleep(delay_s)
-            elif status is not None and 500 <= status < 600:
+            elif status == 408:
+                attempt_timeout += 1
+                attempt_total += 1
+                if attempt_timeout >= policy.max_attempts_timeout or attempt_total >= policy.max_attempts_total:
+                    raise RetryExhausted(e, attempt_total) from e
+                await asyncio.sleep(
+                    _backoff_ms(policy.base_ms, policy.cap_ms // 4, attempt_timeout) / 1000
+                )
+            elif status is not None and (500 <= status < 600 or status == 409):
                 attempt_5xx += 1
                 attempt_total += 1
                 if attempt_5xx >= policy.max_attempts_5xx or attempt_total >= policy.max_attempts_total:
@@ -154,7 +167,7 @@ async def with_retry(
                 delay_s = _backoff_ms(policy.base_ms // 2 or 250, policy.cap_ms // 2, attempt_5xx) / 1000
                 await asyncio.sleep(delay_s)
             else:
-                # 4xx other than 429: do not retry
+                # 4xx other than 408, 409 and 429: do not retry
                 raise
 
         except _transport_errors() as e:

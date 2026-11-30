@@ -28,8 +28,12 @@ def _status_error(sdk: ModuleType, status: int, retry_after: str | None = None) 
     response = httpx.Response(status, request=REQUEST, headers=headers)
     if status == 429:
         cls = sdk.RateLimitError
+    elif status == 409:
+        cls = sdk.ConflictError
     elif status >= 500:
         cls = sdk.InternalServerError
+    elif status == 408:
+        cls = sdk.APIStatusError  # the SDKs have no class of their own for 408
     else:
         cls = sdk.BadRequestError
     return cls("boom", response=response, body=None)
@@ -66,8 +70,9 @@ POLICY = RetryPolicy(base_ms=1, cap_ms=2)
 
 
 @SDKS
-@pytest.mark.parametrize("status", [429, 500, 503, 529])
+@pytest.mark.parametrize("status", [408, 409, 429, 500, 503, 529])
 async def test_retryable_statuses_are_retried(sdk, status, sleeps) -> None:
+    """Both SDKs retried 408 and 409 on their own until `max_retries=0` took that away."""
     fn = Flaky(_status_error(sdk, status))
 
     assert await with_retry(fn, policy=POLICY) == "ok"
@@ -107,6 +112,28 @@ async def test_retry_gives_up_after_the_per_class_limit(sdk, sleeps) -> None:
 
     assert fn.calls == 3
     assert caught.value.attempts == 3
+
+
+@SDKS
+async def test_a_request_timeout_status_counts_against_the_timeout_budget(sdk, sleeps) -> None:
+    policy = RetryPolicy(max_attempts_timeout=2, max_attempts_5xx=9, base_ms=1, cap_ms=2)
+    fn = Flaky(*[_status_error(sdk, 408) for _ in range(10)])
+
+    with pytest.raises(RetryExhausted):
+        await with_retry(fn, policy=policy)
+
+    assert fn.calls == 2
+
+
+@SDKS
+async def test_a_conflict_status_counts_against_the_server_error_budget(sdk, sleeps) -> None:
+    policy = RetryPolicy(max_attempts_5xx=2, max_attempts_timeout=9, base_ms=1, cap_ms=2)
+    fn = Flaky(*[_status_error(sdk, 409) for _ in range(10)])
+
+    with pytest.raises(RetryExhausted):
+        await with_retry(fn, policy=policy)
+
+    assert fn.calls == 2
 
 
 @SDKS
