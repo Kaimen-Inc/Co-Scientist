@@ -291,9 +291,7 @@ class EvolutionAgent(BaseAgent):
         self, session_id: str, hypothesis_id: str, payload: dict[str, Any]
     ) -> None:
         store = FaissStore(self.deps.cfg, session_id, dim=payload["dim"])
-        await store.load_or_create()
         offset = await store.add(hypothesis_id, payload["vector"])
-        await store.save()
         await emb_repo.upsert(
             self.deps.db,
             id_=ids.embedding_id(hypothesis_id, payload["model"]),
