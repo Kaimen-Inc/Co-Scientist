@@ -344,20 +344,22 @@ class AgentCliProvider(ABC):
                     cwd=inv.cwd,
                 )
                 try:
-                    if proc.stdin is not None:
-                        proc.stdin.write(inv.stdin.encode("utf-8"))
-                        await proc.stdin.drain()
-                        proc.stdin.close()
-                    await asyncio.wait_for(proc.wait(), timeout=timeout)
+                    # One deadline covers feeding the prompt and waiting for
+                    # exit. A CLI that never reads a large prompt would
+                    # otherwise block `drain()` with no timeout at all.
+                    async with asyncio.timeout(timeout):
+                        await _feed_stdin(proc, inv.stdin)
+                        await proc.wait()
                 except TimeoutError as e:
-                    await self._terminate(proc)
                     raise CliRetryableError(
                         f"{self.backend_name} timed out after {timeout:.0f}s"
                     ) from e
-                except (BrokenPipeError, ConnectionResetError):
-                    # CLI exited before consuming the prompt; its own output
-                    # (below) explains why far better than this exception.
-                    await asyncio.wait_for(proc.wait(), timeout=timeout)
+                finally:
+                    # Timed out, cancelled, or failed some other way: the child
+                    # must not outlive the call. A cancelled call would
+                    # otherwise leave the CLI running and spending quota.
+                    if proc.returncode is None:
+                        await self._terminate(proc)
 
                 out_f.seek(0)
                 err_f.seek(0)
@@ -429,6 +431,24 @@ class AgentCliProvider(ABC):
 
 # --------------------------------------------------------------------------- #
 # module-level helpers (kept out of the class so tests can use them directly)
+
+
+async def _feed_stdin(proc: asyncio.subprocess.Process, text: str) -> None:
+    """Write the prompt and close stdin.
+
+    A CLI that exits before consuming the prompt is not an error here: its own
+    output explains why far better than a broken pipe does.
+    """
+    if proc.stdin is None:
+        return
+    try:
+        proc.stdin.write(text.encode("utf-8"))
+        await proc.stdin.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    finally:
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            proc.stdin.close()
 
 
 def sanitized_env(extra: dict[str, str] | None = None) -> dict[str, str]:
