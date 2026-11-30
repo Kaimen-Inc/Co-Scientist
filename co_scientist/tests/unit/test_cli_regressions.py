@@ -609,6 +609,146 @@ class FakeSupervisor:
             await conn.close()
 
 
+# --------------------------------------------------------------------------- #
+# Numeric options: a value that cannot mean anything is refused, and a zero that
+# can is honoured instead of being read as "not given".
+
+
+def _spy_on_the_supervisor(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Replace the Supervisor with one that records how `run` set it up."""
+    calls: list[dict[str, Any]] = []
+
+    class Spy:
+        def __init__(self, cfg: Config) -> None:
+            self.cfg = cfg
+
+        async def run_session(self, goal: str, **kwargs: Any) -> str:
+            calls.append({
+                "concurrency": self.cfg.run.concurrency,
+                "budget_usd": self.cfg.run.budget_usd,
+                **kwargs,
+            })
+            return "ses_spy"
+
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", Spy)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--n", "0"), ("--n", "-1"),
+        ("--concurrency", "0"), ("--concurrency", "-2"),
+        ("--wall-clock", "0"), ("--wall-clock", "-5"),
+        ("--budget-usd", "0"), ("--budget-usd", "-1"),
+        # nan never compares greater than anything, so a nan cap would never trip.
+        ("--budget-usd", "nan"), ("--budget-usd", "inf"),
+    ],
+)
+def test_run_refuses_a_number_that_cannot_be_right(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, option: str, value: str
+) -> None:
+    calls = _spy_on_the_supervisor(monkeypatch)
+
+    result = h.invoke("run", "a goal", option, value)
+
+    assert_exit(result, 2)
+    assert option in flat(result.output)
+    assert calls == []
+
+
+def test_run_passes_its_numeric_options_on(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _spy_on_the_supervisor(monkeypatch)
+
+    result = h.invoke(
+        "run", "a goal", "--n", "5", "--wall-clock", "60", "--budget-usd", "1.5",
+        "--concurrency", "2",
+    )
+
+    assert_exit(result, 0)
+    assert calls == [
+        {"concurrency": 2, "budget_usd": 1.5, "preferences_text": None,
+         "n_initial": 5, "wall_clock_seconds": 60}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--n", "0"), ("--n", "-1"),
+        ("--matches", "-1"),
+        ("--budget-per-candidate", "0"), ("--budget-per-candidate", "nan"),
+        ("--judge-budget", "-1"), ("--judge-budget", "inf"),
+    ],
+)
+@pytest.mark.usefixtures("backends_ready")
+def test_bench_refuses_a_number_that_cannot_be_right(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, option: str, value: str
+) -> None:
+    ran: list[object] = []
+
+    async def fake_run_bench(cfg, **kwargs):
+        ran.append(kwargs)
+
+    monkeypatch.setattr("co_scientist.bench.run_bench", fake_run_bench)
+
+    result = h.invoke(
+        "bench", "G", "-c", "a=claude_cli:x", "-c", "b=claude_cli:y", option, value
+    )
+
+    assert_exit(result, 2)
+    assert option in flat(result.output)
+    assert ran == []
+
+
+def _spy_on_uvicorn(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    served: dict[str, Any] = {}
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: served.update(app=app, **kwargs))
+    return served
+
+
+def test_serve_port_zero_is_a_port_not_a_missing_option(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`port or default` read 0 (the OS picks a free port) as unset and served on 7878."""
+    served = _spy_on_uvicorn(monkeypatch)
+
+    result = h.invoke("serve", "--port", "0")
+
+    assert_exit(result, 0)
+    assert served["port"] == 0
+    assert served["host"] == h.cfg.web_ui.host
+
+
+def test_serve_without_options_uses_the_configured_host_and_port(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = _spy_on_uvicorn(monkeypatch)
+
+    result = h.invoke("serve")
+
+    assert_exit(result, 0)
+    assert (served["host"], served["port"]) == (h.cfg.web_ui.host, h.cfg.web_ui.port)
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [("--port", "-1"), ("--port", "65536"), ("--host", ""), ("--host", "   ")],
+)
+def test_serve_refuses_a_port_or_host_that_cannot_be_bound(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, option: str, value: str
+) -> None:
+    """An empty host is not "unset": handed to the server it would bind every interface."""
+    served = _spy_on_uvicorn(monkeypatch)
+
+    result = h.invoke("serve", option, value)
+
+    assert_exit(result, 2)
+    assert option in flat(result.output)
+    assert served == {}
+
+
 @pytest.mark.parametrize("argv", [["run", "a goal"], ["resume", "ses_x"]])
 def test_run_and_resume_apply_migrations_before_the_supervisor_starts(
     h: Harness, monkeypatch: pytest.MonkeyPatch, argv: list[str]

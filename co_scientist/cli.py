@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import os
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -143,6 +144,27 @@ def _no_such_session(session_id: str) -> typer.Exit:
     """Report an unknown session id; the caller raises the returned exit."""
     console.print(f"[red]No session {escape(session_id)}[/red]")
     return typer.Exit(1)
+
+
+def _positive_finite(value: float | None) -> float | None:
+    """An option callback for a spend cap: greater than zero, and neither inf nor nan.
+
+    A cap is compared with `>`, which is never true against nan, so a nan cap
+    would never trip. inf is no cap at all, and 0 would refuse every call.
+    """
+    if value is not None and not 0 < value < math.inf:
+        raise typer.BadParameter(f"{value} is not a number greater than 0.")
+    return value
+
+
+def _not_blank(value: str | None) -> str | None:
+    """An option callback for a name that cannot be empty.
+
+    An empty `--host` is not "unset": handed to the server it binds every interface.
+    """
+    if value is not None and not value.strip():
+        raise typer.BadParameter("it must not be empty.")
+    return value
 
 
 def _one_of(*allowed: str) -> Callable[[str], str]:
@@ -424,16 +446,16 @@ def run(
         help="Path to a text file with extra preferences.",
     ),
     n_initial: int = typer.Option(
-        3, "--n", help="Number of initial Generation calls (parallel)."
+        3, "--n", min=1, help="Number of initial Generation calls (parallel)."
     ),
     wall_clock: int | None = typer.Option(
-        None, "--wall-clock", help="Override wall-clock cap in seconds."
+        None, "--wall-clock", min=1, help="Override wall-clock cap in seconds."
     ),
     budget_usd: float | None = typer.Option(
-        None, "--budget-usd", help="Override session USD budget."
+        None, "--budget-usd", callback=_positive_finite, help="Override session USD budget."
     ),
     concurrency: int | None = typer.Option(
-        None, "--concurrency", help="Override worker concurrency."
+        None, "--concurrency", min=1, help="Override worker concurrency."
     ),
 ) -> None:
     """Start a fresh research session. Generation → Reflection → Ranking tournament → Meta-review."""
@@ -631,13 +653,14 @@ def report(
 @app.command()
 def serve(
     ctx: typer.Context,
-    host: str | None = typer.Option(None, "--host"),
-    port: int | None = typer.Option(None, "--port"),
+    host: str | None = typer.Option(None, "--host", callback=_not_blank),
+    port: int | None = typer.Option(None, "--port", min=0, max=65535),
 ) -> None:
     """Launch the FastAPI + htmx + SSE web UI."""
     cfg, _ = ctx.obj
-    host = host or cfg.web_ui.host
-    port = port or cfg.web_ui.port
+    # `is not None`, since port 0 (the OS picks one) is a value, not a missing option.
+    host = host if host is not None else cfg.web_ui.host
+    port = port if port is not None else cfg.web_ui.port
     # The app's request guard accepts the host the UI is served on, so `--host`
     # has to reach it too, not just the server.
     cfg.web_ui.host = host
@@ -725,8 +748,10 @@ def bench_cmd(
             "'opus-raw=claude_cli:opus@direct'."
         ),
     ),
-    n: int = typer.Option(2, "--n", help="Hypotheses per candidate."),
-    matches: int = typer.Option(2, "--matches", help="Tournament matches per pair."),
+    n: int = typer.Option(2, "--n", min=1, help="Hypotheses per candidate."),
+    matches: int = typer.Option(
+        2, "--matches", min=0, help="Tournament matches per pair. 0 skips the tournament."
+    ),
     judge: str | None = typer.Option(
         None, "--judge",
         help="Judge as backend:model. Defaults to the preset's suggestion, else claude_cli:sonnet.",
@@ -743,10 +768,11 @@ def bench_cmd(
         ),
     ),
     budget_per_candidate: float = typer.Option(
-        3.0, "--budget-per-candidate", help="USD cap per candidate."
+        3.0, "--budget-per-candidate", callback=_positive_finite, help="USD cap per candidate."
     ),
     judge_budget: float = typer.Option(
-        5.0, "--judge-budget", help="USD cap for all judge calls combined."
+        5.0, "--judge-budget", callback=_positive_finite,
+        help="USD cap for all judge calls combined.",
     ),
 ) -> None:
     """Compare N models on the same goal via a cross-Elo tournament.
