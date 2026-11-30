@@ -1,6 +1,12 @@
 """Pydantic models for all stored entities."""
 
-from .feedback import FeedbackKind, FeedbackSource, MetaReviewReport, SystemFeedback
+from .feedback import (
+    FeedbackKind,
+    FeedbackSource,
+    MetaReviewReport,
+    SystemFeedback,
+    human_feedback_problem,
+)
 from .hypothesis import (
     CitedPaper,
     Hypothesis,
@@ -44,4 +50,5 @@ __all__ = [
     "TournamentMatch",
     "Transcript",
     "Winner",
+    "human_feedback_problem",
 ]

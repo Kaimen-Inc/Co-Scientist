@@ -642,12 +642,14 @@ def feedback(
 ) -> None:
     """Inject researcher feedback into a running (or future) session."""
     cfg, _ = ctx.obj
-    if kind in ("pin", "rejection") and not target:
-        console.print(f"[red]--kind {kind} needs --target, the id of the hypothesis it is about.[/red]")
+    from .models import SystemFeedback, human_feedback_problem
+
+    if problem := human_feedback_problem(kind, target, text):
+        console.print(f"[red]Cannot record this feedback: {escape(problem)}.[/red]")
         raise typer.Exit(2)
+    text = text.strip()      # as the dashboard does: the whitespace around it is not part of it
     _ensure_db(cfg)
     from . import ids as _ids
-    from .models import SystemFeedback
     from .storage.repos import feedback as fb_repo
     from .storage.repos import hypotheses as hyp_repo
     from .storage.repos import sessions as sess_repo

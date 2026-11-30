@@ -558,7 +558,7 @@ def test_feedback_pin_and_rejection_need_a_target(h: Harness, kind: str) -> None
     result = h.invoke("feedback", sid, "this one", "--kind", kind)
 
     assert_exit(result, 2)
-    assert f"--kind {kind} needs --target" in flat(result.output)
+    assert f"a {kind} needs a target" in flat(result.output)
     assert h.feedback_for(sid) == []
 
 
@@ -569,6 +569,72 @@ def test_feedback_that_is_about_no_hypothesis_needs_no_target(h: Harness) -> Non
 
     assert_exit(result, 0)
     assert h.feedback_for(sid) == [("preference", None)]
+
+
+@pytest.mark.parametrize("text", ["", "   ", "\t\n"], ids=["empty", "spaces", "whitespace"])
+def test_feedback_refuses_a_text_of_nothing_but_whitespace(h: Harness, text: str) -> None:
+    """The dashboard answers such a form with a 422. The CLI stored it, and it reached the
+    agents' prompts as a directive that says nothing."""
+    sid = h.add_session()
+
+    result = h.invoke("feedback", sid, text)
+
+    assert_exit(result, 2)
+    assert "the text is empty" in flat(result.output)
+    assert h.feedback_for(sid) == []
+
+
+def test_feedback_text_is_stored_without_the_whitespace_around_it(h: Harness) -> None:
+    sid = h.add_session()
+
+    result = h.invoke("feedback", sid, "  focus on metabolic pathways \n")
+
+    assert_exit(result, 0)
+    recorded = h.query(lambda conn: fb_repo.active_for_session(conn, sid))
+    assert [f.text for f in recorded] == ["focus on metabolic pathways"]
+
+
+# What the CLI and the dashboard take as feedback is one rule: this table is run through both.
+# (kind, names a hypothesis, text, taken)
+FEEDBACK_RULE = [
+    pytest.param("directive", False, "focus on lipids", True, id="directive"),
+    pytest.param("preference", False, "prefer oral drugs", True, id="preference"),
+    pytest.param("pin", True, "this one", True, id="pin"),
+    pytest.param("rejection", True, "not this one", True, id="rejection"),
+    pytest.param("directive", True, "about this one", True, id="directive-with-target"),
+    pytest.param("pin", False, "this one", False, id="pin-without-target"),
+    pytest.param("rejection", False, "not this one", False, id="rejection-without-target"),
+    pytest.param("directive", False, "", False, id="empty-text"),
+    pytest.param("directive", False, "   ", False, id="blank-text"),
+    pytest.param("pin", True, "  ", False, id="pin-with-blank-text"),
+]
+
+
+@pytest.mark.parametrize(("kind", "names_one", "text", "taken"), FEEDBACK_RULE)
+def test_the_cli_and_the_dashboard_take_the_same_feedback(
+    h: Harness, kind: str, names_one: bool, text: str, taken: bool
+) -> None:
+    """A pin with no target was stored by the dashboard and pinned nothing, and blank text
+    was stored by the CLI. Each refused only what the other accepted."""
+    cli_sid, web_sid = h.add_session("ses_cli"), h.add_session("ses_web")
+    cli_hyp = h.add_hypothesis(cli_sid, "hyp_cli")
+    web_hyp = h.add_hypothesis(web_sid, "hyp_web")
+
+    cli_args = ["feedback", cli_sid, text, "--kind", kind]
+    cli = h.invoke(*cli_args, *(["--target", cli_hyp] if names_one else []))
+    with TestClient(create_app(h.cfg), base_url=LOCAL_UI) as client:
+        web = client.post(
+            f"/api/sessions/{web_sid}/feedback",
+            data={"text": text, "kind": kind, "target_id": web_hyp if names_one else ""},
+        )
+
+    assert (cli.exit_code == 0) == taken, cli.output
+    assert (web.status_code == 200) == taken, web.text
+    assert h.feedback_for(cli_sid) == ([(kind, cli_hyp if names_one else None)] if taken else [])
+    assert h.feedback_for(web_sid) == ([(kind, web_hyp if names_one else None)] if taken else [])
+    if not taken:
+        assert web.status_code == 422
+        assert cli.exit_code == 2
 
 
 def test_feedback_reports_an_unknown_session_before_an_unknown_target(h: Harness) -> None:

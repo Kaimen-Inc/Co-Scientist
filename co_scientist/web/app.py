@@ -30,7 +30,7 @@ from structlog.contextvars import get_contextvars
 from .. import ids
 from ..config import Config, load_config
 from ..logging import get_logger
-from ..models import FeedbackKind, SystemFeedback
+from ..models import FeedbackKind, SystemFeedback, human_feedback_problem
 from ..orchestrator.events import GLOBAL_BUS
 from ..storage import db as db_mod
 from ..storage.repos import events as events_repo
@@ -352,6 +352,10 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         kind: FeedbackKind = Form("directive"),
         target_id: str = Form("", max_length=MAX_ID_CHARS),
     ) -> JSONResponse:
+        if problem := human_feedback_problem(kind, target_id, text):
+            raise HTTPException(
+                status_code=422, detail=f"cannot record this feedback: {problem}"
+            )
         conn = await db_mod.connect(cfg)
         try:
             if await sess_repo.fetch(conn, session_id) is None:
