@@ -252,7 +252,7 @@ class Supervisor:
         session = await sess_repo.fetch(conn, session_id)
         if session is None:
             raise RuntimeError(f"no such session: {session_id}")
-        if "bench_id" in session.config_snapshot:
+        if session.is_bench_session:
             # A bench keeps its generation calls in a private session, ends it `done` and
             # cancels what it did not finish. Resuming would run those as a research
             # session, with the base config's models instead of the candidate's.

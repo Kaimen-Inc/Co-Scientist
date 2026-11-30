@@ -24,6 +24,7 @@ from co_scientist.bench.runner import (
 )
 from co_scientist.config import Config
 from co_scientist.models import Hypothesis, ResearchPlan, Session
+from co_scientist.models.session import SessionStatus
 
 
 def _make_hyp(hid: str, text: str = "h") -> Hypothesis:
@@ -781,6 +782,44 @@ async def test_finished_bench_leaves_its_session_done_and_no_runnable_tasks(
     assert status == "done"
     runnable = "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'leased', 'in_progress')"
     assert await _scalars(conn, runnable) == [0]
+
+
+@pytest.mark.asyncio
+async def test_a_bench_session_says_so_and_a_research_session_does_not(tmp_cfg, conn) -> None:
+    """The CLI and the dashboard refuse to pause, abort or resume the private session of a
+    bench, and know it by the snapshot the runner writes, so this runs the real runner."""
+    from co_scientist.storage.repos import sessions as sess_repo
+
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis)
+
+    [(session_id, _)] = await _bench_session(conn, outcome.bench_id)
+    bench_session = await sess_repo.fetch(conn, session_id)
+    assert bench_session is not None
+    assert bench_session.is_bench_session
+    assert not bench_session.model_copy(update={"config_snapshot": {"k": 1}}).is_bench_session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("before", "after"), [("running", "done"), ("aborted", "aborted")])
+async def test_a_bench_that_ends_does_not_overwrite_a_status_someone_else_set(
+    conn, before: SessionStatus, after: SessionStatus
+) -> None:
+    """The bench put its session in `running`, and only retires one that is still there."""
+    from co_scientist.bench.runner import _retire_bench_session
+    from co_scientist.storage.repos import sessions as sess_repo
+
+    now = datetime.now(UTC)
+    await sess_repo.insert(conn, Session(
+        id="ses_bench", created_at=now, updated_at=now, status=before,
+        research_goal="g", research_plan=ResearchPlan(objective="g"),
+        config_snapshot={"bench_id": "bench_x"}, budget_tokens=10_000, budget_usd=1.0,
+    ))
+
+    await _retire_bench_session(conn, "ses_bench", "done")
+
+    retired = await sess_repo.fetch(conn, "ses_bench")
+    assert retired is not None
+    assert retired.status == after
 
 
 @pytest.mark.asyncio

@@ -38,3 +38,13 @@ class Session(BaseModel):
     budget_used_usd: float = 0.0
     wall_deadline: datetime | None = None
     final_overview: str | None = None     # relative path under data_dir
+
+    @property
+    def is_bench_session(self) -> bool:
+        """Whether this is the private session a bench keeps its generation calls in.
+
+        The bench runner marks it with a `bench_id` in the snapshot. It is not a research
+        run: nothing reads its status while the bench works and the bench settles it when
+        it ends, so `pause`, `abort` and `resume` refuse it.
+        """
+        return "bench_id" in self.config_snapshot

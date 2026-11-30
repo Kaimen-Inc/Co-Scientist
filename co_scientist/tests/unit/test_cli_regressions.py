@@ -472,6 +472,21 @@ def test_abort_also_applies_to_a_paused_session(h: Harness) -> None:
     assert h.session_status(sid) == "aborted"
 
 
+@pytest.mark.parametrize("command", ["pause", "abort"])
+def test_pause_and_abort_refuse_a_benchs_private_session(h: Harness, command: str) -> None:
+    """Nothing reads the status of a bench's private session: `abort` said "Aborted" while
+    the bench ran on and spent its budget, and the status was overwritten when it ended.
+    `resume` already refuses these sessions."""
+    sid = h.add_session("ses_bench", status="running", bench_id="bench_x")
+
+    result = h.invoke(command, sid)
+
+    assert_exit(result, 1)
+    assert f"Cannot {command} session {sid}" in flat(result.output)
+    assert "bench" in flat(result.output)
+    assert h.session_status(sid) == "running"
+
+
 def test_feedback_rejects_an_unknown_session(h: Harness) -> None:
     h.init_db()
 
@@ -604,6 +619,25 @@ def test_web_status_endpoints_update_a_known_session(
 
     assert response.status_code == 200
     assert h.session_status(sid) == after
+
+
+@pytest.mark.parametrize(
+    ("action", "status"),
+    [("pause", "running"), ("abort", "running"), ("abort", "paused"), ("resume", "paused")],
+)
+def test_web_status_endpoints_refuse_a_benchs_private_session(
+    h: Harness, action: str, status: SessionStatus
+) -> None:
+    """The dashboard lists these sessions with the same buttons, and a click that is
+    answered with success would change a status that nothing acts on."""
+    sid = h.add_session("ses_bench", status=status, bench_id="bench_x")
+
+    with TestClient(create_app(h.cfg), base_url=LOCAL_UI) as client:
+        response = client.post(f"/api/sessions/{sid}/{action}")
+
+    assert response.status_code == 409
+    assert "bench" in response.json()["detail"]
+    assert h.session_status(sid) == status
 
 
 # --------------------------------------------------------------------------- #

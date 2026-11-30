@@ -299,9 +299,18 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         "resumed" (no worker would pick it up, it would sit in `running`) or
         aborted (that would rewrite its outcome). The status check is part of the
         UPDATE, so a run that finishes while the click is in flight keeps its result.
+        A bench's private session is refused whatever its status: nothing reads it.
         """
         conn = await db_mod.connect(cfg)
         try:
+            session = await sess_repo.fetch(conn, session_id)
+            if session is None:
+                raise HTTPException(status_code=404, detail="session not found")
+            if session.is_bench_session:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"cannot {verb} the private session of a bench, not a research run",
+                )
             if not await sess_repo.set_status(conn, session_id, to, allowed_from=allowed_from):
                 current = await sess_repo.fetch(conn, session_id)
                 if current is None:

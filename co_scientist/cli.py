@@ -568,6 +568,7 @@ def _move_session(
     A finished session must not be paused, or have its outcome rewritten to
     `aborted`. The check is part of the UPDATE, so a run that finishes while the
     command is in flight keeps its result. The dashboard's buttons follow the same rule.
+    A bench's private session is refused whatever its status: nothing reads it.
     Exits 1 with the reason when nothing was changed.
     """
     from .storage.repos import sessions as sess_repo
@@ -576,6 +577,11 @@ def _move_session(
         """None if the move was made, else why it was not."""
         conn = await db_mod.connect(cfg)
         try:
+            session = await sess_repo.fetch(conn, session_id)
+            if session is None:
+                return "missing"
+            if session.is_bench_session:
+                return "the private session of a bench, not a research run (stop the bench with Ctrl-C)"
             if await sess_repo.set_status(conn, session_id, to, allowed_from=allowed_from):
                 return None
             current = await sess_repo.fetch(conn, session_id)
