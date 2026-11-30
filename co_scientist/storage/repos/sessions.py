@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from datetime import UTC, datetime
 
 import aiosqlite
@@ -48,12 +49,29 @@ async def fetch(conn: aiosqlite.Connection, session_id: str) -> Session | None:
     return _row_to_session(row)
 
 
-async def set_status(conn: aiosqlite.Connection, session_id: str, status: str) -> bool:
-    """Set a session's status. Returns False when no session has that id."""
-    cur = await conn.execute(
-        "UPDATE sessions SET status=?, updated_at=? WHERE id=?",
-        (status, _now(), session_id),
-    )
+async def set_status(
+    conn: aiosqlite.Connection,
+    session_id: str,
+    status: str,
+    *,
+    allowed_from: Collection[str] | None = None,
+) -> bool:
+    """Set a session's status. Returns False when nothing was changed.
+
+    By default any session is set, so False means that no session has that id.
+    With `allowed_from` the change is made only while the session is in one of
+    those statuses. The UPDATE itself decides that, so a status written by
+    someone else in between (the Supervisor finishing the run) is never
+    overwritten from a stale read. False then means no such session or a status
+    outside `allowed_from`; a caller that must tell the two apart looks the row up.
+    """
+    sql = "UPDATE sessions SET status=?, updated_at=? WHERE id=?"
+    params: list[str] = [status, _now(), session_id]
+    if allowed_from is not None:
+        allowed = tuple(allowed_from)
+        sql += f" AND status IN ({','.join('?' * len(allowed))})"
+        params.extend(allowed)
+    cur = await conn.execute(sql, params)
     changed = cur.rowcount > 0
     await conn.commit()
     return changed

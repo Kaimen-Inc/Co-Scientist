@@ -146,6 +146,72 @@ async def test_hypothesis_page_requires_the_session_in_the_url(tmp_cfg, conn) ->
         assert client.get(f"/sessions/ses_other/hypotheses/{hid}").status_code == 404
 
 
+# --------------------------------------------------------------------------- #
+# pause, resume and abort only move a session along the lifecycle
+
+
+class _Bus:
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+    async def publish(self, session_id: str, name: str, payload: dict | None = None) -> None:
+        self.events.append(name)
+
+
+@pytest.mark.parametrize(
+    ("action", "before", "code", "after"),
+    [
+        ("pause", "running", 200, "paused"),
+        ("pause", "paused", 409, "paused"),
+        ("pause", "done", 409, "done"),
+        ("pause", "aborted", 409, "aborted"),
+        ("resume", "paused", 200, "running"),
+        ("resume", "running", 409, "running"),
+        ("resume", "done", 409, "done"),        # no worker would pick it up: it would stay `running`
+        ("resume", "failed", 409, "failed"),
+        ("resume", "aborted", 409, "aborted"),
+        ("abort", "running", 200, "aborted"),
+        ("abort", "paused", 200, "aborted"),
+        ("abort", "done", 409, "done"),         # a finished session is not rewritten
+        ("abort", "failed", 409, "failed"),
+        ("abort", "aborted", 409, "aborted"),
+    ],
+)
+async def test_session_controls_only_move_a_session_along_the_lifecycle(
+    tmp_cfg, conn, monkeypatch, action, before, code, after
+) -> None:
+    await _session(conn, "ses_ctl", before)
+    bus = _Bus()
+    monkeypatch.setattr("co_scientist.web.app.GLOBAL_BUS", bus)
+
+    with TestClient(create_app(tmp_cfg), base_url=LOCAL_UI) as client:
+        r = client.post(f"/api/sessions/ses_ctl/{action}")
+
+    assert r.status_code == code, r.text
+    row = await sess_repo.fetch(conn, "ses_ctl")
+    assert row is not None
+    assert row.status == after
+    assert len(bus.events) == (1 if code == 200 else 0)      # nobody is told about a refusal
+    if code == 409:
+        assert before in r.json()["detail"]                   # says what the session is
+
+
+@pytest.mark.parametrize("action", ["pause", "resume", "abort"])
+def test_session_controls_on_an_unknown_session_are_404(tmp_cfg, action) -> None:
+    with TestClient(create_app(tmp_cfg), base_url=LOCAL_UI) as client:
+        assert client.post(f"/api/sessions/ses_gone/{action}").status_code == 404
+
+
+async def test_set_status_can_be_conditional_on_the_current_status(conn) -> None:
+    await _session(conn, "ses_cond", "done")
+
+    assert await sess_repo.set_status(conn, "ses_cond", "running", allowed_from=("paused",)) is False
+    row = await sess_repo.fetch(conn, "ses_cond")
+    assert row is not None and row.status == "done"
+    assert await sess_repo.set_status(conn, "ses_cond", "paused", allowed_from=("done", "failed")) is True
+    assert await sess_repo.set_status(conn, "ses_cond", "aborted") is True      # unconditional by default
+
+
 def test_a_started_run_is_held_until_it_finishes(tmp_cfg, monkeypatch) -> None:
     """The loop keeps only a weak reference to a task, so the app must hold it."""
     from co_scientist.agents.supervisor import Supervisor

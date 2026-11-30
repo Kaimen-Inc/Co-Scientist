@@ -277,38 +277,51 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
         return EventSourceResponse(_stream())
 
-    @app.post("/api/sessions/{session_id}/pause")
-    async def api_pause(session_id: str) -> JSONResponse:
+    async def _control(
+        session_id: str, *, verb: str, to: str, allowed_from: tuple[str, ...], event: str
+    ) -> JSONResponse:
+        """Move a session along its lifecycle, only from a status the move makes sense in.
+
+        Only a running session is worked on, so a finished one must not be paused,
+        "resumed" (no worker would pick it up, it would sit in `running`) or
+        aborted (that would rewrite its outcome). The status check is part of the
+        UPDATE, so a run that finishes while the click is in flight keeps its result.
+        """
         conn = await db_mod.connect(cfg)
         try:
-            if not await sess_repo.set_status(conn, session_id, "paused"):
-                raise HTTPException(status_code=404, detail="session not found")
-            await GLOBAL_BUS.publish(session_id, "session_paused", {})
+            if not await sess_repo.set_status(conn, session_id, to, allowed_from=allowed_from):
+                current = await sess_repo.fetch(conn, session_id)
+                if current is None:
+                    raise HTTPException(status_code=404, detail="session not found")
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"cannot {verb} a session that is {current.status}",
+                )
+            await GLOBAL_BUS.publish(session_id, event, {})
             return JSONResponse({"ok": True})
         finally:
             await conn.close()
+
+    @app.post("/api/sessions/{session_id}/pause")
+    async def api_pause(session_id: str) -> JSONResponse:
+        return await _control(
+            session_id, verb="pause", to="paused", allowed_from=("running",),
+            event="session_paused",
+        )
 
     @app.post("/api/sessions/{session_id}/resume")
     async def api_resume(session_id: str) -> JSONResponse:
-        conn = await db_mod.connect(cfg)
-        try:
-            if not await sess_repo.set_status(conn, session_id, "running"):
-                raise HTTPException(status_code=404, detail="session not found")
-            await GLOBAL_BUS.publish(session_id, "session_resumed", {})
-            return JSONResponse({"ok": True})
-        finally:
-            await conn.close()
+        return await _control(
+            session_id, verb="resume", to="running", allowed_from=("paused",),
+            event="session_resumed",
+        )
 
     @app.post("/api/sessions/{session_id}/abort")
     async def api_abort(session_id: str) -> JSONResponse:
-        conn = await db_mod.connect(cfg)
-        try:
-            if not await sess_repo.set_status(conn, session_id, "aborted"):
-                raise HTTPException(status_code=404, detail="session not found")
-            await GLOBAL_BUS.publish(session_id, "session_aborted", {})
-            return JSONResponse({"ok": True})
-        finally:
-            await conn.close()
+        return await _control(
+            session_id, verb="abort", to="aborted", allowed_from=("running", "paused"),
+            event="session_aborted",
+        )
 
     @app.post("/api/sessions/{session_id}/feedback")
     async def api_feedback(
