@@ -392,10 +392,11 @@ call and wires in via `--mcp-config`:
   keeps the citation verifier's "you may only cite what you actually saw" rule
   enforceable.
 
-The server starts in the directory you ran `co-scientist` from, although the call itself runs in an empty one.
-It reads the same `.env` and `co-scientist.toml` as the run.
+The server runs in the directory you ran `co-scientist` from, whichever directory the CLI runs the call in (a claude call runs in an empty one).
+It reads the `.env` and `co-scientist.toml` there, but not a `--config` file.
 `web_search` is offered only when a search key is found.
 Claude Code passes your shell environment to the server and codex does not, so with the codex backend keep search keys in `.env`.
+The server is started as `python -P -m co_scientist.mcp.server`, so the package has to be installed (`pip install -e .` in a checkout): it is not found in the directory you run from.
 
 `--tools ""` disables the CLI's built-in tools so every tool call flows through
 that server and lands in your transcripts.

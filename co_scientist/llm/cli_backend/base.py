@@ -549,8 +549,16 @@ def build_message(
 
 
 def _launch_dir() -> str:
-    """The directory `co-scientist` was started from, or '' if it no longer exists."""
+    """The directory `co-scientist` was started from, or '' if the server cannot be told it.
+
+    That is when it no longer exists, or when its name is not valid UTF-8 (a Latin-1 folder on
+    Linux, which `os.getcwd()` returns with a surrogate in it). The name has to travel through a
+    CLI's JSON or TOML config: codex refuses an argument that is not UTF-8, and Claude Code turns
+    the surrogate into U+FFFD, so the server could not enter it either.
+    """
     try:
-        return os.getcwd()
-    except OSError:
+        path = os.getcwd()
+        path.encode("utf-8")
+    except (OSError, UnicodeEncodeError):
         return ""
+    return path

@@ -303,7 +303,8 @@ def _check_mcp() -> tuple[bool, str]:
         if isinstance(listed, list):
             tools = [t.get("name", "?") for t in listed]
     if not tools:
-        return False, (proc.stderr or "no tools/list response").strip()[:200]
+        # The end: a traceback says what went wrong on its last lines, after a long path.
+        return False, (proc.stderr or "no tools/list response").strip()[-200:]
     return True, ", ".join(tools)
 
 

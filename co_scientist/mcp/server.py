@@ -2,7 +2,10 @@
 
 Launched by a CLI backend for the duration of one LLM call:
 
-    python -m co_scientist.mcp.server
+    python -P -m co_scientist.mcp.server
+
+(`-P`: the directory the CLI starts it in is the person's project, and a `json.py` there
+must not replace the standard library's.)
 
 Everything is configured through the environment so the command line stays
 identical across calls (and so nothing sensitive lands in a process listing):
@@ -426,8 +429,9 @@ def _enter_launch_dir() -> None:
     try:
         os.chdir(launch_dir)
     except OSError as e:
-        # The tools still run, without the `.env` that was meant to be read. Say so on stderr,
-        # which is where a missing `web_search` would send the person looking.
+        # Carry on where the CLI started us: the tools still run, without the `.env` that was
+        # meant to be read. Stderr is all the server has to say so with (stdout is the protocol),
+        # and a CLI shows it only in its debug output.
         log(f"[mcp] could not enter COSCI_LAUNCH_DIR {launch_dir!r}: {e}")
 
 

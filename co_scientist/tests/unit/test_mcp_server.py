@@ -145,7 +145,7 @@ def test_a_project_file_named_like_a_standard_module_does_not_stop_the_server(
 
 
 def test_a_launch_directory_that_cannot_be_entered_is_reported(tmp_path: Path) -> None:
-    """The tools still run without it, but `web_search` is gone again: the person is told why."""
+    """The tools still run without it, but `web_search` is gone again: stderr says why."""
     server = _the_servers_config(tmp_path)
     env = {**server["env"], "COSCI_LAUNCH_DIR": str(tmp_path / "gone")}
 

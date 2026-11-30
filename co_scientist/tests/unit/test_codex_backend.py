@@ -85,7 +85,10 @@ def test_the_codex_mcp_server_is_told_where_the_run_started(
     environment: the same `.env` and `co-scientist.toml` as the rest of the run. The directory
     is in a TOML table codex parses, and a folder with an emoji in its name made it invalid."""
     lab = tmp_path / 'lab \U0001F9EA "q"'
-    lab.mkdir()
+    try:
+        lab.mkdir()
+    except (UnicodeEncodeError, OSError):
+        pytest.skip("this filesystem cannot hold an emoji and a double quote in a name")
     capture = tmp_path / "capture"
     capture.mkdir()
     monkeypatch.chdir(lab)

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -340,6 +341,21 @@ def test_doctor_shows_cli_probe_output_verbatim(
     assert_exit(result, 1)
     for text in ("/opt/[x]/claude", "1.0 [beta]", stderr):
         assert text in result.output
+
+
+def test_doctor_shows_the_end_of_the_output_of_a_server_that_would_not_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A traceback says what went wrong on its last lines, and `doctor` has room for 200 characters."""
+    broken = tmp_path / "python"
+    broken.write_text("#!/bin/sh\nprintf '%0400d\\nImportError: THE REASON\\n' 0 >&2\nexit 1\n")
+    broken.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(broken))
+
+    ok, detail = cli_mod._check_mcp()
+
+    assert not ok
+    assert "THE REASON" in detail
 
 
 def test_doctor_starts_the_server_from_a_directory_that_shadows_the_standard_library(

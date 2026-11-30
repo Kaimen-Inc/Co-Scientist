@@ -263,6 +263,28 @@ def test_mcp_config_wires_the_capture_dir_and_allowlists_only_our_tools(
     assert set(allowed) == {"mcp__cosci__record_hypothesis", "mcp__cosci__pubmed_search"}
 
 
+@pytest.mark.parametrize("how", ["deleted", "not valid UTF-8"])
+def test_a_launch_directory_the_server_cannot_be_told_is_left_out(
+    provider: ClaudeCliProvider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """A deleted directory cannot be entered. On Linux a Latin-1 folder name comes back from
+    `os.getcwd()` with a surrogate in it: codex refuses an argument that is not UTF-8 (every
+    call would fail), and Claude Code turns the surrogate into U+FFFD."""
+    if how == "deleted":
+        gone = tmp_path / "gone"
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()
+    else:
+        monkeypatch.setattr("os.getcwd", lambda: "/x/Donn\udce9es")
+
+    server = provider.mcp_config(
+        capture_dir=tmp_path, record_tools=["record_hypothesis"], agent="generation", ctx=_ctx()
+    )["mcpServers"]["cosci"]
+
+    assert "COSCI_LAUNCH_DIR" not in server["env"]
+
+
 def test_calls_without_research_tools_expose_none_to_the_server(
     provider: ClaudeCliProvider, tmp_path: Path
 ) -> None:
