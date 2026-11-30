@@ -4,20 +4,20 @@
 <h1>Start a new session</h1>
 <form method="POST" action="/sessions/new">
     <label>Research goal
-        <textarea name="goal" rows="3" placeholder="Investigate plausible mechanisms by which X causes Y..."  required></textarea>
+        <textarea name="goal" rows="3" placeholder="Investigate plausible mechanisms by which X causes Y..."  maxlength="10000" required></textarea>
     </label>
     <label>Preferences (optional, free text)
-        <textarea name="preferences" rows="2" placeholder="prefer mechanistically specific, testable hypotheses"></textarea>
+        <textarea name="preferences" rows="2" placeholder="prefer mechanistically specific, testable hypotheses" maxlength="10000"></textarea>
     </label>
     <div class="grid">
         <label>Budget (USD)
-            <input type="number" name="budget_usd" step="0.5" min="1" value="{{ default_budget }}">
+            <input type="number" name="budget_usd" step="0.5" min="1" max="{{ max_budget }}" value="{{ default_budget }}">
         </label>
         <label>Initial generations (parallel)
             <input type="number" name="n_initial" min="1" max="10" value="3">
         </label>
         <label>Wall clock (s)
-            <input type="number" name="wall_clock_seconds" min="60" step="60" value="7200">
+            <input type="number" name="wall_clock_seconds" min="60" max="604800" step="60" value="7200">
         </label>
     </div>
     <button type="submit">Launch</button>

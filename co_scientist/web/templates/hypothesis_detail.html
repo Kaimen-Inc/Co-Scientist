@@ -43,7 +43,7 @@
           hx-post="/api/sessions/{{ session.id }}/feedback" hx-swap="none">
         <input type="hidden" name="target_id" value="{{ h.id }}">
         <fieldset role="group">
-            <input type="text" name="text" placeholder="Reason (e.g. pin: this is promising)" required>
+            <input type="text" name="text" placeholder="Reason (e.g. pin: this is promising)" maxlength="10000" required>
             <select name="kind">
                 <option value="pin">pin</option>
                 <option value="rejection">reject</option>
