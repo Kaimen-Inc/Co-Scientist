@@ -82,9 +82,9 @@ def cli(monkeypatch: pytest.MonkeyPatch, tmp_cfg: Config):
     """Invoke the real Typer app the way a user types it, against `tmp_cfg`.
 
     Config is injected so nothing reads the developer's own config files, and
-    logging setup is stubbed because it would rebind structlog to the runner's
-    soon-closed stdout. Call as `cli("eval", "ranking")`; a sync test only,
-    since the commands run their own event loop.
+    logging setup is stubbed so these tests leave the process's logging alone.
+    Call as `cli("eval", "ranking")`; a sync test only, since the commands run
+    their own event loop.
     """
     from typer.testing import CliRunner
 

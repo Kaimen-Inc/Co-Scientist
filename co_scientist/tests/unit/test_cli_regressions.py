@@ -117,9 +117,8 @@ def h(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Harness:
     overlay = tmp_path / "overlay.toml"
     overlay.write_text(f'[storage]\ndata_dir = "{data_dir}"\n', encoding="utf-8")
 
-    # `setup_logging` points structlog at the stream that is `sys.stdout` right now.
-    # Under CliRunner that is a stream closed after the call, which would break the
-    # logging of every later test in the process.
+    # `setup_logging` configures structlog for the whole process, which these
+    # tests have no business changing.
     monkeypatch.setattr(cli_mod, "setup_logging", lambda level="INFO": None)
     # Without a terminal Rich assumes 80 columns and folds table cells across lines.
     monkeypatch.setattr(cli_mod.console, "_width", 200)

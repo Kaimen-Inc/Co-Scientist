@@ -1,8 +1,8 @@
 """`co-scientist eval`: which agents it accepts, and what it needs before it runs.
 
 These drive the real Typer app the way a user types it. Config is injected so
-nothing reads the developer's own config files, and logging setup is stubbed
-because it would rebind structlog to the runner's soon-closed stdout.
+nothing reads the developer's own config files, and logging setup is stubbed so
+these tests leave the process's logging alone.
 """
 
 from __future__ import annotations

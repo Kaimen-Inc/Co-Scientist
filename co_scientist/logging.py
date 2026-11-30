@@ -1,20 +1,21 @@
 """Structlog setup.
 
 Emits JSONL to stdout only. There is no per-session log file: `add_session_sink`
-below is never called, and structlog prints through
-`PrintLoggerFactory(file=sys.stdout)` rather than stdlib logging, so the
-`FileHandler` it installs would stay empty even if it were. The contextvars
+below is never called, and structlog prints through `PrintLoggerFactory`
+rather than stdlib logging, so the `FileHandler` it installs would stay empty
+even if it were. The contextvars
 bound with `bind` (session_id, task_id and agent under the Supervisor, bench_id
 under a bench run) propagate to every log line for free.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO, cast
 
 import structlog
 from structlog.contextvars import bind_contextvars, clear_contextvars, unbind_contextvars
@@ -44,6 +45,29 @@ _processors_pre: list[Processor] = [
 ]
 
 
+class _Stdout:
+    """A file that writes to whatever `sys.stdout` is at the moment of each write.
+
+    structlog prints to the stream it was given and keeps it (only the process's
+    original stdout is looked up again on each write). Logging set up while
+    `sys.stdout` was temporary, as under click's `CliRunner`, which closes its
+    stream afterwards, kept writing to a dead file, and every later log call
+    raised from inside whatever it was logging about. A real run gets the same
+    when the reader of its stdout pipe exits.
+    A line that cannot be written is dropped instead: nothing depends on it.
+    """
+
+    def write(self, text: str) -> int:
+        try:
+            return sys.stdout.write(text)
+        except (OSError, ValueError):  # broken pipe, closed file
+            return 0
+
+    def flush(self) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            sys.stdout.flush()
+
+
 def setup_logging(level: str = "INFO") -> None:
     structlog.configure(
         processors=[
@@ -52,7 +76,8 @@ def setup_logging(level: str = "INFO") -> None:
         ],
         wrapper_class=structlog.make_filtering_bound_logger(getattr(logging, level.upper())),
         context_class=dict,
-        logger_factory=structlog.PrintLoggerFactory(file=sys.stdout),
+        # structlog only ever calls `write` and `flush` on the file.
+        logger_factory=structlog.PrintLoggerFactory(file=cast(TextIO, _Stdout())),
         cache_logger_on_first_use=True,
     )
 
