@@ -242,11 +242,14 @@ classifier_warn_categories = ["dual_use_bio"]
 #   "mistral"    — Mistral la-plateforme. Set MISTRAL_API_KEY.
 #   "ollama"     — local Ollama at localhost:11434. No key needed.
 #   "openai_compatible" — any other OpenAI-compatible endpoint; set
-#                  [llm.openai] base_url.
+#                  [llm.openai] base_url. OPENAI_API_KEY is optional: set it
+#                  only if the server asks for one.
 #
-# NOTE: OPENAI_API_KEY takes precedence over every OpenAI-compatible preset's
-# own key, including OPENROUTER_API_KEY. A stray one in your environment gets
-# sent to OpenRouter and rejected — unset it, or set only the preset's key.
+# NOTE: each provider reads only the key named above. OPENAI_API_KEY feeds
+# "openai", "openai_compatible" and OpenAI embeddings, never a preset such as
+# OPENROUTER, so a key you exported for another tool is not sent anywhere else.
+# [llm.openai] base_url does override a preset's endpoint (a private mirror),
+# and then the preset's own key goes to that server. The log says where.
 [llm]
 provider = "openrouter"
 
