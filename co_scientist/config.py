@@ -10,9 +10,17 @@ import os
 import tomllib
 from difflib import get_close_matches
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    NonNegativeInt,
+    PositiveInt,
+    ValidationError,
+    field_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -45,13 +53,21 @@ class _Section(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+# Bounds for the settings that would otherwise take any number. `nan` makes every
+# comparison false, so a `nan` budget never refuses a call and a `nan` threshold
+# never matches. A count of 0 or less hangs the run (`concurrency`), divides by zero
+# (`full_recluster_every_matches`) or crashes on the first retry (a negative `cap_ms`).
+_Fraction = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+_NonNegativeFloat = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+
 class RunCfg(_Section):
-    concurrency: int = 4
-    max_ideas: int = 60
-    max_matches_per_idea: int = 12
-    wall_clock_seconds: int = 7200
-    budget_tokens: int = 5_000_000
-    budget_usd: float = 25.0
+    concurrency: PositiveInt = 4
+    max_ideas: PositiveInt = 60
+    max_matches_per_idea: PositiveInt = 12
+    wall_clock_seconds: PositiveInt = 7200
+    budget_tokens: PositiveInt = 5_000_000
+    budget_usd: float = Field(default=25.0, gt=0, allow_inf_nan=False)
 
 
 class StorageCfg(_Section):
@@ -77,39 +93,39 @@ class EmbeddingsCfg(_Section):
 
     provider: str = "voyage"
     model: str = "voyage-3-large"
-    dim: int = 1024
+    dim: PositiveInt = 1024
 
 
 class VectorsCfg(_Section):
     backend: str = "faiss"
-    dedup_cosine_threshold: float = 0.92
-    cluster_threshold: float = 0.15
-    full_recluster_every_matches: int = 20
+    dedup_cosine_threshold: float = Field(default=0.92, gt=0, le=1)
+    cluster_threshold: _NonNegativeFloat = 0.15
+    full_recluster_every_matches: PositiveInt = 20
 
 
 class RankingCfg(_Section):
-    k_factor_new: int = 32
-    k_factor_warm: int = 16
+    k_factor_new: PositiveInt = 32
+    k_factor_warm: PositiveInt = 16
     elo_initial: int = 1200
-    debate_when_matches_lt: int = 2
-    debate_when_elo_delta_lt: int = 50
+    debate_when_matches_lt: NonNegativeInt = 2
+    debate_when_elo_delta_lt: NonNegativeInt = 50
     # The next two are not read by any code: BatchPool (llm/batch.py) is not wired.
     batch_below_decile: bool = True
     batch_submit_every_seconds: int = 1800
-    p_new: float = 0.4
-    p_close: float = 0.4
+    p_new: _Fraction = 0.4
+    p_close: _Fraction = 0.4
     p_random: float = 0.2
 
 
 class TerminationCfg(_Section):
-    elo_stability_k: int = 5
-    elo_stability_n: int = 3
-    elo_stability_eps: float = 25.0
-    match_snapshot_every: int = 10
+    elo_stability_k: PositiveInt = 5
+    elo_stability_n: PositiveInt = 3
+    elo_stability_eps: _NonNegativeFloat = 25.0
+    match_snapshot_every: PositiveInt = 10
     # Guards that prevent elo_stable from firing on a small pool.
     # Defaults of 0 preserve the original behaviour.
-    min_ideas_before_stable: int = 0
-    min_matches_before_stable: int = 0
+    min_ideas_before_stable: NonNegativeInt = 0
+    min_matches_before_stable: NonNegativeInt = 0
 
 
 class EvolutionCfg(_Section):
@@ -117,19 +133,19 @@ class EvolutionCfg(_Section):
     # Minimum number of *mature* hypotheses (>= 3 matches played) required
     # before the supervisor schedules an EvolveTopHypotheses task.
     # Default matches the original hardcoded value.
-    min_mature: int = 20
+    min_mature: NonNegativeInt = 20
     # How many top hypotheses to evolve per idle pass.
-    top_k: int = 5
+    top_k: PositiveInt = 5
 
 
 class BudgetSharesCfg(_Section):
-    generation: float = 0.20
-    reflection: float = 0.20
-    ranking: float = 0.25
-    evolution: float = 0.15
-    metareview: float = 0.10
-    proximity: float = 0.02
-    reserve: float = 0.08
+    generation: _Fraction = 0.20
+    reflection: _Fraction = 0.20
+    ranking: _Fraction = 0.25
+    evolution: _Fraction = 0.15
+    metareview: _Fraction = 0.10
+    proximity: _Fraction = 0.02
+    reserve: _Fraction = 0.08
 
 
 class ModelsCfg(_Section):
@@ -167,58 +183,58 @@ class ModelsCfg(_Section):
 
 
 class ThinkingCfg(_Section):
-    generation_literature: int = 4000
-    generation_debate: int = 8000
-    reflection_full: int = 0
-    reflection_verification: int = 12000
-    reflection_observation: int = 6000
-    ranking_pairwise: int = 4000
-    ranking_debate: int = 8000
-    evolution_combine: int = 6000
-    evolution_out_of_box: int = 6000
-    evolution_feasibility: int = 0
-    evolution_simplify: int = 0
-    metareview_feedback: int = 8000
-    metareview_final: int = 16000
+    generation_literature: NonNegativeInt = 4000
+    generation_debate: NonNegativeInt = 8000
+    reflection_full: NonNegativeInt = 0
+    reflection_verification: NonNegativeInt = 12000
+    reflection_observation: NonNegativeInt = 6000
+    ranking_pairwise: NonNegativeInt = 4000
+    ranking_debate: NonNegativeInt = 8000
+    evolution_combine: NonNegativeInt = 6000
+    evolution_out_of_box: NonNegativeInt = 6000
+    evolution_feasibility: NonNegativeInt = 0
+    evolution_simplify: NonNegativeInt = 0
+    metareview_feedback: NonNegativeInt = 8000
+    metareview_final: NonNegativeInt = 16000
 
 
 class ToolLoopCfg(_Section):
-    generation_max_iters: int = 8
-    reflection_max_iters: int = 8
+    generation_max_iters: PositiveInt = 8
+    reflection_max_iters: PositiveInt = 8
     ranking_max_iters: int = 3
-    evolution_max_iters: int = 6
+    evolution_max_iters: PositiveInt = 6
     metareview_max_iters: int = 12
-    parallel_cap: int = 4
-    tool_timeout_seconds: int = 30
+    parallel_cap: PositiveInt = 4
+    tool_timeout_seconds: PositiveInt = 30
 
 
 class RetryCfg(_Section):
-    max_attempts_429: int = 6
-    max_attempts_529: int = 8
-    max_attempts_5xx: int = 5
-    max_attempts_timeout: int = 3
-    base_ms: int = 1000
-    cap_ms: int = 60_000
+    max_attempts_429: PositiveInt = 6
+    max_attempts_529: PositiveInt = 8
+    max_attempts_5xx: PositiveInt = 5
+    max_attempts_timeout: PositiveInt = 3
+    base_ms: NonNegativeInt = 1000
+    cap_ms: NonNegativeInt = 60_000
     per_call_timeout_seconds: int = 120
     per_call_timeout_thinking_seconds: int = 300
 
 
 class LeaseCfg(_Section):
-    default_seconds: int = 300
+    default_seconds: PositiveInt = 300
     reflection_seconds: int = 600
     metareview_final_seconds: int = 1800
     heartbeat_seconds: int = 60
-    max_attempts: int = 3
+    max_attempts: PositiveInt = 3
 
 
 class WebSearchCfg(_Section):
     provider: str = "tavily"
-    max_results: int = 8
+    max_results: PositiveInt = 8
 
 
 class WebFetchCfg(_Section):
-    max_bytes: int = 5_000_000
-    timeout_seconds: int = 30
+    max_bytes: PositiveInt = 5_000_000
+    timeout_seconds: PositiveInt = 30
     user_agent: str = "co-scientist/0.1"
 
 
@@ -273,8 +289,8 @@ class ClaudeCliCfg(_Section):
 
     binary: str = "claude"
     permission_mode: str = "dontAsk"
-    timeout_seconds: int = 900
-    max_parallel: int = 3
+    timeout_seconds: PositiveInt = 900
+    max_parallel: PositiveInt = 3
     """Concurrent CLI processes. Bounded by the subscription's rate limit
     rather than by CPU, so this is deliberately lower than `run.concurrency`."""
     replace_system_prompt: bool = True
@@ -289,8 +305,8 @@ class CodexCliCfg(_Section):
 
     binary: str = "codex"
     sandbox: str = "read-only"
-    timeout_seconds: int = 900
-    max_parallel: int = 3
+    timeout_seconds: PositiveInt = 900
+    max_parallel: PositiveInt = 3
 
 
 ThinkingLevel = Literal["default", "minimal", "low", "medium", "high"]
@@ -372,7 +388,7 @@ class LLMCfg(_Section):
 
 class WebUICfg(_Section):
     host: str = "127.0.0.1"
-    port: int = 7878
+    port: int = Field(default=7878, ge=1, le=65535)
 
 
 class Secrets(BaseSettings):
