@@ -14,7 +14,9 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
+import click
 import pytest
 from fastapi.testclient import TestClient
 from typer.main import get_command
@@ -25,6 +27,7 @@ from co_scientist.bench import PRESETS, BenchOutcome
 from co_scientist.config import Config, ConfigError, StorageCfg, load_config
 from co_scientist.llm.provider import BackendStatus
 from co_scientist.models import ResearchPlan, Session
+from co_scientist.models.session import SessionStatus
 from co_scientist.storage import db as db_mod
 from co_scientist.storage.repos import feedback as fb_repo
 from co_scientist.storage.repos import sessions as sess_repo
@@ -35,7 +38,7 @@ def make_session(
     session_id: str,
     *,
     goal: str = "a goal",
-    status: str = "running",
+    status: SessionStatus = "running",
     final_overview: str | None = None,
 ) -> Session:
     now = datetime.now(UTC)
@@ -81,7 +84,7 @@ class Harness:
         *,
         goal: str = "a goal",
         overview: str | None = None,
-        status: str = "running",
+        status: SessionStatus = "running",
     ) -> str:
         """Insert a session (and its overview file, if given) the way the Supervisor would."""
         self.init_db()
@@ -354,7 +357,7 @@ def test_web_status_endpoints_return_404_for_an_unknown_session(h: Harness, acti
     ],
 )
 def test_web_status_endpoints_update_a_known_session(
-    h: Harness, action: str, before: str, after: str
+    h: Harness, action: str, before: SessionStatus, after: SessionStatus
 ) -> None:
     sid = h.add_session(status=before)
 
@@ -611,8 +614,9 @@ def test_report_json_format_carries_the_overview_verbatim(h: Harness) -> None:
 
 
 def _bench_option_help(name: str) -> str:
-    bench = get_command(cli_mod.app).commands["bench"]
-    return next(p.help for p in bench.params if p.name == name)
+    bench = cast(click.Group, get_command(cli_mod.app)).commands["bench"]
+    option = next(p for p in bench.params if isinstance(p, click.Option) and p.name == name)
+    return option.help or ""
 
 
 def test_bench_preset_help_names_every_registered_preset() -> None:

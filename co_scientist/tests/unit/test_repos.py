@@ -16,6 +16,7 @@ from co_scientist.models import (
     SystemFeedback,
     Task,
 )
+from co_scientist.models.hypothesis import HypothesisState
 from co_scientist.storage.repos import (
     feedback as fb_repo,
 )
@@ -97,7 +98,7 @@ async def test_init_tournament_only_runs_once(conn) -> None:
     assert h is not None and h.elo == 1200
 
 
-async def _hypothesis_in_state(conn, state: str) -> str:
+async def _hypothesis_in_state(conn, state: HypothesisState) -> str:
     s = await _make_session(conn)
     hid = ids.hypothesis_id(s.id, "generation/literature", f"h-{state}")
     await hyp_repo.insert(conn, Hypothesis(

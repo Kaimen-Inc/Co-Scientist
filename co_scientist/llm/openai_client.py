@@ -541,6 +541,7 @@ def _adapt_response(raw: Any, model: str) -> _Message:
             fn = getattr(tc, "function", None)
             name = getattr(fn, "name", "") if fn else ""
             args_raw = getattr(fn, "arguments", None) if fn else None
+            args_obj: dict[str, Any]
             try:
                 if args_raw is None or args_raw == "":
                     # A tool that takes no arguments: servers send null or "".

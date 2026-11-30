@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 from unittest.mock import MagicMock
@@ -91,7 +92,7 @@ async def _hypotheses(conn, n: int) -> None:
 
 
 @pytest.fixture
-def at_loop_entry(tmp_cfg, monkeypatch):
+def at_loop_entry(tmp_cfg, monkeypatch) -> Callable[[], Awaitable[dict[str, Any]]]:
     """Resume with the loop stubbed out; returns what the loop would have seen."""
     seen: dict[str, Any] = {}
 
@@ -277,6 +278,7 @@ def finalizer(tmp_cfg, conn, monkeypatch):
 
     async def finalize(reason: StopReason) -> Session:
         session = await sess_repo.fetch(conn, SID)
+        assert session is not None
         await Supervisor(tmp_cfg)._finalize(conn, deps, session, reason)
         final = await sess_repo.fetch(conn, SID)
         assert final is not None
@@ -325,7 +327,9 @@ async def test_finalizing_cancels_tasks_a_cancelled_worker_left_behind(conn, fin
     await _task(conn, "leased", status="leased")
     await _task(conn, "running", status="in_progress")
     await _task(conn, "finished")
-    await task_repo.complete(conn, (await task_repo.claim_one(conn, SID, "w", 60)).id)
+    claimed = await task_repo.claim_one(conn, SID, "w", 60)
+    assert claimed is not None
+    await task_repo.complete(conn, claimed.id)
 
     await finalizer(StopReason.ELO_STABLE)
 

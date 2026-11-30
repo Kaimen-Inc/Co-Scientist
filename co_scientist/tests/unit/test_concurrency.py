@@ -23,6 +23,8 @@ from co_scientist.models import (
     Task,
     TaskResult,
 )
+from co_scientist.models.hypothesis import HypothesisState
+from co_scientist.models.task import TaskAction, TaskAgent
 from co_scientist.orchestrator.termination import StabilityTracker, StopReason
 from co_scientist.storage.repos import hypotheses as hyp_repo
 from co_scientist.storage.repos import sessions as sess_repo
@@ -44,7 +46,9 @@ async def _session(conn) -> None:
     ))
 
 
-async def _hypothesis(conn, name: str, elo: float | None = 1200.0, state: str = "reviewed") -> str:
+async def _hypothesis(
+    conn, name: str, elo: float | None = 1200.0, state: HypothesisState = "reviewed"
+) -> str:
     hid = ids.hypothesis_id(SID, "generation/literature", name)
     await hyp_repo.insert(conn, Hypothesis(
         id=hid, session_id=SID, created_at=_now(), created_by="generation",
@@ -162,8 +166,11 @@ async def test_workers_do_not_share_a_connection(tmp_cfg, conn, monkeypatch) -> 
     a = await _hypothesis(conn, "a", state="pinned")
     b = await _hypothesis(conn, "b", state="pinned")
     # Task agents are a closed set, so the two fakes borrow real agent names.
-    for i, (name, action) in enumerate((("generation", "CreateInitialHypotheses"),
-                                        ("ranking", "AddToTournament"))):
+    specs: list[tuple[TaskAgent, TaskAction]] = [
+        ("generation", "CreateInitialHypotheses"),
+        ("ranking", "AddToTournament"),
+    ]
+    for i, (name, action) in enumerate(specs):
         await task_repo.enqueue(conn, Task(
             id=f"t_{name}", session_id=SID, created_at=_now(), agent=name,
             action=action, payload={}, priority=100 + i, status="pending",

@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import MagicMock
 
 import httpx
 import openai
@@ -48,7 +50,7 @@ def _budget(cfg: Config) -> TokenBudget:
 
 def _reserved(budget: TokenBudget) -> tuple[float, int]:
     snap = budget.snapshot()["_global"]
-    return snap["reserved_usd"], snap["reserved_tokens"]
+    return float(snap["reserved_usd"]), int(snap["reserved_tokens"])
 
 
 def _openai_client(cfg: Config, budget: TokenBudget, handler, db=None) -> OpenAIClient:
@@ -145,7 +147,7 @@ async def test_anthropic_client_releases_when_the_usage_cannot_be_priced(
 ) -> None:
     budget = _budget(tmp_cfg)
     tmp_cfg.secrets.ANTHROPIC_API_KEY = "fake"
-    client = AnthropicClient(tmp_cfg, db=None, budget=budget)
+    client = AnthropicClient(tmp_cfg, db=MagicMock(), budget=budget)
     prices = iter([0.5])
 
     def price_once_then_fail(**kwargs):
@@ -159,7 +161,7 @@ async def test_anthropic_client_releases_when_the_usage_cannot_be_priced(
                                content=[], stop_reason="end_turn")
 
     monkeypatch.setattr(anthropic_mod, "estimate_cost_usd", price_once_then_fail)
-    client._client = SimpleNamespace(messages=SimpleNamespace(create=create))
+    client._client = cast(Any, SimpleNamespace(messages=SimpleNamespace(create=create)))
 
     with pytest.raises(RuntimeError, match="cannot price"):
         await client.call(_spec(), _ctx())

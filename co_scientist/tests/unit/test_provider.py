@@ -146,6 +146,7 @@ def test_provider_atlas_uses_compat_endpoint_and_key() -> None:
     kwargs = mock_sdk.call_args.kwargs
     assert kwargs["base_url"] == "https://api.atlascloud.ai/v1"
     assert kwargs["api_key"] == "atlas-fake"
+    assert isinstance(provider, OpenAIClient)
     assert provider._provider_name == "atlas"
 
 

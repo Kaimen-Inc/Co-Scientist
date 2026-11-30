@@ -30,6 +30,9 @@ jobs:
       - name: Lint
         if: matrix.python-version == '3.12'
         run: ruff check .
+      - name: Type-check
+        if: matrix.python-version == '3.12'
+        run: mypy co_scientist
       - name: Run unit tests
         run: pytest co_scientist/tests/unit -q
 

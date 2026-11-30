@@ -21,6 +21,7 @@ from co_scientist.config import (
     has_llm_key,
     provider_key_env,
 )
+from co_scientist.llm.openai_client import OpenAIClient
 from co_scientist.llm.provider import (
     _EXPECTS_VENDOR_PREFIX,
     API_PROVIDERS,
@@ -83,6 +84,7 @@ def test_a_preset_sends_its_key_to_its_own_endpoint(name: str, monkeypatch: pyte
     with patch("openai.AsyncOpenAI") as sdk:
         provider = get_provider(cfg, db=MagicMock(), budget=MagicMock())
 
+    assert isinstance(provider, OpenAIClient)
     assert provider._provider_name == name
     assert sdk.call_args.kwargs["base_url"] == preset["base_url"]
     assert sdk.call_args.kwargs["api_key"] == "fake-key"
