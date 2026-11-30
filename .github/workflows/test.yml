@@ -18,3 +18,23 @@ jobs:
         run: pip install -e ".[dev]"
       - name: Run unit tests
         run: pytest co_scientist/tests/unit -q
+
+  # The unit tests run against a checkout, where the default config and the
+  # prompt templates sit beside the code. Only an installed copy shows whether
+  # they actually reach users.
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the wheel
+        run: pip wheel . --no-deps --wheel-dir dist
+      - name: Install it into a clean environment
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install dist/*.whl
+      - name: Smoke-test the installed copy from outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: ./venv/bin/python "$GITHUB_WORKSPACE/scripts/smoke_installed_package.py"

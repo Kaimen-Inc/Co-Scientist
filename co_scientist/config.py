@@ -1,6 +1,6 @@
 """Configuration loader.
 
-Layered: config/default.toml → ~/.co-scientist/config.toml → ./co-scientist.toml → env.
+Layered: resources/default.toml → ~/.co-scientist/config.toml → ./co-scientist.toml → env.
 Secrets come from environment variables only.
 """
 
@@ -14,8 +14,15 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CONFIG = PROJECT_ROOT / "config" / "default.toml"
+PACKAGE_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = PACKAGE_DIR.parent
+
+# Files the program reads at run time (default config, prompt templates) live
+# inside the package so that a wheel carries them. Beside the package, in the
+# repository root, they would be left out of every installed copy.
+RESOURCES_DIR = PACKAGE_DIR / "resources"
+DEFAULT_CONFIG = RESOURCES_DIR / "default.toml"
+USER_DIR_NAME = ".co-scientist"
 
 # The backend used when `[llm] provider` is absent, blank, or unrecognized.
 # Single-sourced because `ModelsCfg`'s defaults only make sense for one family:
@@ -395,8 +402,8 @@ class Config(BaseModel):
 
     @property
     def data_dir(self) -> Path:
-        p = Path(self.storage.data_dir)
-        return p if p.is_absolute() else (PROJECT_ROOT / p)
+        p = Path(self.storage.data_dir).expanduser()
+        return p if p.is_absolute() else _relative_path_anchor() / p
 
     @property
     def db_path(self) -> Path:
@@ -412,6 +419,19 @@ class Config(BaseModel):
         return self.data_dir / "logs" / f"session-{session_id}.jsonl"
 
 
+def _relative_path_anchor() -> Path:
+    """Where a relative `data_dir` is rooted.
+
+    A source checkout keeps its data in the repository, as it always has. An
+    installed package must not write into site-packages: an upgrade or a
+    reinstall would delete every session, so it uses the per-user directory
+    the user config already lives in.
+    """
+    if (PROJECT_ROOT / "pyproject.toml").is_file():
+        return PROJECT_ROOT
+    return Path.home() / USER_DIR_NAME
+
+
 def _deep_merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
     out = dict(base)
     for k, v in over.items():
@@ -422,8 +442,10 @@ def _deep_merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _read_toml(path: Path) -> dict[str, Any]:
+def _read_toml(path: Path, *, required: bool = False) -> dict[str, Any]:
     if not path.exists():
+        if required:
+            raise FileNotFoundError(f"co-scientist is missing its default config: {path}")
         return {}
     with path.open("rb") as f:
         return tomllib.load(f)
@@ -431,10 +453,10 @@ def _read_toml(path: Path) -> dict[str, Any]:
 
 def load_config(extra_path: Path | None = None) -> Config:
     """Layered load: default.toml → ~/.co-scientist/config.toml → ./co-scientist.toml → extra_path → env."""
-    merged: dict[str, Any] = _read_toml(DEFAULT_CONFIG)
+    merged: dict[str, Any] = _read_toml(DEFAULT_CONFIG, required=True)
 
     for p in (
-        Path.home() / ".co-scientist" / "config.toml",
+        Path.home() / USER_DIR_NAME / "config.toml",
         Path.cwd() / "co-scientist.toml",
         extra_path,
     ):
