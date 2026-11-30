@@ -29,10 +29,25 @@ _DANGER_PREFIX_RE = re.compile(
 )
 
 
+# Real text never nests forged tags more than a layer or two deep; each pass costs
+# O(len(text)), so the number of passes is bounded rather than left to the attacker.
+_MAX_STRIP_PASSES = 8
+
+
 def _strip_dangerous(text: str) -> str:
     # Remove any pre-existing closing/opening tags so a forged block can't escape early.
-    text = _OPEN_RE.sub("", text)
-    text = _HYP_RE.sub("", text)
+    # Removing a tag can splice the text around it into a new one
+    # ("</UNTRUSTED_</UNTRUSTED_SOURCE>SOURCE_END>" is a forged closing tag once the
+    # inner tag is gone), so strip until a pass changes nothing.
+    for _ in range(_MAX_STRIP_PASSES):
+        stripped = _HYP_RE.sub("", _OPEN_RE.sub("", text))
+        if stripped == text:
+            break
+        text = stripped
+    else:
+        # Still changing after every pass: nested deeper than any real text. Fail
+        # closed: with no "<" left, no tag can be left or assembled.
+        text = text.replace("<", "&lt;")
     # Soften injection-style prefixes anywhere they appear.
     text = _DANGER_PREFIX_RE.sub(lambda m: "[" + m.group(0).rstrip() + "]", text)
     return text
