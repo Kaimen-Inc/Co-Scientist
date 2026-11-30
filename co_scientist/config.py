@@ -447,7 +447,9 @@ class LLMCfg(_Section):
 
 class WebUICfg(_Section):
     host: _Host = "127.0.0.1"
-    port: int = Field(default=7878, ge=1, le=65535)
+    # 0 asks the OS for a free port, which is also what `serve --port 0` does. Nothing in
+    # the app reads the port back: the request guard matches names, not ports.
+    port: int = Field(default=7878, ge=0, le=65535)
 
 
 class Secrets(BaseSettings):

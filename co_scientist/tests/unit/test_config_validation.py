@@ -189,7 +189,7 @@ _BAD_FLOATS = [
     ("ranking.p_close", "nan"),
     ("ranking.p_close", "-0.1"),
     ("ranking.p_close", "1.5"),
-    ("web_ui.port", "0"),
+    ("web_ui.port", "-1"),
     ("web_ui.port", "65536"),
     *(
         (f"budget_shares.{name}", value)
@@ -242,6 +242,7 @@ def test_a_float_that_makes_every_comparison_false_or_is_out_of_range_is_rejecte
         ("ranking.p_new", "0.0"),
         ("ranking.p_new", "1.0"),
         ("vectors.dedup_cosine_threshold", "1.0"),
+        ("web_ui.port", "0"),                    # the OS picks a free port, as `serve --port 0`
         ("web_ui.port", "1"),
         ("web_ui.port", "65535"),
         ("run.wall_clock_seconds", str(WALL_CLOCK_CEILING_SECONDS)),

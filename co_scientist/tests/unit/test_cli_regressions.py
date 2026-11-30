@@ -895,6 +895,27 @@ def test_serve_refuses_a_port_or_host_that_cannot_be_bound(
     assert served == {}
 
 
+@pytest.mark.parametrize("port", ["-1", "0", "1", "65535", "65536"])
+def test_serve_takes_the_same_ports_from_the_config_file_and_from_the_option(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, port: str
+) -> None:
+    """One rule for both. Port 0 (the OS picks a free port) is accepted by `--port`, and the
+    config file refused the same value."""
+    served = _spy_on_uvicorn(monkeypatch)
+
+    by_option = h.invoke("serve", "--port", port)
+    served_by_option = dict(served)
+    served.clear()
+    h.overlay.write_text(
+        h.overlay.read_text(encoding="utf-8") + f"\n[web_ui]\nport = {port}\n", encoding="utf-8"
+    )
+    by_config = h.invoke("serve")
+
+    assert by_option.exit_code == by_config.exit_code, (by_option.output, by_config.output)
+    assert_exit(by_config, 0 if port in ("0", "1", "65535") else 2)
+    assert served.get("port") == served_by_option.get("port")
+
+
 @pytest.mark.parametrize("host", ['""', '"   "'])
 def test_serve_refuses_a_blank_host_from_the_config_file(
     h: Harness, monkeypatch: pytest.MonkeyPatch, host: str
