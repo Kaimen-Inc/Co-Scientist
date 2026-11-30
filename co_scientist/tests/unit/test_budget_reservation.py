@@ -71,14 +71,14 @@ def _openai_client(cfg: Config, budget: TokenBudget, handler, db=None) -> OpenAI
     return client
 
 
-def _completion(tool_arguments) -> dict:
+def _completion(tool_arguments, usage: dict | None = None) -> dict:
     return {
         "id": "x", "object": "chat.completion", "model": "m", "created": 0,
         "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
             "role": "assistant", "content": None,
             "tool_calls": [{"id": "c1", "type": "function", "function": {
                 "name": "web_search", "arguments": tool_arguments}}]}}],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        "usage": usage or {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
     }
 
 
@@ -219,6 +219,50 @@ async def test_anthropic_admission_reserves_the_max_tokens_the_request_sends(
         100 + sent_max_tokens,
         estimate_cost_usd(model=model, input_tokens=100, output_tokens=sent_max_tokens),
     )]
+
+
+async def test_the_anthropic_token_budget_leaves_the_cache_out(tmp_cfg) -> None:
+    """`[run] budget_tokens` counts uncached input plus output. The API reports cache
+    reads and writes beside `input_tokens`, and `budget_usd` prices them instead."""
+    tmp_cfg.secrets.ANTHROPIC_API_KEY = "fake"
+    budget = _budget(tmp_cfg)
+
+    async def create(**kwargs):
+        return SimpleNamespace(
+            usage=SimpleNamespace(
+                input_tokens=10, output_tokens=5,
+                cache_read_input_tokens=1_000, cache_creation_input_tokens=2_000,
+            ),
+            content=[], stop_reason="end_turn",
+        )
+
+    client = AnthropicClient(tmp_cfg, db=None, budget=budget)
+    client._client = cast(Any, SimpleNamespace(messages=SimpleNamespace(create=create)))
+
+    await client.call(_spec(), _ctx())
+
+    snapshot = budget.snapshot()["_global"]
+    assert snapshot["used_tokens"] == 15
+    assert snapshot["used_usd"] == pytest.approx(estimate_cost_usd(
+        model="anthropic/claude-opus-4-7", input_tokens=10, output_tokens=5,
+        cache_read=1_000, cache_write=2_000,
+    ))
+
+
+async def test_an_openai_compatible_token_budget_counts_the_whole_prompt(tmp_cfg) -> None:
+    """Those APIs report cached tokens inside `prompt_tokens`, so unlike the three
+    backends above, the cached part counts against `budget_tokens` here."""
+    budget = _budget(tmp_cfg)
+    usage = {
+        "prompt_tokens": 1_000, "completion_tokens": 5, "total_tokens": 1_005,
+        "prompt_tokens_details": {"cached_tokens": 900},
+    }
+    client = _openai_client(tmp_cfg, budget, lambda request: http.Response(
+        200, json=_completion(json.dumps({"q": "x"}), usage)))
+
+    await client.call(_spec(), _ctx())
+
+    assert budget.snapshot()["_global"]["used_tokens"] == 1_005
 
 
 async def test_cli_provider_releases_when_the_outcome_cannot_be_priced(

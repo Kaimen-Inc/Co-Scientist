@@ -75,6 +75,8 @@ async def test_cached_input_is_priced_once_not_twice(codex_cfg: Config) -> None:
     assert response.cost_usd == pytest.approx(expected)
     # The session budget is enforced on this figure.
     assert budget.snapshot()["_global"]["used_usd"] == pytest.approx(expected)
+    # `budget_tokens` counts the uncached input plus the output, not the cache reads.
+    assert budget.snapshot()["_global"]["used_tokens"] == fresh + 122
     assert response.input_tokens == fresh
     assert response.cache_read == 24448
     assert response.output_tokens == 122
