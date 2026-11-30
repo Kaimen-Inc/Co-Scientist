@@ -433,6 +433,9 @@ A relative `storage.data_dir` (default `./data`) is rooted at the repository whe
 In a pip-installed copy it is rooted at `~/.co-scientist`, so an upgrade never deletes your sessions.
 Set an absolute path, or one starting with `~`, to put the data anywhere else.
 
+A setting that no section declares, a value of the wrong type, and an unknown `[llm] provider` are errors that name the file and the key.
+A misspelled `budjet_usd` therefore stops the run instead of leaving you on the default budget.
+
 ## Bench: compare models head-to-head
 
 `co-scientist bench` runs the same goal under N different `(provider, model)` configurations and ranks them via a single shared Elo tournament. Each candidate independently generates hypotheses; then every candidate-pair plays `--matches` head-to-head debates, judged by ONE fixed judge model (picked separately so no candidate scores its own work).

@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import os
 import tomllib
+from difflib import get_close_matches
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -24,14 +25,27 @@ RESOURCES_DIR = PACKAGE_DIR / "resources"
 DEFAULT_CONFIG = RESOURCES_DIR / "default.toml"
 USER_DIR_NAME = ".co-scientist"
 
-# The backend used when `[llm] provider` is absent, blank, or unrecognized.
+# The backend used when `[llm] provider` is absent or blank. A config file that
+# names an unknown provider is rejected on load; only a hand-built `LLMCfg`
+# can still carry one, and `get_provider` then warns and falls back to this.
 # Single-sourced because `ModelsCfg`'s defaults only make sense for one family:
 # if this and those ever disagree, the out-of-the-box config sends model ids to
 # an endpoint that rejects them.
 DEFAULT_PROVIDER = "openrouter"
 
 
-class RunCfg(BaseModel):
+class _Section(BaseModel):
+    """Base of every section of the config: a key no field declares is an error.
+
+    Pydantic drops unknown keys by default, so a misspelling such as `budjet_usd`
+    would be ignored and the run would go ahead on the default, which for the
+    budget means being allowed to spend more than was meant.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class RunCfg(_Section):
     concurrency: int = 4
     max_ideas: int = 60
     max_matches_per_idea: int = 12
@@ -40,16 +54,16 @@ class RunCfg(BaseModel):
     budget_usd: float = 25.0
 
 
-class StorageCfg(BaseModel):
+class StorageCfg(_Section):
     data_dir: str = "./data"
 
 
-class ScienceSkillsCfg(BaseModel):
+class ScienceSkillsCfg(_Section):
     path: str = "./vendor/science-skills"
     pinned_commit: str = ""
 
 
-class EmbeddingsCfg(BaseModel):
+class EmbeddingsCfg(_Section):
     """Embeddings are chosen independently of the reasoning backend.
 
     No agent CLI exposes an embedding endpoint, so under `claude_cli` /
@@ -66,14 +80,14 @@ class EmbeddingsCfg(BaseModel):
     dim: int = 1024
 
 
-class VectorsCfg(BaseModel):
+class VectorsCfg(_Section):
     backend: str = "faiss"
     dedup_cosine_threshold: float = 0.92
     cluster_threshold: float = 0.15
     full_recluster_every_matches: int = 20
 
 
-class RankingCfg(BaseModel):
+class RankingCfg(_Section):
     k_factor_new: int = 32
     k_factor_warm: int = 16
     elo_initial: int = 1200
@@ -87,7 +101,7 @@ class RankingCfg(BaseModel):
     p_random: float = 0.2
 
 
-class TerminationCfg(BaseModel):
+class TerminationCfg(_Section):
     elo_stability_k: int = 5
     elo_stability_n: int = 3
     elo_stability_eps: float = 25.0
@@ -98,7 +112,7 @@ class TerminationCfg(BaseModel):
     min_matches_before_stable: int = 0
 
 
-class EvolutionCfg(BaseModel):
+class EvolutionCfg(_Section):
     """Controls when the idle-refinement loop triggers evolution."""
     # Minimum number of *mature* hypotheses (>= 3 matches played) required
     # before the supervisor schedules an EvolveTopHypotheses task.
@@ -108,7 +122,7 @@ class EvolutionCfg(BaseModel):
     top_k: int = 5
 
 
-class BudgetSharesCfg(BaseModel):
+class BudgetSharesCfg(_Section):
     generation: float = 0.20
     reflection: float = 0.20
     ranking: float = 0.25
@@ -118,7 +132,7 @@ class BudgetSharesCfg(BaseModel):
     reserve: float = 0.08
 
 
-class ModelsCfg(BaseModel):
+class ModelsCfg(_Section):
     """Per-agent model selection, interpreted by the configured backend.
 
     Values go verbatim to the vendor SDK, or to the CLI's `--model` flag, so
@@ -152,7 +166,7 @@ class ModelsCfg(BaseModel):
     judge: str = "anthropic/claude-sonnet-4-6"
 
 
-class ThinkingCfg(BaseModel):
+class ThinkingCfg(_Section):
     generation_literature: int = 4000
     generation_debate: int = 8000
     reflection_full: int = 0
@@ -168,7 +182,7 @@ class ThinkingCfg(BaseModel):
     metareview_final: int = 16000
 
 
-class ToolLoopCfg(BaseModel):
+class ToolLoopCfg(_Section):
     generation_max_iters: int = 8
     reflection_max_iters: int = 8
     ranking_max_iters: int = 3
@@ -178,7 +192,7 @@ class ToolLoopCfg(BaseModel):
     tool_timeout_seconds: int = 30
 
 
-class RetryCfg(BaseModel):
+class RetryCfg(_Section):
     max_attempts_429: int = 6
     max_attempts_529: int = 8
     max_attempts_5xx: int = 5
@@ -189,7 +203,7 @@ class RetryCfg(BaseModel):
     per_call_timeout_thinking_seconds: int = 300
 
 
-class LeaseCfg(BaseModel):
+class LeaseCfg(_Section):
     default_seconds: int = 300
     reflection_seconds: int = 600
     metareview_final_seconds: int = 1800
@@ -197,24 +211,24 @@ class LeaseCfg(BaseModel):
     max_attempts: int = 3
 
 
-class WebSearchCfg(BaseModel):
+class WebSearchCfg(_Section):
     provider: str = "tavily"
     max_results: int = 8
 
 
-class WebFetchCfg(BaseModel):
+class WebFetchCfg(_Section):
     max_bytes: int = 5_000_000
     timeout_seconds: int = 30
     user_agent: str = "co-scientist/0.1"
 
 
-class CodeExecCfg(BaseModel):
+class CodeExecCfg(_Section):
     provider: str = "local"
     local_cpu_seconds: int = 30
     local_mem_mb: int = 512
 
 
-class SafetyCfg(BaseModel):
+class SafetyCfg(_Section):
     enable_classifier: bool = True
     enable_citation_verifier: bool = True
     classifier_block_categories: list[str] = Field(
@@ -223,7 +237,7 @@ class SafetyCfg(BaseModel):
     classifier_warn_categories: list[str] = Field(default_factory=lambda: ["dual_use_bio"])
 
 
-class OpenAIProviderCfg(BaseModel):
+class OpenAIProviderCfg(_Section):
     """OpenAI / OpenAI-compatible endpoint settings.
 
     `base_url` overrides the SDK default. Use it to point at any
@@ -236,13 +250,13 @@ class OpenAIProviderCfg(BaseModel):
     base_url: str | None = None
 
 
-class AnthropicProviderCfg(BaseModel):
+class AnthropicProviderCfg(_Section):
     """Anthropic provider settings. `base_url` is rarely used; honored if set."""
 
     base_url: str | None = None
 
 
-class OpenRouterProviderCfg(BaseModel):
+class OpenRouterProviderCfg(_Section):
     """OpenRouter attribution headers.
 
     OpenRouter ranks apps in its catalog by `HTTP-Referer` + `X-Title`.
@@ -254,7 +268,7 @@ class OpenRouterProviderCfg(BaseModel):
     title: str = ""
 
 
-class ClaudeCliCfg(BaseModel):
+class ClaudeCliCfg(_Section):
     """Settings for the `claude -p` backend (Claude Code, subscription auth)."""
 
     binary: str = "claude"
@@ -270,7 +284,7 @@ class ClaudeCliCfg(BaseModel):
     19k cache-creation plus 24k cache-read tokens on every single call."""
 
 
-class CodexCliCfg(BaseModel):
+class CodexCliCfg(_Section):
     """Settings for the `codex exec` backend (Codex, ChatGPT subscription)."""
 
     binary: str = "codex"
@@ -282,7 +296,7 @@ class CodexCliCfg(BaseModel):
 ThinkingLevel = Literal["default", "minimal", "low", "medium", "high"]
 
 
-class GeminiProviderCfg(BaseModel):
+class GeminiProviderCfg(_Section):
     """Gemini reasoning controls for the OpenAI-compatible endpoint.
 
     ``default`` omits ``reasoning_effort`` and lets the selected Gemini model
@@ -294,7 +308,7 @@ class GeminiProviderCfg(BaseModel):
     thinking_by_mode: dict[str, ThinkingLevel] = Field(default_factory=dict)
 
 
-class LLMCfg(BaseModel):
+class LLMCfg(_Section):
     """Choose what backs the agents: a metered API, or a subscription CLI.
 
     **Subscription CLI** — drives a locally installed agent harness over its
@@ -344,8 +358,19 @@ class LLMCfg(BaseModel):
     claude_cli: ClaudeCliCfg = Field(default_factory=ClaudeCliCfg)
     codex_cli: CodexCliCfg = Field(default_factory=CodexCliCfg)
 
+    @field_validator("provider")
+    @classmethod
+    def _known_provider(cls, value: str) -> str:
+        """A misspelled provider must not quietly become a different vendor's bill."""
+        name = value.strip().lower()
+        if name and name not in _PROVIDER_ENV_VARS:
+            raise ValueError(
+                f"unknown provider {value!r}; use one of: {', '.join(sorted(_PROVIDER_ENV_VARS))}"
+            )
+        return name
 
-class WebUICfg(BaseModel):
+
+class WebUICfg(_Section):
     host: str = "127.0.0.1"
     port: int = 7878
 
@@ -379,7 +404,7 @@ class Secrets(BaseSettings):
     OPENALEX_API_KEY: str = ""
 
 
-class Config(BaseModel):
+class Config(_Section):
     run: RunCfg = Field(default_factory=RunCfg)
     storage: StorageCfg = Field(default_factory=StorageCfg)
     science_skills: ScienceSkillsCfg = Field(default_factory=ScienceSkillsCfg)
@@ -464,9 +489,51 @@ def _read_toml(path: Path, *, required: bool = False) -> dict[str, Any]:
             raise ConfigError(f"{path}: {e}") from e
 
 
+def _problems(error: ValidationError, source: str) -> list[str]:
+    """One readable line per problem: where, which key, and what is wrong with it."""
+    lines = []
+    for err in error.errors():
+        loc = err["loc"]
+        message = err["msg"]
+        if err["type"] == "extra_forbidden":
+            message = "unknown setting" + _did_you_mean(loc)
+        lines.append(f"{source}: {'.'.join(map(str, loc))}: {message}")
+    return lines
+
+
+def _did_you_mean(loc: tuple[int | str, ...]) -> str:
+    """" (did you mean `x`?)" for a misspelled key, from the section it sits in."""
+    section: Any = Config
+    for part in loc[:-1]:
+        field = section.model_fields.get(part) if hasattr(section, "model_fields") else None
+        section = field.annotation if field is not None else None
+    fields = getattr(section, "model_fields", None)
+    if not fields:
+        return ""
+    close = get_close_matches(str(loc[-1]), list(fields), n=1)
+    return f" (did you mean `{close[0]}`?)" if close else ""
+
+
+def _explain(error: ValidationError, layers: list[tuple[Path, dict[str, Any]]]) -> str:
+    """Name the file each problem is in: validate the layers one at a time."""
+    lines: list[str] = []
+    for path, layer in layers:
+        try:
+            Config.model_validate(layer)
+        except ValidationError as e:
+            lines += _problems(e, str(path))
+    return "\n".join(lines or _problems(error, "config"))
+
+
 def load_config(extra_path: Path | None = None) -> Config:
-    """Layered load: default.toml → ~/.co-scientist/config.toml → ./co-scientist.toml → extra_path → env."""
+    """Layered load: default.toml → ~/.co-scientist/config.toml → ./co-scientist.toml → extra_path → env.
+
+    A setting that no section declares, a value of the wrong type and an unknown
+    provider raise `ConfigError` naming the file, instead of being dropped or
+    surfacing later as a traceback.
+    """
     merged: dict[str, Any] = _read_toml(DEFAULT_CONFIG, required=True)
+    layers: list[tuple[Path, dict[str, Any]]] = []
 
     for p in (
         Path.home() / USER_DIR_NAME / "config.toml",
@@ -474,11 +541,15 @@ def load_config(extra_path: Path | None = None) -> Config:
         extra_path,
     ):
         if p is not None:
-            merged = _deep_merge(merged, _read_toml(p))
+            layer = _read_toml(p)
+            layers.append((p, layer))
+            merged = _deep_merge(merged, layer)
 
-    cfg = Config.model_validate(merged)
-    # secrets pulled from env via Secrets() — already wired by default_factory above
-    return cfg
+    try:
+        # secrets are pulled from the environment by `Secrets()`, wired as a default_factory
+        return Config.model_validate(merged)
+    except ValidationError as e:
+        raise ConfigError(_explain(e, layers)) from e
 
 
 def backend_binary(cfg: Config) -> str:
