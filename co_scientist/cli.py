@@ -15,6 +15,7 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from .config import load_config
@@ -31,7 +32,12 @@ app = typer.Typer(
 tools_app = typer.Typer(help="Tool registry inspection and debug invocation.", no_args_is_help=True)
 app.add_typer(tools_app, name="tools")
 
-console = Console()
+# Everything printed through `console` is Rich markup. Text that did not come from
+# this file (goals, tool descriptions, subprocess output, user input) goes through
+# `escape()` first, or `[gene]` is read as a style tag and silently dropped, and
+# `array[/x]` raises MarkupError. Emoji codes are off for the same reason: a goal
+# such as "dilute 1:100:1000" must not turn into an emoji.
+console = Console(emoji=False)
 log = get_logger("cli")
 
 
@@ -61,13 +67,13 @@ def _require_backend(cfg) -> None:
     # runs before every session, and the alternative is finding out at the first
     # model call — a 404 once the session is already going.
     for problem in check_models(cfg):
-        console.print(f"[yellow]warning:[/yellow] {problem}")
+        console.print(f"[yellow]warning:[/yellow] {escape(problem)}")
 
     status = check_backend(cfg)
     if status.ok:
         return
     console.print(
-        f"[red]Backend {status.backend} is not ready:[/red] {status.detail}"
+        f"[red]Backend {status.backend} is not ready:[/red] {escape(status.detail)}"
     )
     console.print("[dim]Run `co-scientist doctor` for details.[/dim]")
     raise typer.Exit(1)
@@ -103,9 +109,12 @@ def doctor(ctx: typer.Context) -> None:
     if is_cli:
         # Only meaningful for a backend that shells out to something.
         tbl.add_row(
-            "binary", status.binary_path or f"[red]{status.binary} not found[/red]"
+            "binary",
+            escape(status.binary_path)
+            if status.binary_path
+            else f"[red]{escape(status.binary)} not found[/red]",
         )
-        tbl.add_row("version", status.version or "[red]—[/red]")
+        tbl.add_row("version", escape(status.version) if status.version else "[red]—[/red]")
     if is_cli:
         tbl.add_row(
             "subscription",
@@ -116,7 +125,7 @@ def doctor(ctx: typer.Context) -> None:
             "credentials",
             "[green]ok[/green]" if status.authenticated else "[red]missing[/red]",
         )
-    tbl.add_row("detail", status.detail)
+    tbl.add_row("detail", escape(status.detail))
 
     # The MCP server exists to give a CLI backend forced tool use and URL
     # provenance. An API provider gets both from the API itself and never
@@ -125,7 +134,8 @@ def doctor(ctx: typer.Context) -> None:
     if is_cli:
         ok_mcp, mcp_detail = _check_mcp()
         tbl.add_row(
-            "MCP server", "[green]ok[/green]" if ok_mcp else f"[red]{mcp_detail}[/red]"
+            "MCP server",
+            "[green]ok[/green]" if ok_mcp else f"[red]{escape(mcp_detail)}[/red]",
         )
         if ok_mcp:
             tbl.add_row("MCP tools", mcp_detail)
@@ -140,7 +150,7 @@ def doctor(ctx: typer.Context) -> None:
     console.print(tbl)
 
     for problem in model_problems:
-        console.print(f"[yellow]warning:[/yellow] {problem}")
+        console.print(f"[yellow]warning:[/yellow] {escape(problem)}")
 
     if not (status.ok and ok_mcp):
         raise typer.Exit(1)
@@ -220,7 +230,7 @@ def init(ctx: typer.Context) -> None:
         f"{status.backend} ({status.binary})" if is_cli else status.backend,
     )
     if is_cli:
-        tbl.add_row("CLI", status.version or "[red]not found[/red]")
+        tbl.add_row("CLI", escape(status.version) if status.version else "[red]not found[/red]")
     tbl.add_row(
         "subscription" if is_cli else "credentials",
         ("yes" if is_cli else "ok") if status.authenticated
@@ -231,7 +241,7 @@ def init(ctx: typer.Context) -> None:
     console.print(tbl)
 
     if not status.ok:
-        console.print(f"[yellow]{status.detail}[/yellow]")
+        console.print(f"[yellow]{escape(status.detail)}[/yellow]")
         console.print("[dim]Run `co-scientist doctor` for the full check.[/dim]")
 
 
@@ -273,7 +283,7 @@ def list_sessions(ctx: typer.Context) -> None:
         tbl.add_row(
             r["id"],
             r["status"],
-            (r["research_goal"] or "")[:80],
+            escape((r["research_goal"] or "")[:80]),
             str(r["n_hyps"]),
             f"{r['top_elo']:.0f}" if r["top_elo"] is not None else "—",
             f"${r['budget_used_usd']:.2f} / ${r['budget_usd']:.2f}",
@@ -316,7 +326,7 @@ def status(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
 
     out = asyncio.run(_run())
     if not out:
-        console.print(f"[red]No session {session_id}[/red]")
+        console.print(f"[red]No session {escape(session_id)}[/red]")
         raise typer.Exit(1)
     console.print_json(data=out)
 
@@ -492,13 +502,16 @@ def report(
 
     p = asyncio.run(_path())
     if p is None:
-        console.print(f"[red]No final overview yet for {session_id}[/red]")
+        console.print(f"[red]No final overview yet for {escape(session_id)}[/red]")
         raise typer.Exit(1)
     text = p.read_text(encoding="utf-8")
     if format == "json":
         console.print_json(data={"session_id": session_id, "path": str(p), "content": text})
     else:
-        console.print(text)
+        # The overview is model-written markdown, so it goes out untouched. Even
+        # with markup off, `console.print` would still re-wrap lines at 80 columns
+        # when piped (folding URLs and citations) and expand tabs.
+        typer.echo(text)
 
 
 @app.command()
@@ -629,8 +642,10 @@ def bench_cmd(
             goldset = p.goldset
         console.print(f"[dim]Using preset '{p.name}': {p.description}[/dim]")
         for c in candidates:
-            mode_suffix = f" [{c.mode}]" if c.mode != "pipeline" else ""
-            console.print(f"[dim]  • {c.label}{mode_suffix}: {c.provider}:{c.model}[/dim]")
+            mode_suffix = escape(f" [{c.mode}]") if c.mode != "pipeline" else ""
+            console.print(
+                f"[dim]  • {escape(c.label)}{mode_suffix}: {c.provider}:{escape(c.model)}[/dim]"
+            )
     else:
         if not candidate:
             console.print(
@@ -641,7 +656,8 @@ def bench_cmd(
         for entry in candidate:
             if "=" not in entry or ":" not in entry.split("=", 1)[1]:
                 console.print(
-                    f"[red]--candidate must look like label=backend:model[@mode], got {entry!r}[/red]"
+                    "[red]--candidate must look like label=backend:model\\[@mode], "
+                    f"got {escape(repr(entry))}[/red]"
                 )
                 raise typer.Exit(2)
             label, rest = entry.split("=", 1)
@@ -652,7 +668,7 @@ def bench_cmd(
                 mode = mode.strip().lower()
                 if mode not in ("pipeline", "direct"):
                     console.print(
-                        f"[red]unknown mode {mode!r} in {entry!r}; "
+                        f"[red]unknown mode {escape(repr(mode))} in {escape(repr(entry))}; "
                         f"use `pipeline` or `direct`[/red]"
                     )
                     raise typer.Exit(2)
@@ -673,7 +689,7 @@ def bench_cmd(
         else:
             names = ", ".join(sorted(GOLDSETS))
             console.print(
-                f"[red]unknown gold set {goldset_label!r}. "
+                f"[red]unknown gold set {escape(repr(goldset_label))}. "
                 f"Available: {names}, or 'none'.[/red]"
             )
             raise typer.Exit(2)
@@ -691,7 +707,7 @@ def bench_cmd(
     if judge is None:
         judge = "claude_cli:sonnet"
     if ":" not in judge:
-        console.print(f"[red]--judge must look like backend:model, got {judge!r}[/red]")
+        console.print(f"[red]--judge must look like backend:model, got {escape(repr(judge))}[/red]")
         raise typer.Exit(2)
     judge_provider, judge_model = judge.split(":", 1)
 
@@ -725,9 +741,9 @@ def bench_cmd(
     tbl.add_column("p50_ms", justify="right")
     for i, row in enumerate(outcome.candidates, 1):
         row_cells = [
-            str(i), row["label"],
+            str(i), escape(row["label"]),
             row.get("mode") or "pipeline",
-            row["model"],
+            escape(row["model"]),
             str(row["n_hypotheses"]),
             f"{row['wins']}-{row['losses']}",
             f"{row['mean_elo']:.0f}" if row["mean_elo"] is not None else "—",
@@ -750,7 +766,7 @@ def bench_cmd(
             hits = row.get("gold_hit_names") or []
             if hits:
                 console.print(
-                    f"[dim]  {row['label']} surfaced: {', '.join(hits)}[/dim]"
+                    f"[dim]  {escape(row['label'])} surfaced: {', '.join(hits)}[/dim]"
                 )
 
 
@@ -765,7 +781,7 @@ def tools_list(ctx: typer.Context) -> None:
     tbl.add_column("name", style="bold")
     tbl.add_column("description", overflow="fold")
     for item in reg.summary():
-        tbl.add_row(item["name"], item["description"])
+        tbl.add_row(escape(item["name"]), escape(item["description"]))
     console.print(tbl)
 
     # Show per-agent allowlist resolution counts
