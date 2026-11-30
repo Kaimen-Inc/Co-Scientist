@@ -699,8 +699,9 @@ class Supervisor:
             await task_repo.complete(conn, final_task.id)
         except Exception as e:
             log.exception("final_overview_failed", err=str(e))
-            await task_repo.fail(conn, final_task.id, error=str(e),
-                                  max_attempts=self.cfg.lease.max_attempts)
+            # Dead, not requeued: the plain overview below stands in for it, and a
+            # task left in the queue would run again, mid-session, on the next resume.
+            await task_repo.fail(conn, final_task.id, error=str(e), max_attempts=1)
             overview_path = await self._write_simple_overview(conn, session)
             await sess_repo.set_final_overview(conn, session.id, overview_path)
 

@@ -572,6 +572,36 @@ async def test_an_abort_keeps_the_aborted_status(conn, finalizer) -> None:
     assert final.final_overview == "final/overview-1.md"
 
 
+class _BrokenMetaReview:
+    def __init__(self, deps: AgentDeps) -> None:
+        self.deps = deps
+
+    async def execute(self, task: Task) -> TaskResult:
+        raise RuntimeError("model unavailable")
+
+
+async def test_a_failed_final_overview_is_dead_lettered_not_requeued(
+    conn, finalizer, monkeypatch
+) -> None:
+    """`fail` puts a task back in the queue until its attempts run out. The overview
+    that had just failed, and been replaced by the plain one, sat `pending` in a
+    finished session, so the next `resume` claimed it and ran it again, as an
+    ordinary task in the middle of the run."""
+    await _session(conn)
+    monkeypatch.setattr(supervisor_mod, "MetaReviewAgent", _BrokenMetaReview)
+
+    final = await finalizer(StopReason.ELO_STABLE)
+
+    assert final.status == "done"
+    assert final.final_overview, "the plain overview stands in"
+    assert await task_repo.count_by_status(conn, SID) == {"dead": 1}
+    assert await task_repo.claim_one(conn, SID, "w", 60) is None, "nothing for a resume to run"
+    async with conn.execute("SELECT attempts, last_error FROM tasks") as cur:
+        row = await cur.fetchone()
+    assert row["attempts"] == 1
+    assert "model unavailable" in row["last_error"]
+
+
 async def test_any_other_stop_ends_done(conn, finalizer) -> None:
     await _session(conn)
 
