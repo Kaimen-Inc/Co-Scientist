@@ -11,7 +11,7 @@ data/
 .env.local
 
 # Local config override (user-specific provider + model + budget choices).
-# Tracked example lives in config/default.toml.
+# The defaults it overrides are in co_scientist/resources/default.toml.
 co-scientist.toml
 
 # Vendor (large pinned external repos)

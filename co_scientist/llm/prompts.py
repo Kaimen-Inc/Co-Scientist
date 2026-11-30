@@ -1,6 +1,6 @@
 """Jinja2-based prompt loader.
 
-Templates live in `config/prompts/*.md`. Each agent.mode maps to one template.
+Templates live in `resources/prompts/*.md`, inside the package. Each agent.mode maps to one template.
 The loader pre-renders the variables the caller provides; missing variables fall
 through Jinja's `default(...)` filters used inside the templates.
 """
@@ -13,9 +13,9 @@ from typing import Any
 
 from jinja2 import ChainableUndefined, Environment, FileSystemLoader, select_autoescape
 
-from ..config import PROJECT_ROOT
+from ..config import RESOURCES_DIR
 
-PROMPTS_DIR = PROJECT_ROOT / "config" / "prompts"
+PROMPTS_DIR = RESOURCES_DIR / "prompts"
 
 
 # Mapping is the source of truth for "what does each agent.mode call?"

@@ -7,7 +7,7 @@ An open source re-implementation of Google's **AI co-scientist** ([Gottweis et a
 The agent roster, prompts, and control flow follow the paper. Source materials that were used to instruct the coding agent (mainly Claude Code) include:
 
 - [`reference/8 Pseudocode of Co-Scientist agents`](reference/) — the supplementary pseudocode for Supervisor, Generation, Reflection, Ranking, Evolution, Proximity, Meta-review.
-- [`reference/9 Prompts for the specialized agents in .md`](reference/) — the per-agent prompts from the paper's supplement, used verbatim (modulo Jinja interpolation) in [`config/prompts/`](config/prompts/).
+- [`reference/9 Prompts for the specialized agents in .md`](reference/) — the per-agent prompts from the paper's supplement, used verbatim (modulo Jinja interpolation) in [`co_scientist/resources/prompts/`](co_scientist/resources/prompts/).
 - [`reference/AICoScientist-*.png`](reference/) — the architecture and component diagrams from the paper.
 
 The agents:
@@ -181,7 +181,7 @@ by whichever family you pick, so switching usually means revisiting it.
 
 Every agent talks to one provider per session. `openrouter` is the default because one key reaches every vendor's catalog, which is also the only way to give different agents different vendors in a single session. Any of the providers below works; pick whichever you have a key for.
 
-Config is **deep-merged** over [`config/default.toml`](config/default.toml), whose `[models]` defaults are OpenRouter ids (`anthropic/claude-opus-4-7` and friends). So if you switch `provider` away from `openrouter`, override **every** key in `[models]` — any key you leave out keeps its OpenRouter default and will be sent to your new provider, which will reject it. `co-scientist doctor` and every `run` warn about ids that look like they belong to another provider, so you find out in preflight rather than at the first model call. Fill in model ids your chosen provider exposes (see the provider table below for examples per vendor):
+Config is **deep-merged** over [`co_scientist/resources/default.toml`](co_scientist/resources/default.toml), whose `[models]` defaults are OpenRouter ids (`anthropic/claude-opus-4-7` and friends). So if you switch `provider` away from `openrouter`, override **every** key in `[models]` — any key you leave out keeps its OpenRouter default and will be sent to your new provider, which will reject it. `co-scientist doctor` and every `run` warn about ids that look like they belong to another provider, so you find out in preflight rather than at the first model call. Fill in model ids your chosen provider exposes (see the provider table below for examples per vendor):
 
 ```toml
 [llm]
@@ -388,7 +388,11 @@ mismatch and rebuilds rather than corrupting them.
 
 ## Configuration
 
-Layered: [`config/default.toml`](config/default.toml) → `~/.co-scientist/config.toml` → `./co-scientist.toml` → `--config <path>`. Secrets come from environment only (see [`.env.example`](.env.example)).
+Layered: [`co_scientist/resources/default.toml`](co_scientist/resources/default.toml) → `~/.co-scientist/config.toml` → `./co-scientist.toml` → `--config <path>`. Secrets come from environment only (see [`.env.example`](.env.example)).
+
+A relative `storage.data_dir` (default `./data`) is rooted at the repository when you run from a source checkout.
+In a pip-installed copy it is rooted at `~/.co-scientist`, so an upgrade never deletes your sessions.
+Set an absolute path, or one starting with `~`, to put the data anywhere else.
 
 ## Bench: compare models head-to-head
 
