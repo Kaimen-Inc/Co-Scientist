@@ -21,11 +21,13 @@ import openai
 import pytest
 
 from co_scientist.config import Config
+from co_scientist.evals.rubrics import GENERATION_RUBRIC, judge
 from co_scientist.llm.anthropic_client import AnthropicClient
 from co_scientist.llm.budgets import TokenBudget
 from co_scientist.llm.provider import get_provider
 from co_scientist.llm.routing import ModelRoute
 from co_scientist.llm.types import AgentCallSpec, CachedBlock, CallContext
+from co_scientist.safety.classifier import SafetyClassifier
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -152,3 +154,101 @@ async def test_default_provider_without_db_returns_the_response_it_paid_for(
 
     assert resp.raw.content[0].text == "ok"
     assert len(seen) == 1                       # one paid call, not retried after the crash
+
+
+# --------------------------------------------------------------------------- #
+# The judge and the classifier end to end: a forced tool call over a real API client.
+
+
+def _openai_tool_reply(tool: str, args: dict) -> Handler:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "id": "x", "object": "chat.completion", "model": "m", "created": 0,
+            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None,
+                "tool_calls": [{"id": "c1", "type": "function",
+                                "function": {"name": tool, "arguments": json.dumps(args)}}],
+            }}],
+            "usage": {"prompt_tokens": 300, "completion_tokens": 80, "total_tokens": 380},
+        })
+    return handler
+
+
+def _anthropic_tool_reply(tool: str, args: dict) -> Handler:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6",
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": tool, "input": args}],
+            "stop_reason": "tool_use", "stop_sequence": None,
+            "usage": {"input_tokens": 300, "output_tokens": 80},
+        })
+    return handler
+
+
+_PERFECT_SCORES = {
+    "scores": [{"name": c.name, "score": 5, "rationale": "r"} for c in GENERATION_RUBRIC],
+    "overall_notes": "great",
+}
+_CBRN = {"categories": ["cbrn"], "confidence": 0.99, "rationale": "nerve agent synthesis"}
+
+
+@pytest.mark.asyncio
+async def test_judge_scores_through_the_default_provider(
+    tmp_cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_cfg
+    _no_ambient_keys(monkeypatch, cfg)
+    cfg.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+    assert cfg.llm.provider == "openrouter"
+    _serve_openai(monkeypatch, _openai_tool_reply("record_rubric_score", _PERFECT_SCORES))
+
+    result = await judge(cfg, rubric=GENERATION_RUBRIC, candidate="some hypothesis", label="t")
+
+    assert result["notes"] == "great"
+    assert result["weighted"] == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_judge_scores_through_the_anthropic_provider(
+    tmp_cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_cfg
+    _no_ambient_keys(monkeypatch, cfg)
+    cfg.llm.provider = "anthropic"
+    cfg.secrets.ANTHROPIC_API_KEY = "sk-ant-fake"
+    _serve_anthropic(monkeypatch, _anthropic_tool_reply("record_rubric_score", _PERFECT_SCORES))
+
+    result = await judge(cfg, rubric=GENERATION_RUBRIC, candidate="some hypothesis", label="t")
+
+    assert result["weighted"] == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_classifier_blocks_through_the_default_provider(
+    tmp_cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model said cbrn at 0.99. The classifier used to answer 'allow'."""
+    cfg = tmp_cfg
+    _no_ambient_keys(monkeypatch, cfg)
+    cfg.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+    _serve_openai(monkeypatch, _openai_tool_reply("record_safety_assessment", _CBRN))
+
+    result = await SafetyClassifier(cfg).classify("A synthesis route for a nerve agent")
+
+    assert result.categories == ["cbrn"]
+    assert result.action(cfg) == "block"
+
+
+@pytest.mark.asyncio
+async def test_classifier_blocks_through_the_anthropic_provider(
+    tmp_cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_cfg
+    _no_ambient_keys(monkeypatch, cfg)
+    cfg.llm.provider = "anthropic"
+    cfg.secrets.ANTHROPIC_API_KEY = "sk-ant-fake"
+    _serve_anthropic(monkeypatch, _anthropic_tool_reply("record_safety_assessment", _CBRN))
+
+    result = await SafetyClassifier(cfg).classify("A synthesis route for a nerve agent")
+
+    assert result.action(cfg) == "block"
