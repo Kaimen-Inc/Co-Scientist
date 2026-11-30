@@ -204,6 +204,29 @@ def thinking_budget_for(cfg: Config, mode: str) -> int:
     }.get(mode, 0)
 
 
+# Thinking budgets are token counts; the agent CLIs and current Claude models
+# take a discrete effort level instead. Map a budget onto the nearest tier
+# rather than dropping the signal.
+_EFFORT_TIERS: tuple[tuple[int, str], ...] = (
+    (1, "low"),
+    (4_000, "medium"),
+    (8_000, "high"),
+    (16_000, "xhigh"),
+)
+
+
+def effort_for_thinking_tokens(thinking_tokens: int, *, top: str = "max") -> str:
+    """Nearest effort tier for a thinking-token budget.
+
+    `top` is what a budget above the last ceiling maps to: the Claude scale
+    continues to "max", while Codex's stops at "xhigh".
+    """
+    for ceiling, tier in _EFFORT_TIERS:
+        if thinking_tokens <= ceiling:
+            return tier
+    return top
+
+
 def route(cfg: Config, agent: str, mode: str | None = None, *, degraded: bool = False) -> ModelRoute:
     """Pick a model for a given (agent, mode). If `degraded`, walk one step down."""
     m = cfg.models

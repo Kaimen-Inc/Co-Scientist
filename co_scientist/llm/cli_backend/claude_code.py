@@ -27,27 +27,9 @@ from typing import Any
 
 from ...config import Config
 from ..retry import CliBackendError, classify_failure
+from ..routing import effort_for_thinking_tokens
 from ..types import AgentCallSpec, CallContext
 from .base import AgentCliProvider, CliInvocation, CliOutcome
-
-# Thinking-token budgets predate the CLI's discrete effort tiers; map them onto
-# the closest tier rather than dropping the signal.
-_EFFORT_TIERS: tuple[tuple[int, str], ...] = (
-    (1, "low"),
-    (4_000, "medium"),
-    (8_000, "high"),
-    (16_000, "xhigh"),
-)
-_MAX_EFFORT = "max"
-
-
-def effort_for_thinking_tokens(thinking_tokens: int) -> str:
-    for ceiling, tier in _EFFORT_TIERS:
-        if thinking_tokens < ceiling:
-            return tier
-        if thinking_tokens == ceiling:
-            return tier
-    return _MAX_EFFORT
 
 
 class ClaudeCliProvider(AgentCliProvider):

@@ -16,6 +16,7 @@ suite — has imported them from here since before there was anywhere else.
 from __future__ import annotations
 
 import os
+import re
 import time
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -32,7 +33,7 @@ from ..storage.repos import sessions as sessions_repo
 from ..storage.repos import transcripts as transcripts_repo
 from .budgets import TokenBudget
 from .retry import RetryPolicy, with_retry
-from .routing import estimate_cost_usd
+from .routing import effort_for_thinking_tokens, estimate_cost_usd
 from .types import (
     AgentCallSpec,
     AnthropicResponse,
@@ -87,39 +88,7 @@ class AnthropicClient:
         est_input_tokens: int | None = None,
     ) -> AnthropicResponse:
         """Issue one messages.create with cache breakpoints, retries, accounting."""
-        # Build payload
-        system = _build_blocks(spec.system_blocks) or None
-        first_user = _build_blocks(spec.user_blocks)
-        messages: list[dict[str, Any]] = []
-        if first_user:
-            messages.append({"role": "user", "content": first_user})
-        messages.extend(spec.extra_messages)
-
-        request: dict[str, Any] = {
-            "model": spec.route.model,
-            "max_tokens": spec.max_output_tokens,
-            "messages": messages,
-        }
-        if system is not None:
-            request["system"] = system
-        if spec.tools:
-            request["tools"] = spec.tools
-        if spec.tool_choice is not None:
-            request["tool_choice"] = spec.tool_choice
-        if spec.stop_sequences:
-            request["stop_sequences"] = spec.stop_sequences
-        # Anthropic constraint: extended thinking is incompatible with a forced
-        # tool_choice (must be "auto" or "none"). Silently drop the budget when
-        # caller forced a specific tool; tool-use loops with `auto` keep thinking.
-        thinking_ok = (
-            spec.route.thinking_tokens > 0
-            and (spec.tool_choice is None or spec.tool_choice.get("type") in ("auto", "none"))
-        )
-        if thinking_ok:
-            request["thinking"] = {
-                "type": "enabled",
-                "budget_tokens": spec.route.thinking_tokens,
-            }
+        request = build_request(spec)
 
         # Estimate cost upfront and admit
         est_in = est_input_tokens or _rough_token_count(spec)
@@ -216,6 +185,153 @@ class AnthropicClient:
             cache_read=cache_read,
             cache_write=cache_write,
         )
+
+
+# --------------------------------------------------------------------------- #
+# request building
+#
+# What a model accepts changes with nearly every release, so the rules below key
+# on the model's version instead of a list of ids. The set of models that still
+# take a manual thinking budget is closed (everything before 4.6); the set that
+# does not keeps growing, and an id we cannot parse is treated as a new one.
+
+_CLAUDE_ID = re.compile(
+    r"claude-(?:"
+    r"(?P<family>opus|sonnet|haiku|fable|mythos)-(?P<major>\d+)(?:[-.](?P<minor>\d{1,2})(?!\d))?"
+    r"|(?P<old_major>\d+)(?:[-.](?P<old_minor>\d{1,2})(?!\d))?-(?P<old_family>opus|sonnet|haiku)"
+    r")"
+)
+
+# A manual thinking budget must be at least this, and the answer needs room too.
+_MIN_THINKING_BUDGET = 1024
+
+# The SDK refuses non-streaming requests whose max_tokens implies more than ten
+# minutes of generation (21,333 tokens). Headroom for thinking stops short of it.
+_MAX_NONSTREAMING_TOKENS = 21_000
+
+
+def claude_version(model: str) -> tuple[str, int, int] | None:
+    """`(family, major, minor)` of a Claude model id, or None if it is not one.
+
+    A vendor prefix ("anthropic/") is ignored and a dated suffix
+    ("-20250514") is not mistaken for a minor version. Both the current
+    spelling ("claude-opus-4-7") and the old one ("claude-3-7-sonnet-...")
+    are understood.
+    """
+    m = _CLAUDE_ID.search(model.lower())
+    if m is None:
+        return None
+    if m["family"]:
+        return m["family"], int(m["major"]), int(m["minor"] or 0)
+    return m["old_family"], int(m["old_major"]), int(m["old_minor"] or 0)
+
+
+def _uses_manual_thinking(model: str) -> bool:
+    """Only models before 4.6 take `budget_tokens`; 4.7 and later reject it."""
+    version = claude_version(model)
+    return version is not None and version[1:] < (4, 6)
+
+
+def _supports_xhigh(model: str) -> bool:
+    """`xhigh` effort arrived with 4.7; 4.6 accepts low, medium, high and max."""
+    version = claude_version(model)
+    return version is None or version[1:] >= (4, 7)
+
+
+def _rejects_forced_tool_choice(model: str) -> bool:
+    """Whether `tool_choice` of type "tool" or "any" returns a 400.
+
+    Fable and Mythos stopped accepting it at 5.1, Opus and Sonnet at 5.5.
+    """
+    version = claude_version(model)
+    if version is None:
+        return False
+    family, major, minor = version
+    if family in ("fable", "mythos"):
+        return (major, minor) >= (5, 1)
+    if family in ("opus", "sonnet"):
+        return (major, minor) >= (5, 5)
+    return False
+
+
+def _allows_thinking(tool_choice: dict[str, Any] | None) -> bool:
+    """Thinking only combines with an unset, `auto` or `none` tool choice."""
+    return tool_choice is None or tool_choice.get("type") in ("auto", "none")
+
+
+def _forced_tool_instruction(tool_choice: dict[str, Any]) -> str:
+    name = tool_choice.get("name")
+    target = f"the `{name}` tool" if name else "one of the provided tools"
+    return (
+        f"You must finish by calling {target}. "
+        "Prose alone does not count as an answer."
+    )
+
+
+def build_request(spec: AgentCallSpec) -> dict[str, Any]:
+    """The `messages.create` payload for `spec`, shaped to what its model accepts."""
+    model = spec.route.model
+    system = _build_blocks(spec.system_blocks)
+    messages: list[dict[str, Any]] = []
+    first_user = _build_blocks(spec.user_blocks)
+    if first_user:
+        messages.append({"role": "user", "content": first_user})
+    messages.extend(spec.extra_messages)
+
+    tool_choice = spec.tool_choice
+    if (
+        tool_choice is not None
+        and tool_choice.get("type") in ("tool", "any")
+        and _rejects_forced_tool_choice(model)
+    ):
+        # The newest models only accept `auto`. Steer from the prompt instead,
+        # which also lets thinking stay on.
+        system.append({"type": "text", "text": _forced_tool_instruction(tool_choice)})
+        tool_choice = {"type": "auto"}
+
+    request: dict[str, Any] = {
+        "model": model,
+        "max_tokens": spec.max_output_tokens,
+        "messages": messages,
+    }
+    if system:
+        request["system"] = system
+    if spec.tools:
+        request["tools"] = spec.tools
+    if tool_choice is not None:
+        request["tool_choice"] = tool_choice
+    if spec.stop_sequences:
+        request["stop_sequences"] = spec.stop_sequences
+    # Extended thinking cannot be combined with a forced tool choice, so a
+    # forced call runs without it; tool-use loops on `auto` keep thinking.
+    if spec.route.thinking_tokens > 0 and _allows_thinking(tool_choice):
+        _enable_thinking(request, spec.route.thinking_tokens)
+    return request
+
+
+def _enable_thinking(request: dict[str, Any], thinking_tokens: int) -> None:
+    """Add the thinking fields the request's model understands."""
+    model = request["model"]
+    answer_tokens = request["max_tokens"]
+
+    if _uses_manual_thinking(model):
+        # The budget has to sit inside max_tokens, which the agents size for
+        # the visible answer alone. Shrink the budget rather than the answer.
+        budget = min(thinking_tokens, answer_tokens - _MIN_THINKING_BUDGET)
+        if budget >= _MIN_THINKING_BUDGET:
+            request["thinking"] = {"type": "enabled", "budget_tokens": budget}
+        return
+
+    effort = effort_for_thinking_tokens(thinking_tokens)
+    if effort == "xhigh" and not _supports_xhigh(model):
+        effort = "high"
+    request["thinking"] = {"type": "adaptive"}
+    # `extra_body` so an older SDK that predates `output_config` still sends it.
+    request["extra_body"] = {"output_config": {"effort": effort}}
+    # Adaptive thinking is paid out of max_tokens too; make room for it.
+    request["max_tokens"] = max(
+        answer_tokens, min(answer_tokens + thinking_tokens, _MAX_NONSTREAMING_TOKENS)
+    )
 
 
 # --------------------------------------------------------------------------- #
