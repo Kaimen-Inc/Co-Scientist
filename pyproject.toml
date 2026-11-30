@@ -97,6 +97,9 @@ asyncio_mode = "auto"
 # Set explicitly: pytest-asyncio 0.24 to 0.26 warn when it is left unset.
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["co_scientist/tests"]
+# pytest resets warning filters around each test, so the filter in web_fetch.py
+# does not reach the test that first imports trafilatura.
+filterwarnings = ["ignore:SOCKS support in urllib3"]
 
 [tool.mypy]
 # Not 3.11, which `requires-python` allows: numpy's type stubs use 3.12 syntax

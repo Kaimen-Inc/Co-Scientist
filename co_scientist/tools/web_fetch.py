@@ -18,6 +18,7 @@ import re
 import socket
 import tempfile
 import time
+import warnings
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -31,6 +32,11 @@ from ..logging import get_logger
 from .base import ToolCtx, ToolResult
 
 log = get_logger("tools.web_fetch")
+
+# trafilatura pulls in urllib3's SOCKS support, which warns on stderr, on every
+# install without the optional PySocks extra, that it is missing. We never use
+# a SOCKS proxy, so the warning is only noise at the first HTML fetch of a run.
+warnings.filterwarnings("ignore", message="SOCKS support in urllib3")
 
 _MAX_REDIRECTS = 5
 
