@@ -447,19 +447,62 @@ def run(
     console.print(f"View report:  co-scientist report {session_id}")
 
 
+async def _session_status(cfg, session_id: str) -> str | None:
+    """The session's status, or None if there is no such session."""
+    from .storage.repos import sessions as sess_repo
+
+    conn = await db_mod.connect(cfg)
+    try:
+        session = await sess_repo.fetch(conn, session_id)
+    finally:
+        await conn.close()
+    return session.status if session else None
+
+
 @app.command()
 def resume(
     ctx: typer.Context,
     session_id: str = typer.Argument(...),
 ) -> None:
-    """Resume a paused or interrupted session."""
+    """Resume a paused, interrupted or finished session.
+
+    Takes the session back from a run that is gone and requeues what the last stop
+    cancelled. While another process is still running it, a paused session is
+    unpaused (that process carries on) and any other is refused.
+    """
     cfg, _ = ctx.obj
-    _require_backend(cfg)
     _ensure_db(cfg)
+    if asyncio.run(_session_status(cfg, session_id)) is None:
+        raise _no_such_session(session_id)
+    _require_backend(cfg)
     from .agents.supervisor import Supervisor
+    from .storage.repos import sessions as sess_repo
+    from .storage.session_lock import SessionBusy
 
     sup = Supervisor(cfg)
-    sid = asyncio.run(sup.run_session("", resume_session_id=session_id))
+    try:
+        sid = asyncio.run(sup.run_session("", resume_session_id=session_id))
+    except SessionBusy as busy:
+        current = asyncio.run(_session_status(cfg, session_id))
+        if current != "paused":
+            console.print(f"[red]{escape(str(busy))}[/red] (status: {escape(str(current))}).")
+            console.print("[dim]Stop that process first, or wait for it to finish.[/dim]")
+            raise typer.Exit(1) from busy
+
+        # Paused, the live run only sleeps until the status changes.
+        async def _unpause() -> None:
+            conn = await db_mod.connect(cfg)
+            try:
+                await sess_repo.set_status(conn, session_id, "running")
+            finally:
+                await conn.close()
+
+        asyncio.run(_unpause())
+        console.print(
+            f"[green]Resumed[/green] session={escape(session_id)}: "
+            "the run in another process carries on."
+        )
+        return
     console.print(f"[green]Done.[/green] session={sid}")
 
 

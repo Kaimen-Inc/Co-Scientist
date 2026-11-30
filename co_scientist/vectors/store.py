@@ -85,7 +85,7 @@ class FaissStore:
             # wrote it, and predates this check on older indices.
             stored_dim = getattr(idx, "d", None) or meta.get("dim")
             if stored_dim == self.dim:
-                return idx, list(meta.get("ordered_ids", []))
+                return self._aligned(idx, list(meta.get("ordered_ids", [])))
             get_logger("vectors.store").warning(
                 "faiss_index_dim_mismatch_rebuilding",
                 session_id=self.session_id,
@@ -95,11 +95,38 @@ class FaissStore:
             )
         return faiss.IndexFlatIP(self.dim), []
 
+    def _aligned(
+        self, index: faiss.Index, ordered_ids: list[str]
+    ) -> tuple[faiss.Index, list[str]]:
+        """Make the vectors and the ids line up again, as `_write` can leave them.
+
+        The ids name the vectors by position, so a count that differs shifts every
+        id added afterwards onto its neighbour's vector. The surplus, vectors or
+        ids, belongs to an add that never finished. Drop it: a hypothesis with no
+        vector (`offset_of` is None) is embedded again.
+        """
+        n_vectors, n_ids = index.ntotal, len(ordered_ids)
+        if n_vectors == n_ids:
+            return index, ordered_ids
+        keep = min(n_vectors, n_ids)
+        get_logger("vectors.store").warning(
+            "vector_index_repaired",
+            session_id=self.session_id,
+            vectors=n_vectors,
+            ids=n_ids,
+            kept=keep,
+        )
+        if n_vectors > keep:
+            index.remove_ids(faiss.IDSelectorRange(keep, n_vectors))
+        return index, ordered_ids[:keep]
+
     def _write(self, index: faiss.Index, ordered_ids: list[str]) -> None:
         """Replace the persisted files. Hold the file lock."""
         self._dir.mkdir(parents=True, exist_ok=True)
         # Write to *.tmp then os.replace so a crash mid-write doesn't leave a
-        # corrupted index file behind.
+        # corrupted index file behind. The two replaces are not atomic together:
+        # a crash between them leaves the index one add ahead of the ids, which
+        # `_read` repairs through `_aligned`.
         idx_tmp = self._index_path.with_suffix(self._index_path.suffix + ".tmp")
         meta_tmp = self._meta_path.with_suffix(self._meta_path.suffix + ".tmp")
         faiss.write_index(index, str(idx_tmp))

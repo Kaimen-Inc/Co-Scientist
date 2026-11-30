@@ -59,6 +59,21 @@ async def set_status(conn: aiosqlite.Connection, session_id: str, status: str) -
     return changed
 
 
+async def mark_done(conn: aiosqlite.Connection, session_id: str) -> bool:
+    """End a session as `done`, unless the user aborted it: that status stands.
+
+    One statement, so an `abort` that lands while the session finishes cannot be
+    overwritten between a read and the write. Returns False if it was kept.
+    """
+    cur = await conn.execute(
+        "UPDATE sessions SET status='done', updated_at=? WHERE id=? AND status != 'aborted'",
+        (_now(), session_id),
+    )
+    changed = cur.rowcount > 0
+    await conn.commit()
+    return changed
+
+
 async def set_wall_deadline(
     conn: aiosqlite.Connection, session_id: str, deadline: datetime
 ) -> None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 
@@ -75,6 +77,53 @@ async def test_index_of_a_different_dim_is_rebuilt_not_reused(tmp_cfg) -> None:
     # And the fresh index is usable at the new width.
     await reopened.add("hyp_1", _vec(1, 16))
     assert reopened.n == 1
+
+
+async def _store_after_a_crash(cfg, crash: str) -> FaissStore:
+    """h1 and h2 are indexed, then a crash between the two file replaces of `h3`'s
+    add leaves the index and the ids out of step."""
+    store = FaissStore(cfg, "ses_crash", dim=8)
+    await store.add("h1", _vec(1))
+    await store.add("h2", _vec(2))
+    two_ids = store._meta_path.read_text()
+    if crash == "index_ahead":
+        await store.add("h3", _vec(3))
+        store._meta_path.write_text(two_ids)     # the index was replaced, the ids were not
+    else:
+        store._meta_path.write_text(json.dumps({"dim": 8, "ordered_ids": ["h1", "h2", "h3"]}))
+    reopened = FaissStore(cfg, "ses_crash", dim=8)
+    await reopened.load_or_create()
+    return reopened
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("crash", ["index_ahead", "ids_ahead"])
+async def test_an_index_and_ids_a_crash_left_out_of_step_are_repaired_on_load(
+    tmp_cfg, crash: str
+) -> None:
+    store = await _store_after_a_crash(tmp_cfg, crash)
+
+    assert store.n == 2, "a vector with no id, or an id with no vector, is dropped"
+    assert [store.hypothesis_at(i) for i in range(2)] == ["h1", "h2"]
+    assert store.offset_of("h3") is None, "so the proximity agent embeds it again"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("crash", ["index_ahead", "ids_ahead"])
+async def test_ids_added_after_a_crash_point_at_their_own_vectors(tmp_cfg, crash: str) -> None:
+    """`add` appended its id to a list one entry out of step with the index, so
+    every id from then on named its neighbour's vector, and a hypothesis could not
+    be found by its own embedding."""
+    store = await _store_after_a_crash(tmp_cfg, crash)
+
+    assert await store.add("h4", _vec(4)) == 2
+    assert await store.add("h3", _vec(3)) == 3
+
+    reopened = FaissStore(tmp_cfg, "ses_crash", dim=8)
+    await reopened.load_or_create()
+    assert reopened.n == 4
+    for name, seed in [("h1", 1), ("h2", 2), ("h4", 4), ("h3", 3)]:
+        assert (await reopened.search(_vec(seed), k=1))[0][0] == name
 
 
 @pytest.mark.asyncio

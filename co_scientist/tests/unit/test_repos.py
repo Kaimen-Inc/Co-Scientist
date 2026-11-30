@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime
 
 import pytest
@@ -17,6 +18,7 @@ from co_scientist.models import (
     Task,
 )
 from co_scientist.models.hypothesis import HypothesisState
+from co_scientist.storage import db as db_mod
 from co_scientist.storage.repos import (
     feedback as fb_repo,
 )
@@ -58,6 +60,24 @@ async def test_sessions_roundtrip(conn) -> None:
     assert s2.research_plan.objective == "x"
     assert s2.research_plan.preferences == ["specificity"]
     assert s2.config_snapshot == {"k": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before", "changed", "after"),
+    [("running", True, "done"), ("paused", True, "done"), ("aborted", False, "aborted")],
+)
+async def test_mark_done_ends_a_session_but_never_undoes_an_abort(
+    conn, before: str, changed: bool, after: str
+) -> None:
+    s = await _make_session(conn)
+    await sess_repo.set_status(conn, s.id, before)
+
+    assert await sess_repo.mark_done(conn, s.id) is changed
+
+    session = await sess_repo.fetch(conn, s.id)
+    assert session is not None and session.status == after
+    assert await sess_repo.mark_done(conn, "ses_missing") is False
 
 
 @pytest.mark.asyncio
@@ -209,6 +229,43 @@ async def test_task_queue_claim_and_idempotency(conn) -> None:
     # nothing else to claim
     again = await task_repo.claim_one(conn, s.id, "w1", lease_seconds=60)
     assert again is None
+
+
+def _task(session_id: str, key: str) -> Task:
+    return Task(
+        id=ids.task_id(), session_id=session_id, created_at=_now(),
+        agent="generation", action="CreateInitialHypotheses",
+        payload={}, priority=100, status="pending", idempotency_key=key,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_duplicate_enqueue_does_not_hold_the_write_lock(tmp_cfg, conn) -> None:
+    """The rejected INSERT opened a transaction that nothing ended, and with it
+    SQLite's write lock. Every other connection's write then waited out its busy
+    timeout and failed with "database is locked" until this one next committed."""
+    s = await _make_session(conn)
+    assert await task_repo.enqueue(conn, _task(s.id, "k")) is True
+    other = await db_mod.connect(tmp_cfg)
+    try:
+        await other.execute("PRAGMA busy_timeout=0")
+
+        assert await task_repo.enqueue(conn, _task(s.id, "k")) is False
+
+        assert conn.in_transaction is False
+        await other.execute("UPDATE sessions SET status='paused' WHERE id=?", (s.id,))
+        await other.commit()
+    finally:
+        await other.close()
+    assert await task_repo.count_by_status(conn, s.id) == {"pending": 1}
+
+
+@pytest.mark.asyncio
+async def test_a_task_for_an_unknown_session_is_an_error_not_a_duplicate(conn) -> None:
+    """Every IntegrityError was taken for an idempotency-key collision, so a task
+    that could not be stored at all was reported as already queued."""
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        await task_repo.enqueue(conn, _task("ses_missing", "k"))
 
 
 @pytest.mark.asyncio

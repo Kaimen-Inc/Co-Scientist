@@ -54,6 +54,7 @@ from ..storage.repos import hypotheses as hyp_repo
 from ..storage.repos import reviews as rev_repo
 from ..storage.repos import sessions as sess_repo
 from ..storage.repos import tasks as task_repo
+from ..storage.session_lock import SessionBusy, SessionLock
 from ..tools.registry import ToolRegistry
 from .base import AgentDeps, BaseAgent
 from .evolution import EvolutionAgent
@@ -104,10 +105,12 @@ class Supervisor:
     ) -> str:
         conn = await db_mod.connect(self.cfg)
         session_id: str | None = None
+        lock: SessionLock | None = None
         try:
             if resume_session_id is None:
                 session = await self._create_session(conn, goal, preferences_text, wall_clock_seconds)
                 session_id = session.id
+                lock = self._lock(session.id)
                 bind(session_id=session.id)
                 log.info(
                     "session_started",
@@ -133,6 +136,8 @@ class Supervisor:
 
                 await self._enqueue_initial_tasks(conn, session.id, n_initial)
             else:
+                # Before anything is touched: a run that is alive owns its leases.
+                lock = self._lock(resume_session_id)
                 session = await self._reopen_session(
                     conn, resume_session_id, wall_clock_seconds, n_initial
                 )
@@ -168,7 +173,20 @@ class Supervisor:
                     await sess_repo.set_status(conn, session_id, "failed")
             raise
         finally:
+            if lock is not None:
+                lock.release()
             await conn.close()
+
+    def _lock(self, session_id: str) -> SessionLock:
+        """The session's lock, held until the caller releases it.
+
+        One process runs a session at a time. `resume` takes a session back from
+        the run that owned it, so it must first be sure that run is gone.
+        """
+        lock = SessionLock(self.cfg, session_id)
+        if not lock.acquire():
+            raise SessionBusy(f"session {session_id} is already running in another process")
+        return lock
 
     # ----------------------------- session bootstrap ----------------------------- #
 
@@ -220,9 +238,12 @@ class Supervisor:
     ) -> Session:
         """Make a paused, interrupted or finished session ready to run again.
 
-        Resuming means the run that owned the session is gone, so everything it
-        held is taken back: leases last minutes and would otherwise strand its
-        in-flight tasks, and a session with no pending work looks finished.
+        Resuming means the run that owned the session is gone (the caller holds
+        its lock, so none is alive), so everything it held is taken back: leases
+        last minutes and would otherwise strand its in-flight tasks, and a
+        session with no pending work looks finished.
+        Whatever the last stop cancelled comes back too, or a session that was
+        aborted, or ran out of time or budget, would find nothing to do.
         """
         session = await sess_repo.fetch(conn, session_id)
         if session is None:
@@ -233,6 +254,8 @@ class Supervisor:
             conn, session.id, max_attempts=self.cfg.lease.max_attempts, expired_only=False,
         )
         log.info("leases_reclaimed", **reclaimed)
+        requeued = await task_repo.requeue_cancelled(conn, session.id)
+        log.info("cancelled_tasks_requeued", n=requeued)
 
         # The CLI has no unpause, so `resume` is it. A paused status left in
         # place would send the new loop straight back to sleep.
@@ -357,7 +380,21 @@ class Supervisor:
                 # inside another's multi-statement write, and BEGIN IMMEDIATE
                 # fails with "cannot start a transaction within a transaction".
                 # Separate connections queue on SQLite's write lock instead.
-                task_conn = await db_mod.connect(self.cfg)
+                try:
+                    task_conn = await db_mod.connect(self.cfg)
+                except Exception as e:
+                    # No connection (a locked database, too many open files).
+                    # Left alone this ends the asyncio task, strands the row as
+                    # `leased` until its lease runs out, and nobody sees why.
+                    # The main connection records the failure, so the task is
+                    # retried or dead-lettered like any other.
+                    log.exception("task_connect_failed", err=str(e), task_id=t.id)
+                    with contextlib.suppress(Exception):
+                        await task_repo.fail(
+                            conn, t.id, error=f"connect failed: {e}",
+                            max_attempts=self.cfg.lease.max_attempts,
+                        )
+                    return
                 try:
                     await _execute(task_conn, t)
                 except Exception as e:
@@ -371,7 +408,13 @@ class Supervisor:
                             max_attempts=self.cfg.lease.max_attempts,
                         )
                 finally:
-                    await task_conn.close()
+                    # Nothing is left to do for the task, so a failure to close
+                    # must not end the asyncio task in error or replace the
+                    # outcome that is being handled.
+                    try:
+                        await task_conn.close()
+                    except Exception as e:
+                        log.warning("task_connection_close_failed", err=str(e), task_id=t.id)
 
         async def _cancel_inflight() -> None:
             nonlocal inflight
@@ -632,47 +675,40 @@ class Supervisor:
         if n_cancel:
             log.info("unfinished_tasks_cancelled", n=n_cancel)
 
-        # Try to run the proper final overview via metareview if the agent exists.
-        # Fall back to the stub if metareview is not yet wired in (older builds).
+        agent = MetaReviewAgent(deps)
+        # A session can be finalized more than once (resume after done or
+        # abort), so each run needs its own task. With a fixed key the second
+        # enqueue was ignored, the model call wrote a transcript for a task
+        # row that did not exist, the foreign key failed, and the paid-for
+        # overview was thrown away.
+        final_task_id = ids.task_id()
+        final_task = Task(
+            id=final_task_id, session_id=session.id,
+            created_at=datetime.now(UTC),
+            agent="metareview", action="GenerateFinalResearchOverview",
+            target_id=None, payload={}, priority=1, status="pending",
+            idempotency_key=f"{session.id}::metareview::final::{final_task_id}",
+        )
+        await task_repo.enqueue(conn, final_task)
+        await task_repo.mark_in_progress(conn, final_task.id)
         try:
-            from .metareview import MetaReviewAgent
-
-            agent = MetaReviewAgent(deps)
-            # A session can be finalized more than once (resume after done or
-            # abort), so each run needs its own task. With a fixed key the second
-            # enqueue was ignored, the model call wrote a transcript for a task
-            # row that did not exist, the foreign key failed, and the paid-for
-            # overview was thrown away.
-            final_task_id = ids.task_id()
-            final_task = Task(
-                id=final_task_id, session_id=session.id,
-                created_at=datetime.now(UTC),
-                agent="metareview", action="GenerateFinalResearchOverview",
-                target_id=None, payload={}, priority=1, status="pending",
-                idempotency_key=f"{session.id}::metareview::final::{final_task_id}",
-            )
-            await task_repo.enqueue(conn, final_task)
-            await task_repo.mark_in_progress(conn, final_task.id)
-            try:
-                result = await agent.execute(final_task)
-                overview_path = result.extra.get("overview_path")
-                if overview_path:
-                    await sess_repo.set_final_overview(conn, session.id, overview_path)
-                await task_repo.complete(conn, final_task.id)
-            except Exception as e:
-                log.exception("final_overview_failed", err=str(e))
-                await task_repo.fail(conn, final_task.id, error=str(e),
-                                      max_attempts=self.cfg.lease.max_attempts)
-                overview_path = await self._write_simple_overview(conn, session)
+            result = await agent.execute(final_task)
+            overview_path = result.extra.get("overview_path")
+            if overview_path:
                 await sess_repo.set_final_overview(conn, session.id, overview_path)
-        except ImportError:
+            await task_repo.complete(conn, final_task.id)
+        except Exception as e:
+            log.exception("final_overview_failed", err=str(e))
+            # Dead, not requeued: the plain overview below stands in for it, and a
+            # task left in the queue would run again, mid-session, on the next resume.
+            await task_repo.fail(conn, final_task.id, error=str(e), max_attempts=1)
             overview_path = await self._write_simple_overview(conn, session)
             await sess_repo.set_final_overview(conn, session.id, overview_path)
 
         # Every stop ends `done` except an abort, which keeps the status the
-        # user set.
+        # user set, even one that arrived while the overview was being written.
         if stop_reason != StopReason.EXTERNAL:
-            await sess_repo.set_status(conn, session.id, "done")
+            await sess_repo.mark_done(conn, session.id)
 
         await self._emit(conn, session.id, "session_done",
                          {"stop_reason": stop_reason.value if stop_reason else None})

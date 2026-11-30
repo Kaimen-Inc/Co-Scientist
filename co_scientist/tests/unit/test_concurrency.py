@@ -22,6 +22,7 @@ from co_scientist.models import (
     Session,
     Task,
     TaskResult,
+    TournamentMatch,
 )
 from co_scientist.models.hypothesis import HypothesisState
 from co_scientist.models.task import TaskAction, TaskAgent
@@ -92,6 +93,43 @@ async def test_matches_that_share_a_hypothesis_do_not_lose_updates(conn) -> None
     assert await _elo(conn, b) == 1184.0
     assert await _elo(conn, c) == 1184.0
     assert sum([await _elo(conn, h) for h in (a, b, c)]) == 3600.0
+
+
+async def _match_row(conn, match_id: str) -> tuple[float, float, float, float]:
+    async with conn.execute(
+        "SELECT elo_a_before, elo_b_before, elo_a_after, elo_b_after"
+        " FROM tournament_matches WHERE id=?",
+        (match_id,),
+    ) as cur:
+        row = await cur.fetchone()
+    return tuple(row)
+
+
+async def test_a_match_row_records_the_ratings_the_hypotheses_really_had(conn) -> None:
+    """Both matches were worked out from A at 1200, but the second was applied to
+    an A that the first had already moved to 1216. Its row kept the worked-out
+    1200 -> 1216, so the dashboard showed A at 1216 after a match that left it at
+    1232."""
+    await _session(conn)
+    a = await _hypothesis(conn, "a")
+    b = await _hypothesis(conn, "b")
+    c = await _hypothesis(conn, "c")
+
+    for match_id, loser in (("m1", b), ("m2", c)):
+        await tourney_repo.insert_match(conn, TournamentMatch(
+            id=match_id, session_id=SID, created_at=_now(), hyp_a=a, hyp_b=loser,
+            mode="pairwise", winner="a", elo_a_before=1200.0, elo_b_before=1200.0,
+            elo_a_after=1216.0, elo_b_after=1184.0,
+        ))
+        await tourney_repo.apply_elo_update(
+            conn, match_id=match_id, hyp_a=a, hyp_b=loser, winner="a",
+            elo_a_before=1200.0, elo_b_before=1200.0,
+            elo_a_after=1216.0, elo_b_after=1184.0,
+        )
+
+    assert await _match_row(conn, "m1") == (1200.0, 1200.0, 1216.0, 1184.0)
+    assert await _match_row(conn, "m2") == (1216.0, 1200.0, 1232.0, 1184.0)
+    assert await _elo(conn, a) == 1232.0
 
 
 async def test_replaying_a_match_changes_nothing(conn) -> None:
