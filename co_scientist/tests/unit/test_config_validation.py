@@ -7,6 +7,7 @@ provider quietly became a different vendor's bill.
 
 from __future__ import annotations
 
+import itertools
 import tomllib
 from pathlib import Path
 
@@ -17,12 +18,15 @@ from typer.testing import CliRunner
 from co_scientist.cli import app
 from co_scientist.config import (
     RESOURCES_DIR,
+    ROUTE_KEYS,
     BudgetSharesCfg,
     Config,
     ConfigError,
+    ModelsCfg,
     ThinkingCfg,
     load_config,
 )
+from co_scientist.llm.routing import route, thinking_budget_for
 
 
 def _overlay(tmp_path: Path, text: str) -> Path:
@@ -265,6 +269,113 @@ def test_every_problem_in_one_file_is_reported_with_its_bound(tmp_path: Path) ->
 def test_every_shipped_toml_loads_as_a_config(path: Path) -> None:
     """A shipped example must satisfy every rule above, or a fresh install fails to start."""
     load_config(path)
+
+
+@pytest.mark.parametrize(
+    ("dotted", "value"),
+    [
+        ("web_search.provider", "bravo"),
+        ("web_search.provider", ""),
+        ("embeddings.provider", "voyge"),
+        ("embeddings.provider", ""),
+    ],
+)
+def test_a_provider_the_code_does_not_know_is_rejected(
+    tmp_path: Path, dotted: str, value: str
+) -> None:
+    """Both used to load: `bravo` quietly searched with Tavily, and `voyge` made every
+    `make_embedder` call raise, which each caller swallowed, so dedup and clustering
+    were off for the whole run."""
+    _assert_rejected(tmp_path, dotted, f'"{value}"')
+
+
+def test_a_misspelled_search_provider_lists_the_ones_that_exist(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError) as caught:
+        load_config(_overlay(tmp_path, '[web_search]\nprovider = "bravo"\n'))
+
+    assert "'tavily'" in str(caught.value)
+    assert "'brave'" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("section", "given", "expected"),
+    [
+        ("web_search", " Brave ", "brave"),
+        ("embeddings", "Voyage", "voyage"),
+        ("embeddings", "HASH", "hash"),
+    ],
+)
+def test_a_provider_name_is_lower_cased_as_the_code_that_reads_it_does(
+    tmp_path: Path, section: str, given: str, expected: str
+) -> None:
+    cfg = load_config(_overlay(tmp_path, f'[{section}]\nprovider = "{given}"\n'))
+
+    assert getattr(cfg, section).provider == expected
+
+
+def test_a_thinking_mode_that_no_agent_routes_by_is_rejected(tmp_path: Path) -> None:
+    overlay = _overlay(tmp_path, '[llm.gemini.thinking_by_mode]\n"generation.literture" = "high"\n')
+
+    with pytest.raises(ConfigError) as caught:
+        load_config(overlay)
+
+    message = str(caught.value)
+    assert str(overlay) in message
+    assert "llm.gemini.thinking_by_mode" in message
+    assert "'generation.literture'" in message
+    assert "generation.literature" in message.replace("'generation.literture'", "")
+
+
+def test_the_thinking_budget_name_is_not_a_route_key(tmp_path: Path) -> None:
+    """`[thinking] metareview_feedback` is routed as `metareview.system`."""
+    overlay = _overlay(tmp_path, '[llm.gemini.thinking_by_mode]\n"metareview.feedback" = "high"\n')
+
+    with pytest.raises(ConfigError, match=r"unknown mode 'metareview\.feedback'"):
+        load_config(overlay)
+
+
+def test_every_route_key_is_accepted_as_a_thinking_mode(tmp_path: Path) -> None:
+    body = "".join(f'"{key}" = "low"\n' for key in sorted(ROUTE_KEYS))
+
+    cfg = load_config(_overlay(tmp_path, "[llm.gemini.thinking_by_mode]\n" + body))
+
+    assert set(cfg.llm.gemini.thinking_by_mode) == ROUTE_KEYS
+
+
+def test_the_commented_example_in_the_shipped_config_is_valid(tmp_path: Path) -> None:
+    """It is what a user copies, so a renamed mode must not leave it stale."""
+    lines = (RESOURCES_DIR / "default.toml").read_text(encoding="utf-8").splitlines()
+    start = lines.index("# [llm.gemini.thinking_by_mode]")
+    example = [line.removeprefix("# ") for line in itertools.takewhile(lambda x: x.startswith("#"), lines[start:])]
+
+    cfg = load_config(_overlay(tmp_path, "\n".join(example)))
+
+    assert cfg.llm.gemini.thinking_by_mode
+
+
+def test_every_route_key_is_a_route_the_router_has() -> None:
+    """A key that `thinking_by_mode` accepts but `route()` never produces is a setting that does nothing.
+
+    Every model field gets its own name, so a route with an entry of its own comes
+    back with that name, and an unknown one falls through to `generation`. That is
+    why the generation modes cannot be told apart this way and are skipped.
+    """
+    cfg = Config(models=ModelsCfg(**{name: name for name in ModelsCfg.model_fields}))
+
+    for key in sorted(ROUTE_KEYS):
+        agent, _, mode = key.partition(".")
+        if agent != "generation":
+            assert route(cfg, agent, mode or None).model != "generation", key
+
+
+def test_every_thinking_budget_is_reachable_from_a_route_key() -> None:
+    """The other way round: a mode with its own thinking budget can be given a level."""
+    names = ThinkingCfg.model_fields
+    cfg = Config(thinking=ThinkingCfg(**{name: n for n, name in enumerate(names, start=1)}))
+
+    reached = {thinking_budget_for(cfg, key) for key in ROUTE_KEYS}
+
+    assert set(range(1, len(names) + 1)) <= reached
 
 
 def _sections() -> list[tuple[str, type[BaseModel]]]:

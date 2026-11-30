@@ -14,6 +14,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     NonNegativeInt,
@@ -61,6 +62,17 @@ _Fraction = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 _NonNegativeFloat = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
+def _lowered(value: Any) -> Any:
+    """Provider names are matched case-insensitively, as the code that reads them does."""
+    return value.strip().lower() if isinstance(value, str) else value
+
+
+# A provider the code does not know is an error here, not a quiet fallback later:
+# `bravo` would search with Tavily, and `voyge` would switch embeddings off.
+_EmbeddingsProvider = Annotated[Literal["voyage", "openai", "hash"], BeforeValidator(_lowered)]
+_SearchProvider = Annotated[Literal["tavily", "brave"], BeforeValidator(_lowered)]
+
+
 class RunCfg(_Section):
     concurrency: PositiveInt = 4
     max_ideas: PositiveInt = 60
@@ -91,7 +103,7 @@ class EmbeddingsCfg(_Section):
     detects the mismatch and rebuilds rather than corrupting the index.
     """
 
-    provider: str = "voyage"
+    provider: _EmbeddingsProvider = "voyage"
     model: str = "voyage-3-large"
     dim: PositiveInt = 1024
 
@@ -228,7 +240,7 @@ class LeaseCfg(_Section):
 
 
 class WebSearchCfg(_Section):
-    provider: str = "tavily"
+    provider: _SearchProvider = "tavily"
     max_results: PositiveInt = 8
 
 
@@ -311,6 +323,30 @@ class CodexCliCfg(_Section):
 
 ThinkingLevel = Literal["default", "minimal", "low", "medium", "high"]
 
+# The keys the agents route by: "agent.mode", or the bare agent where it has no
+# mode. `routing.route` is the source of truth; a test fails if the two drift.
+ROUTE_KEYS = frozenset(
+    {
+        "parse_goal",
+        "classifier",
+        "judge",
+        "generation.literature",
+        "generation.debate",
+        "reflection.full",
+        "reflection.verification",
+        "reflection.observation",
+        "ranking.pairwise",
+        "ranking.debate",
+        "ranking.priority",
+        "evolution.combine",
+        "evolution.out_of_box",
+        "evolution.feasibility",
+        "evolution.simplify",
+        "metareview.system",
+        "metareview.final",
+    }
+)
+
 
 class GeminiProviderCfg(_Section):
     """Gemini reasoning controls for the OpenAI-compatible endpoint.
@@ -322,6 +358,18 @@ class GeminiProviderCfg(_Section):
 
     thinking_level: ThinkingLevel = "default"
     thinking_by_mode: dict[str, ThinkingLevel] = Field(default_factory=dict)
+
+    @field_validator("thinking_by_mode")
+    @classmethod
+    def _known_modes(cls, value: dict[str, ThinkingLevel]) -> dict[str, ThinkingLevel]:
+        """A misspelled mode matches no route, so its level would never apply."""
+        unknown = sorted(set(value) - ROUTE_KEYS)
+        if unknown:
+            raise ValueError(
+                f"unknown mode {', '.join(map(repr, unknown))}; "
+                f"use any of: {', '.join(sorted(ROUTE_KEYS))}"
+            )
+        return value
 
 
 class LLMCfg(_Section):

@@ -269,6 +269,8 @@ def effort_for_thinking_tokens(thinking_tokens: int, *, top: str = "max") -> str
 def route(cfg: Config, agent: str, mode: str | None = None, *, degraded: bool = False) -> ModelRoute:
     """Pick a model for a given (agent, mode). If `degraded`, walk one step down."""
     m = cfg.models
+    # Keep `config.ROUTE_KEYS` in step with these keys: it decides which
+    # `[llm.gemini.thinking_by_mode]` keys load. A test compares the two.
     model = {
         ("generation", "literature"):  m.generation,
         ("generation", "debate"):      m.generation,
