@@ -79,6 +79,17 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         wall_clock_seconds: int = Form(cfg.run.wall_clock_seconds),
     ) -> RedirectResponse:
         from ..agents.supervisor import Supervisor
+        from ..llm.provider import check_backend
+
+        # The run starts in the background, so a backend that cannot serve it
+        # would only show up later as a `running` session that never gets anywhere.
+        # A CLI backend is probed with a subprocess, so keep it off the event loop.
+        status = await asyncio.to_thread(check_backend, cfg)
+        if not status.ok:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Backend {status.backend} is not ready: {status.detail}",
+            )
 
         # Hand the Supervisor a fresh Config copy so per-session knobs don't leak.
         sup_cfg = cfg.model_copy(deep=True)

@@ -58,7 +58,7 @@ def _main(
 
 def _require_backend(cfg) -> None:
     """Abort early if the configured backend has no usable credentials."""
-    from .llm.provider import check_backend, check_models
+    from .llm.provider import check_models
 
     # A warning, not a refusal: the check is a naming heuristic, and an exotic
     # but valid endpoint should not be blocked by it. Printed here because this
@@ -66,6 +66,13 @@ def _require_backend(cfg) -> None:
     # model call — a 404 once the session is already going.
     for problem in check_models(cfg):
         console.print(f"[yellow]warning:[/yellow] {problem}")
+
+    _require_ready(cfg)
+
+
+def _require_ready(cfg) -> None:
+    """Exit 1 with the reason unless the backend `cfg` selects can be used."""
+    from .llm.provider import check_backend
 
     status = check_backend(cfg)
     if status.ok:
@@ -551,6 +558,10 @@ def eval_cmd(
         )
         raise typer.Exit(2)
 
+    # The judge is a model call. Offline mode makes none, so it needs no backend.
+    if not offline:
+        _require_backend(cfg)
+
     if agent:
         result = asyncio.run(run_agent(cfg, agent, offline=offline))
     else:
@@ -707,6 +718,17 @@ def bench_cmd(
         console.print(f"[red]--judge must look like backend:model, got {judge!r}[/red]")
         raise typer.Exit(2)
     judge_provider, judge_model = judge.split(":", 1)
+
+    # Every backend the bench touches must be usable, not just the one
+    # `[llm] provider` names. Fail now, before a generation call is paid for.
+    # The judge only counts when matches are played.
+    providers = {c.provider for c in candidates}
+    if matches > 0:
+        providers.add(judge_provider)
+    for provider in sorted(providers):
+        probe = cfg.model_copy(deep=True)
+        probe.llm.provider = provider
+        _require_ready(probe)
 
     outcome = asyncio.run(
         run_bench(

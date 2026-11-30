@@ -9,23 +9,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from unittest.mock import AsyncMock
 
 import pytest
-from typer.testing import CliRunner, Result
+from typer.testing import Result
 
-from co_scientist.cli import app
 from co_scientist.config import Config
 
 Invoke = Callable[..., Result]
-
-
-@pytest.fixture
-def cli(monkeypatch: pytest.MonkeyPatch, tmp_cfg: Config) -> Invoke:
-    monkeypatch.setenv("COLUMNS", "200")
-    monkeypatch.setattr("co_scientist.cli.setup_logging", lambda level="INFO": None)
-    monkeypatch.setattr("co_scientist.cli.load_config", lambda extra=None: tmp_cfg)
-    runner = CliRunner()
-    return lambda *args: runner.invoke(app, list(args))
 
 
 def test_eval_rejects_an_unknown_agent(cli: Invoke) -> None:
@@ -66,3 +57,46 @@ def test_eval_offline_runs_an_agent_that_has_fixtures(cli: Invoke) -> None:
     report = json.loads(result.output)
     assert report["agent"] == "ranking"
     assert report["n_fixtures"] >= 1
+
+
+# --------------------------------------------------------------------------- #
+# The judge needs a backend, so `eval` checks for one before it starts.
+
+
+@pytest.mark.parametrize("args", [("eval", "generation"), ("eval",)])
+def test_eval_refuses_to_start_when_the_judge_backend_is_not_ready(
+    cli: Invoke, keyless: Config, monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...]
+) -> None:
+    """Without this, every fixture is judged, fails on the missing key, and is
+    reported as a 0.0 score: a full run that measures nothing."""
+    ran = AsyncMock()
+    monkeypatch.setattr("co_scientist.cli.run_agent", ran)
+    monkeypatch.setattr("co_scientist.cli.run_all", ran)
+
+    result = cli(*args)
+
+    assert result.exit_code == 1
+    assert "Backend openrouter is not ready" in result.output
+    assert "OPENROUTER_API_KEY" in result.output
+    ran.assert_not_called()
+
+
+def test_eval_runs_once_the_judge_backend_is_ready(
+    cli: Invoke, keyless: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+    ran = AsyncMock(return_value={"agent": "generation", "n_fixtures": 1})
+    monkeypatch.setattr("co_scientist.cli.run_agent", ran)
+
+    result = cli("eval", "generation")
+
+    assert result.exit_code == 0
+    ran.assert_awaited_once()
+
+
+def test_eval_offline_needs_no_backend(cli: Invoke, keyless: Config) -> None:
+    """Offline mode makes no judge call, so a missing key must not block it."""
+    result = cli("eval", "ranking", "--offline")
+
+    assert result.exit_code == 0
+    assert json.loads(result.output)["agent"] == "ranking"
