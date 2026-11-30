@@ -79,6 +79,7 @@ class RankingCfg(BaseModel):
     elo_initial: int = 1200
     debate_when_matches_lt: int = 2
     debate_when_elo_delta_lt: int = 50
+    # The next two are not read by any code: BatchPool (llm/batch.py) is not wired.
     batch_below_decile: bool = True
     batch_submit_every_seconds: int = 1800
     p_new: float = 0.4
@@ -123,7 +124,7 @@ class ModelsCfg(BaseModel):
     Values go verbatim to the vendor SDK, or to the CLI's `--model` flag, so
     they must match the family in `[llm] provider`. The defaults are OpenRouter
     ids to match the default provider; every one is in
-    `routing.OPENROUTER_PRICE_TABLE`, so cost estimates and the degrade chain
+    `routing.PRICE_TABLE`, so cost estimates and the degrade chain
     both resolve.
 
     Two tiers is the whole design — a stronger model for the reasoning-heavy
@@ -315,8 +316,8 @@ class LLMCfg(BaseModel):
       multi-vendor routing possible in a single session. Set OPENROUTER_API_KEY
       (or OPENAI_API_KEY). Optional attribution in [llm.openrouter].
     - "anthropic" — Claude via the official Anthropic SDK. Cache breakpoints,
-      extended thinking, and the Batch API are only available under this
-      provider.
+      extended thinking, and the Batch API client in `llm/batch.py` (not
+      wired yet: nothing calls it) are only available under this provider.
     - "openai" — OpenAI Chat Completions. Extended reasoning is translated
       to `reasoning_effort` for the o-series models; cache breakpoints are
       stripped.
@@ -417,6 +418,8 @@ class Config(BaseModel):
         return self.data_dir / "vectors" / session_id
 
     def session_log_path(self, session_id: str) -> Path:
+        # Unused: nothing writes a per-session log file (logs go to stdout; see
+        # `logging.add_session_sink`, which is never called).
         return self.data_dir / "logs" / f"session-{session_id}.jsonl"
 
 
@@ -533,10 +536,13 @@ def has_llm_key(cfg: Config) -> bool:
 
 
 def has_embeddings_key(cfg: Config) -> bool:
-    """True if real embeddings are available for the configured provider.
+    """True if a Voyage or an OpenAI embeddings key is set, whatever the provider.
 
-    Otherwise dedup falls back to the hash embedder (see vectors/embedder.py).
-    `make_embedder` walks Voyage → OpenAI → hash, so either key counts.
+    This is provider-blind, so it can disagree with what `make_embedder` builds:
+    with `[embeddings] provider = "hash"` it is still True, and with provider
+    "openai" a Voyage key makes it True although `make_embedder` never falls back
+    to Voyage from there. To report what actually runs, use
+    `vectors.embedder.describe_embedder`.
     """
     def _set(name: str) -> bool:
         return bool(getattr(cfg.secrets, name, "") or os.environ.get(name))

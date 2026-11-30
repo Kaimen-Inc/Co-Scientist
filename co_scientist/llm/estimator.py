@@ -1,8 +1,9 @@
 """Pre-flight cost estimator.
 
-Given a parsed ResearchPlan and config, predict the session's expected USD
-spend. Used by `co-scientist run` to surface a warning before launching when
-the estimate is more than ~1.2x the budget.
+Given the config (and optional `max_ideas` / `max_matches_per_idea` overrides),
+predict the session's expected USD spend. It runs before the goal is parsed, so
+there is no ResearchPlan to read. Used by `co-scientist run` to surface a
+warning before launching when the estimate is more than ~1.2x the budget.
 """
 
 from __future__ import annotations
@@ -70,9 +71,11 @@ def estimate(cfg: Config, *, max_ideas: int | None = None,
     matches_per = max_matches_per_idea or cfg.run.max_matches_per_idea
     n_matches = n_ideas * matches_per // 2  # each match counts for both sides
     n_evolutions = int(n_ideas * 0.4)
-    # n_reviews is implicit in the rows below (full + verification per hypothesis).
+    # n_reviews is implicit in the rows below (one full review per hypothesis).
     n_meta_periodic = max(1, n_matches // 50)
 
+    # Only bill agent actions the Supervisor actually schedules.
+    # test_estimator cross-checks the review rows against its follow-up rules.
     rows = [
         CallEstimate(
             label="parse_goal", n_calls=1, model=cfg.models.parse_goal,
@@ -86,11 +89,10 @@ def estimate(cfg: Config, *, max_ideas: int | None = None,
             label="reflection.full", n_calls=n_ideas, model=cfg.models.reflection,
             input_tokens_each=16_000, output_tokens_each=2_000, cache_ratio=0.55,
         ),
-        CallEstimate(
-            label="reflection.verification", n_calls=n_ideas,
-            model=cfg.models.reflection,
-            input_tokens_each=14_000, output_tokens_each=3_000, cache_ratio=0.55,
-        ),
+        # A "reflection.verification" row (14k in, 3k out per hypothesis) returns
+        # here once the Supervisor schedules verification reviews. It used to be
+        # billed unconditionally, which put about 23% of the default estimate on
+        # calls that nothing makes.
         CallEstimate(
             label="ranking_pairwise", n_calls=n_matches,
             model=cfg.models.ranking_pairwise,

@@ -1,20 +1,27 @@
 """Anthropic Batch API support for sub-decile tournament matches.
 
-The Batch API is ~50% cheaper than synchronous Messages calls but takes up to
-24 h to complete. We use it for tournament matches between low-Elo pairs where
-the freshness of the verdict doesn't matter much — the high-Elo head of the
-leaderboard stays on the synchronous path so the final overview reflects
-fresh judgments.
+STATUS: designed, not yet wired. Nothing in the product uses this module: the
+Supervisor never creates a BatchPool or calls submit_batch(), and the Ranking
+agent never enqueues a match for batch, so every tournament match runs
+synchronously on every provider. Only the unit tests instantiate BatchPool.
+The `[ranking] batch_below_decile` and `batch_submit_every_seconds` settings
+are not read by any code either. What follows describes the intended design.
 
-This module owns:
+The Batch API is ~50% cheaper than synchronous Messages calls but takes up to
+24 h to complete. The idea is to use it for tournament matches between low-Elo
+pairs where the freshness of the verdict doesn't matter much. The high-Elo
+head of the leaderboard would stay on the synchronous path so the final
+overview reflects fresh judgments.
+
+This module provides:
 - BatchedMatch dataclass + per-session in-memory queue of pending matches.
 - submit_batch(): drains the queue into one batch request.
-- poll_batch(): checks for completion + extracts verdicts.
-- A small reconciler that turns completed batch results into rows in
-  tournament_matches + elo_journal (same idempotent path as RankingAgent).
+- poll_handles(): checks submitted batches for completion.
 
-The Ranking agent decides whether to enqueue a match for batch (low-decile)
-or run it synchronously. The Supervisor calls submit_batch() periodically.
+Still to build: the code that turns completed batch results into rows in
+tournament_matches + elo_journal (the same idempotent path as RankingAgent),
+the Ranking agent's decision to enqueue a match instead of running it, and a
+Supervisor loop that calls submit_batch() and poll_handles() periodically.
 """
 
 from __future__ import annotations
@@ -61,9 +68,10 @@ class BatchHandle:
 class BatchPool:
     """In-memory queue of pending matches, drained by submit_batch().
 
-    The Supervisor owns one pool. Matches are added by RankingAgent (when it
-    determines the pair is sub-decile) and the Supervisor periodically calls
-    submit_batch + poll_handles.
+    Not wired into the product: no Supervisor owns a pool, RankingAgent never
+    enqueues into one, and nothing calls submit_batch or poll_handles outside
+    the unit tests. The intended design is one pool per Supervisor, fed by
+    RankingAgent for sub-decile pairs and drained periodically.
     """
 
     def __init__(self, cfg: Config) -> None:

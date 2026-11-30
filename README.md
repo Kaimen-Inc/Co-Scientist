@@ -4,20 +4,28 @@ An open source re-implementation of Google's **AI co-scientist** ([Gottweis et a
 
 **It runs on an LLM API key or on your Claude Code / Codex subscription.** The default routes everything through **OpenRouter**, so one key reaches 200+ models from every vendor and `[models]` can mix them per agent. You can also point `[llm] provider` at Anthropic, OpenAI, or Gemini directly, or at a local `claude -p` / `codex exec` CLI that authenticates with its own OAuth login and bills nothing per token. Under the CLI backends, structured output and citation provenance come back through a bundled MCP server. Either way the agents are identical — see [LLM backend](#llm-backend).
 
-The agent roster, prompts, and control flow follow the paper. Source materials that were used to instruct the coding agent (mainly Claude Code) include:
+The agent roster, prompts, and control flow follow the paper, except where marked "designed, not yet wired" below.
+Source materials that were used to instruct the coding agent (mainly Claude Code) include:
 
-- [`reference/8 Pseudocode of Co-Scientist agents`](reference/) — the supplementary pseudocode for Supervisor, Generation, Reflection, Ranking, Evolution, Proximity, Meta-review.
-- [`reference/9 Prompts for the specialized agents in .md`](reference/) — the per-agent prompts from the paper's supplement, used verbatim (modulo Jinja interpolation) in [`co_scientist/resources/prompts/`](co_scientist/resources/prompts/).
-- [`reference/AICoScientist-*.png`](reference/) — the architecture and component diagrams from the paper.
+- `reference/8 Pseudocode of Co-Scientist agents`: the supplementary pseudocode for Supervisor, Generation, Reflection, Ranking, Evolution, Proximity, Meta-review.
+- `reference/9 Prompts for the specialized agents in .md`: the per-agent prompts from the paper's supplement, used verbatim (modulo Jinja interpolation) in [`co_scientist/resources/prompts/`](co_scientist/resources/prompts/).
+- `reference/AICoScientist-*.png`: the architecture and component diagrams from the paper.
+
+The `reference/` directory is gitignored, so a fresh clone does not contain these files.
 
 The agents:
 
-- **Generation** — proposes hypotheses via literature review and simulated scientific debate.
-- **Reflection** — reviews hypotheses for novelty, correctness, and testability; deep-verifies the underlying assumptions.
-- **Ranking** — runs an Elo tournament with simulated debates between hypotheses.
-- **Evolution** — combines, simplifies, makes more feasible, or out-of-box-reimagines top-ranked hypotheses.
-- **Proximity** — embeds and clusters hypotheses to drive dedup and informative tournament pairings.
-- **Meta-review** — synthesizes system-wide feedback and the final research overview.
+- **Generation**: proposes hypotheses via tool-driven literature review.
+  The paper's simulated scientific debate (`generation.debate`) is designed, not yet wired.
+  Its prompt template exists, but the agent raises `NotImplementedError` for any strategy other than `literature`.
+- **Reflection**: reviews hypotheses for novelty, correctness, and testability (the `full` review).
+  Deep verification of the underlying assumptions (`reflection.verification`) and the `observation` review are designed, not yet wired.
+  Their prompt templates exist, but the Supervisor never schedules them and the agent raises `NotImplementedError` for any kind other than `full`.
+- **Ranking**: runs an Elo tournament with simulated debates between hypotheses.
+- **Evolution**: combines, simplifies, or out-of-box-reimagines top-ranked hypotheses.
+  A `feasibility` rewrite is implemented in the agent, but the Supervisor never schedules it.
+- **Proximity**: embeds and clusters hypotheses to drive dedup and informative tournament pairings.
+- **Meta-review**: synthesizes system-wide feedback and the final research overview.
 
 A **Supervisor** parses the goal into a research plan and schedules agent tasks through a durable SQLite-backed queue with bounded concurrency.
 
@@ -55,8 +63,8 @@ This is an independent re-implementation in Python on top of pluggable LLM provi
             ▼                     ▼                             ▼
    ┌──────────────┐      ┌──────────────┐              ┌──────────────┐
    │  Generation  │ hyp  │  Reflection  │ review       │   Ranking    │
-   │  literature  │─────►│  full +      │─────────────►│ pairwise vs  │──► Elo
-   │  + debate    │      │  verification│              │   debate     │
+   │  literature  │─────►│  full        │─────────────►│ pairwise vs  │──► Elo
+   │  (+ debate*) │      │ (+ verify.*) │              │   debate     │
    └──────────────┘      └──────────────┘              └──────────────┘
             ▲                     ▲                             │
             │                     │ informative pairings        ▼
@@ -64,12 +72,16 @@ This is an independent re-implementation in Python on top of pluggable LLM provi
    │  Evolution   │◄─────│ Meta-review  │              │  Proximity   │
    │ combine /    │ feed │ system fdbk  │              │ FAISS embed  │
    │ simplify /   │ back │ + final      │              │ + cluster /  │
-   │ feasibility /│      │ overview     │              │ dedup        │
+   │ feasibility*/│      │ overview     │              │ dedup        │
    │ out_of_box   │      └──────────────┘              └──────────────┘
    └──────────────┘
             │
             ▼
        new hypotheses re-enter the cycle
+
+   * Designed, not yet wired: Generation debate, Reflection verification and
+     observation. Their prompts exist, but the agents raise NotImplementedError.
+     Evolution feasibility is implemented, but the Supervisor never schedules it.
 
 
   Shared infrastructure
@@ -136,7 +148,9 @@ co-scientist init
 co-scientist list
 ```
 
-`init` creates `data/` (artifacts, vectors, logs) and applies migrations to `data/co_scientist.db`. The output prints which backend it found and whether it is usable — a resolvable API key for an API provider, or the CLI's version and login state for a subscription backend.
+`init` creates `data/` (artifacts, vectors, and a `logs/` directory that nothing writes to yet) and applies migrations to `data/co_scientist.db`.
+The output prints which backend it found and whether it is usable: a resolvable API key for an API provider, or the CLI's version and login state for a subscription backend.
+Application logs are JSONL on stdout only; there is no per-session log file.
 
 ```bash
 co-scientist doctor    # backend readiness + MCP handshake, no model call
@@ -246,7 +260,7 @@ thinking_level = "medium"  # default | minimal | low | medium | high
 
 [llm.gemini.thinking_by_mode]
 "parse_goal" = "minimal"
-"reflection.verification" = "high"
+"reflection.full" = "high"
 "metareview.final" = "high"
 ```
 
@@ -282,7 +296,12 @@ Cost is estimated via `co_scientist/llm/routing.py`'s `PRICE_TABLE`; unknown mod
 | Tool / function call *(required)* | ✅    | ✅ native OpenAI; on other endpoints it must be supported or the run fails |
 | Extended reasoning          | ✅ via numeric `[thinking]` budgets | ✅ OpenAI reasoning models use `reasoning_effort`; Gemini uses optional `[llm.gemini]` semantic levels |
 | Prompt-cache breakpoints    | ✅          | ❌ (stripped before sending)                               |
-| Batch API (50%-off ranking) | ✅          | ❌ (Anthropic-only; other providers run all matches synchronously) |
+| Batch API (50%-off ranking) | ❌ not wired: the client in `llm/batch.py` is Anthropic-only and never called | ❌ |
+
+> The Batch API row is designed, not yet wired.
+> `BatchPool` in [`llm/batch.py`](co_scientist/llm/batch.py) is unit-tested but never instantiated by the Supervisor or the Ranking agent.
+> `[ranking] batch_below_decile` and `batch_submit_every_seconds` are not read by any code.
+> Every tournament match runs synchronously, on every provider.
 
 > For direct OpenAI and generic OpenAI-compatible endpoints, the reasoning-model check is a name heuristic ([`openai_client.py`](co_scientist/llm/openai_client.py) `_is_reasoning_model`). Model ids that do not match it still work, but do not receive a numeric `[thinking]` budget translated to `reasoning_effort`. The named Gemini provider uses its explicit semantic configuration instead.
 
@@ -307,11 +326,21 @@ max_parallel = 3          # bounded by the subscription rate limit, not CPU
 replace_system_prompt = true
 
 [models]
-# `--model` accepts full ids, and those are what `[thinking]` budgets and the
-# price table key off — so the defaults work unchanged under this backend.
-generation = "claude-opus-4-7"
-ranking_pairwise = "claude-sonnet-4-6"
-classifier = "claude-haiku-4-5-20251001"
+# Replace ALL of them. A key left out keeps its OpenRouter default
+# ("anthropic/claude-opus-4-7"), which `claude --model` does not accept, and
+# `co-scientist doctor` flags it. Full ids or the aliases "opus" / "sonnet" /
+# "haiku" both work, as long as there is no vendor prefix.
+parse_goal          = "claude-sonnet-4-6"
+generation          = "claude-opus-4-7"
+reflection          = "claude-opus-4-7"
+evolution           = "claude-opus-4-7"
+ranking_pairwise    = "claude-sonnet-4-6"
+ranking_debate      = "claude-sonnet-4-6"
+ranking_priority    = "claude-opus-4-7"
+metareview_feedback = "claude-sonnet-4-6"
+metareview_final    = "claude-opus-4-7"
+classifier          = "claude-haiku-4-5-20251001"
+judge               = "claude-sonnet-4-6"
 ```
 
 Every `ANTHROPIC_*`, `OPENAI_*` and `CLAUDE_CODE_USE_*` variable in your environment, plus `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN` and `AWS_BEARER_TOKEN_BEDROCK`, is **stripped from the CLI subprocess**
@@ -502,7 +531,7 @@ The auto-generated [`docs/BENCH_RESULTS.md`](docs/BENCH_RESULTS.md) (rebuild wit
 
 ### Mechanics
 
-- **Generation runs in parallel** per candidate under a deep-copied Config (`cfg.llm.provider`, `cfg.models.*`, thinking budgets zeroed for non-Anthropic).
+- **Generation runs in parallel** per candidate under a deep-copied Config (`cfg.llm.provider`, `cfg.models.*`, budget shares flattened onto generation; `[thinking]` budgets are kept as configured and each backend decides what to do with them).
 - **Round-robin pairings**: every pair plays `--matches` head-to-heads (one random hypothesis from each side per match).
 - **Structured verdict** via a forced `record_verdict` function call — no fragile `better idea: <N>` text parsing across providers.
 - Bench runs are **isolated from regular sessions** — they don't write to `tournament_matches` or affect any session's leaderboard.
@@ -525,7 +554,7 @@ co_scientist/
   obs/          # metrics (tokens, cost, cache hit ratio, latency)
   web/          # FastAPI + htmx + SSE UI + sanitized markdown renderer
   evals/        # per-agent + e2e + regression evals
-  tests/        # 213 unit tests + fixtures + smoke
+  tests/        # unit tests + fixtures + smoke
 config/
   default.toml
   prompts/      # 14 Jinja2 templates (one per agent.mode), derived from
@@ -534,7 +563,7 @@ docs/
   BENCH_RESULTS.md   # every bench ever run (auto-generated)
 scripts/
   build_bench_report.py
-reference/      # paper source materials (pseudocode, prompts, diagrams)
+reference/      # gitignored; paper source materials (pseudocode, prompts, diagrams)
 data/           # gitignored; runtime artifacts (SQLite, FAISS, transcripts)
 vendor/         # gitignored; pinned clone of google-deepmind/science-skills
 ```

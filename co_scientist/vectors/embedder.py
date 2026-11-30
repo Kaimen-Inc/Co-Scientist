@@ -179,6 +179,39 @@ def _warn_once(key: str) -> None:
         _log.warning(key)
 
 
+_WARN_VOYAGE_TO_OPENAI = "voyage_key_missing_using_openai_embeddings"
+_WARN_NO_KEY_TO_HASH = "no_embedding_key_using_hash_fallback"
+_WARN_OPENAI_TO_HASH = "openai_key_missing_using_hash_fallback"
+
+
+def _has_key(cfg: Config, name: str) -> bool:
+    return bool(getattr(cfg.secrets, name, "") or os.environ.get(name))
+
+
+def _select_embedder(cfg: Config) -> tuple[Embedder, str | None]:
+    """Pick the embedder for `cfg`, plus the fallback warning to log (or None).
+
+    The one place this decision is made: `make_embedder` acts on it and
+    `describe_embedder` reports it, so what `doctor` prints cannot drift from
+    what runs. The embedders returned hold config only (a network client is
+    created inside `embed`), and nothing is logged here.
+    """
+    provider = cfg.embeddings.provider.lower()
+    if provider == "voyage":
+        if _has_key(cfg, "VOYAGE_API_KEY"):
+            return VoyageEmbedder(cfg), None
+        if _has_key(cfg, "OPENAI_API_KEY"):
+            return OpenAIEmbedder(cfg), _WARN_VOYAGE_TO_OPENAI
+        return HashEmbedder(cfg), _WARN_NO_KEY_TO_HASH
+    if provider == "openai":
+        if _has_key(cfg, "OPENAI_API_KEY"):
+            return OpenAIEmbedder(cfg), None
+        return HashEmbedder(cfg), _WARN_OPENAI_TO_HASH
+    if provider == "hash":
+        return HashEmbedder(cfg), None
+    raise ValueError(f"unknown embeddings provider: {provider}")
+
+
 def make_embedder(cfg: Config) -> Embedder:
     """Construct an embedder honoring `cfg.embeddings.provider`.
 
@@ -187,23 +220,39 @@ def make_embedder(cfg: Config) -> Embedder:
     even when no embeddings credentials are set (just with weaker
     semantic quality in proximity / dedup).
     """
-    provider = cfg.embeddings.provider.lower()
-    if provider == "voyage":
-        if cfg.secrets.VOYAGE_API_KEY or os.environ.get("VOYAGE_API_KEY"):
-            return VoyageEmbedder(cfg)
-        if cfg.secrets.OPENAI_API_KEY or os.environ.get("OPENAI_API_KEY"):
-            _warn_once("voyage_key_missing_using_openai_embeddings")
-            return OpenAIEmbedder(cfg)
-        _warn_once("no_embedding_key_using_hash_fallback")
-        return HashEmbedder(cfg)
-    if provider == "openai":
-        if cfg.secrets.OPENAI_API_KEY or os.environ.get("OPENAI_API_KEY"):
-            return OpenAIEmbedder(cfg)
-        _warn_once("openai_key_missing_using_hash_fallback")
-        return HashEmbedder(cfg)
-    if provider == "hash":
-        return HashEmbedder(cfg)
-    raise ValueError(f"unknown embeddings provider: {provider}")
+    embedder, fallback_warning = _select_embedder(cfg)
+    if fallback_warning:
+        _warn_once(fallback_warning)
+    return embedder
+
+
+def describe_embedder(cfg: Config) -> str:
+    """One line saying which embedder `make_embedder(cfg)` builds, for `doctor` and `init`.
+
+    Plain text with no markup. It goes through the same `_select_embedder`
+    decision as `make_embedder`, so a configured `hash` provider, or one that
+    has fallen back to hash, reads as hash rather than as the model named in
+    `[embeddings] model`. It creates no network client, logs no warning, and
+    describes an unknown provider instead of raising.
+    """
+    try:
+        embedder, fallback_warning = _select_embedder(cfg)
+    except ValueError:
+        return (
+            f"unknown embeddings provider {cfg.embeddings.provider!r} "
+            "(expected voyage, openai or hash)"
+        )
+    if isinstance(embedder, VoyageEmbedder):
+        return f"{embedder.model} (Voyage)"
+    if isinstance(embedder, OpenAIEmbedder):
+        if fallback_warning == _WARN_VOYAGE_TO_OPENAI:
+            return f"{embedder.model} (OpenAI, fallback: VOYAGE_API_KEY not set)"
+        return f"{embedder.model} (OpenAI)"
+    if fallback_warning == _WARN_OPENAI_TO_HASH:
+        return "hash fallback: embeddings provider is openai but OPENAI_API_KEY is not set"
+    if fallback_warning == _WARN_NO_KEY_TO_HASH:
+        return "hash fallback: set VOYAGE_API_KEY or OPENAI_API_KEY for real dedup"
+    return "hash (local, token overlap only)"
 
 
 def _reset_fallback_warned_for_tests() -> None:
