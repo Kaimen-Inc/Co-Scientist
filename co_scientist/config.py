@@ -500,10 +500,13 @@ def has_llm_key(cfg: Config) -> bool:
 
 
 def has_embeddings_key(cfg: Config) -> bool:
-    """True if real embeddings are available for the configured provider.
+    """True if a Voyage or an OpenAI embeddings key is set, whatever the provider.
 
-    Otherwise dedup falls back to the hash embedder (see vectors/embedder.py).
-    `make_embedder` walks Voyage → OpenAI → hash, so either key counts.
+    This is provider-blind, so it can disagree with what `make_embedder` builds:
+    with `[embeddings] provider = "hash"` it is still True, and with provider
+    "openai" a Voyage key makes it True although `make_embedder` never falls back
+    to Voyage from there. To report what actually runs, use
+    `vectors.embedder.describe_embedder`.
     """
     def _set(name: str) -> bool:
         return bool(getattr(cfg.secrets, name, "") or os.environ.get(name))

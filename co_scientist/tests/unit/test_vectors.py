@@ -206,3 +206,119 @@ def test_fallback_warning_emits_once_per_process() -> None:
 
     # Exactly one warning marker recorded; subsequent calls hit the cache.
     assert {"openai_key_missing_using_hash_fallback"} == emb_mod._FALLBACK_WARNED
+
+
+# ----------------------------- describe_embedder ----------------------------- #
+
+
+def _embeddings_cfg(monkeypatch, provider: str, *, voyage: bool, openai: bool):
+    """A Config whose embedding keys are exactly the ones asked for.
+
+    Both the process environment and any local .env would otherwise decide the
+    outcome, and these tests are about the decision table, not the machine.
+    """
+    from co_scientist.config import Config
+
+    monkeypatch.delenv("VOYAGE_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    cfg = Config()
+    cfg.embeddings.provider = provider
+    cfg.secrets.VOYAGE_API_KEY = "voyage-fake" if voyage else ""
+    cfg.secrets.OPENAI_API_KEY = "openai-fake" if openai else ""
+    return cfg
+
+
+# (provider, voyage key set, openai key set) -> the class make_embedder builds.
+# Pinning the table here means a change to make_embedder's fallback chain fails
+# this test and forces a look at what `doctor` says about it.
+_EMBEDDER_DECISIONS = [
+    ("voyage", False, False, "HashEmbedder"),
+    ("voyage", False, True, "OpenAIEmbedder"),
+    ("voyage", True, False, "VoyageEmbedder"),
+    ("voyage", True, True, "VoyageEmbedder"),
+    ("openai", False, False, "HashEmbedder"),
+    ("openai", False, True, "OpenAIEmbedder"),
+    ("openai", True, False, "HashEmbedder"),      # openai never falls back to Voyage
+    ("openai", True, True, "OpenAIEmbedder"),
+    ("hash", False, False, "HashEmbedder"),
+    ("hash", False, True, "HashEmbedder"),
+    ("hash", True, False, "HashEmbedder"),
+    ("hash", True, True, "HashEmbedder"),
+]
+
+
+@pytest.mark.parametrize(("provider", "voyage", "openai", "expected"), _EMBEDDER_DECISIONS)
+def test_describe_embedder_agrees_with_make_embedder(
+    monkeypatch, provider: str, voyage: bool, openai: bool, expected: str
+) -> None:
+    from co_scientist.vectors.embedder import describe_embedder, make_embedder
+
+    cfg = _embeddings_cfg(monkeypatch, provider, voyage=voyage, openai=openai)
+    built = make_embedder(cfg)
+    described = describe_embedder(cfg)
+
+    assert type(built).__name__ == expected
+    if expected == "HashEmbedder":
+        assert described.startswith("hash"), described
+        # The row used to name the configured Voyage model here, though no
+        # Voyage call is ever made.
+        assert "voyage-3-large" not in described
+    else:
+        assert built.model in described
+        assert expected.removesuffix("Embedder") in described
+
+
+def test_describe_embedder_says_hash_when_hash_is_configured_even_with_a_voyage_key(
+    monkeypatch,
+) -> None:
+    from co_scientist.vectors.embedder import describe_embedder
+
+    cfg = _embeddings_cfg(monkeypatch, "hash", voyage=True, openai=False)
+    described = describe_embedder(cfg)
+    assert described.startswith("hash")
+    assert "voyage" not in described.lower()
+
+
+def test_describe_embedder_names_the_openai_fallback_model_not_the_voyage_one(
+    monkeypatch,
+) -> None:
+    from co_scientist.vectors.embedder import FALLBACK_OPENAI_MODEL, describe_embedder
+
+    cfg = _embeddings_cfg(monkeypatch, "voyage", voyage=False, openai=True)
+    described = describe_embedder(cfg)
+    assert FALLBACK_OPENAI_MODEL in described
+    assert cfg.embeddings.model not in described        # "voyage-3-large"
+    assert "fallback" in described
+
+
+def test_describe_embedder_hint_for_openai_without_its_key_names_the_right_key(
+    monkeypatch,
+) -> None:
+    """provider=openai does not fall back to Voyage, so a Voyage key is no help."""
+    from co_scientist.vectors.embedder import describe_embedder
+
+    cfg = _embeddings_cfg(monkeypatch, "openai", voyage=True, openai=False)
+    described = describe_embedder(cfg)
+    assert described.startswith("hash")
+    assert "OPENAI_API_KEY" in described
+
+
+def test_describe_embedder_describes_an_unknown_provider_instead_of_raising(
+    monkeypatch,
+) -> None:
+    from co_scientist.vectors.embedder import describe_embedder
+
+    cfg = _embeddings_cfg(monkeypatch, "typo", voyage=True, openai=True)
+    described = describe_embedder(cfg)
+    assert "unknown embeddings provider" in described
+    assert "typo" in described
+
+
+def test_describe_embedder_is_a_pure_status_read(monkeypatch) -> None:
+    """A status command must not log the fallback warning or touch its once-flags."""
+    from co_scientist.vectors import embedder as emb_mod
+
+    emb_mod._reset_fallback_warned_for_tests()
+    cfg = _embeddings_cfg(monkeypatch, "voyage", voyage=False, openai=False)
+    emb_mod.describe_embedder(cfg)
+    assert not emb_mod._FALLBACK_WARNED
