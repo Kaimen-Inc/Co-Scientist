@@ -63,6 +63,24 @@ async def test_sessions_roundtrip(conn) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before", "changed", "after"),
+    [("running", True, "done"), ("paused", True, "done"), ("aborted", False, "aborted")],
+)
+async def test_mark_done_ends_a_session_but_never_undoes_an_abort(
+    conn, before: str, changed: bool, after: str
+) -> None:
+    s = await _make_session(conn)
+    await sess_repo.set_status(conn, s.id, before)
+
+    assert await sess_repo.mark_done(conn, s.id) is changed
+
+    session = await sess_repo.fetch(conn, s.id)
+    assert session is not None and session.status == after
+    assert await sess_repo.mark_done(conn, "ses_missing") is False
+
+
+@pytest.mark.asyncio
 async def test_hypothesis_insert_or_ignore_dedupes_on_deterministic_id(conn) -> None:
     s = await _make_session(conn)
     statement = "Hypothesis: X causes Y via Z."

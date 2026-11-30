@@ -602,6 +602,33 @@ async def test_a_failed_final_overview_is_dead_lettered_not_requeued(
     assert "model unavailable" in row["last_error"]
 
 
+class _AbortedWhileWriting(_FakeMetaReview):
+    """`co-scientist abort`, another process, lands while the overview is written."""
+
+    async def execute(self, task: Task) -> TaskResult:
+        cli = await db_mod.connect(self.deps.cfg)
+        try:
+            await sess_repo.set_status(cli, task.session_id, "aborted")
+        finally:
+            await cli.close()
+        return await super().execute(task)
+
+
+async def test_an_abort_that_arrives_while_the_overview_is_written_is_kept(
+    conn, finalizer, monkeypatch
+) -> None:
+    """The overview is a model call that can take minutes. Only a run that stopped
+    because of an abort kept the status: for any other stop, an abort that landed
+    in that time was overwritten with `done` when the call returned."""
+    await _session(conn)
+    monkeypatch.setattr(supervisor_mod, "MetaReviewAgent", _AbortedWhileWriting)
+
+    final = await finalizer(StopReason.ELO_STABLE)
+
+    assert final.status == "aborted"
+    assert final.final_overview == "final/overview-1.md"
+
+
 async def test_any_other_stop_ends_done(conn, finalizer) -> None:
     await _session(conn)
 

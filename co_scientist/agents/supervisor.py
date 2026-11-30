@@ -706,9 +706,9 @@ class Supervisor:
             await sess_repo.set_final_overview(conn, session.id, overview_path)
 
         # Every stop ends `done` except an abort, which keeps the status the
-        # user set.
+        # user set, even one that arrived while the overview was being written.
         if stop_reason != StopReason.EXTERNAL:
-            await sess_repo.set_status(conn, session.id, "done")
+            await sess_repo.mark_done(conn, session.id)
 
         await self._emit(conn, session.id, "session_done",
                          {"stop_reason": stop_reason.value if stop_reason else None})
