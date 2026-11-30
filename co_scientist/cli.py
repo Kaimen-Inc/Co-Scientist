@@ -557,23 +557,45 @@ def resume(
     console.print(f"[green]Done.[/green] session={sid}")
 
 
+def _move_session(
+    cfg, session_id: str, *, verb: str, to: str, allowed_from: tuple[str, ...]
+) -> None:
+    """Set a session's status, only from a status the move makes sense in.
+
+    A finished session must not be paused, or have its outcome rewritten to
+    `aborted`. The check is part of the UPDATE, so a run that finishes while the
+    command is in flight keeps its result. The dashboard's buttons follow the same rule.
+    Exits 1 with the reason when nothing was changed.
+    """
+    from .storage.repos import sessions as sess_repo
+
+    async def _do() -> str | None:
+        """None if the move was made, else why it was not."""
+        conn = await db_mod.connect(cfg)
+        try:
+            if await sess_repo.set_status(conn, session_id, to, allowed_from=allowed_from):
+                return None
+            current = await sess_repo.fetch(conn, session_id)
+            return "missing" if current is None else current.status
+        finally:
+            await conn.close()
+
+    refused = asyncio.run(_do())
+    if refused == "missing":
+        raise _no_such_session(session_id)
+    if refused is not None:
+        console.print(
+            f"[red]Cannot {verb} session {escape(session_id)}: it is {escape(refused)}.[/red]"
+        )
+        raise typer.Exit(1)
+
+
 @app.command()
 def pause(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
     """Pause a running session. Workers drain; the loop sleeps until resume."""
     cfg, _ = ctx.obj
     _ensure_db(cfg)
-
-    async def _do() -> bool:
-        conn = await db_mod.connect(cfg)
-        try:
-            from .storage.repos import sessions as sess_repo
-
-            return await sess_repo.set_status(conn, session_id, "paused")
-        finally:
-            await conn.close()
-
-    if not asyncio.run(_do()):
-        raise _no_such_session(session_id)
+    _move_session(cfg, session_id, verb="pause", to="paused", allowed_from=("running",))
     console.print(f"[yellow]Paused[/yellow] session={session_id}")
 
 
@@ -583,18 +605,9 @@ def abort(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
     the `aborted` status. `resume` picks it up again."""
     cfg, _ = ctx.obj
     _ensure_db(cfg)
-
-    async def _do() -> bool:
-        conn = await db_mod.connect(cfg)
-        try:
-            from .storage.repos import sessions as sess_repo
-
-            return await sess_repo.set_status(conn, session_id, "aborted")
-        finally:
-            await conn.close()
-
-    if not asyncio.run(_do()):
-        raise _no_such_session(session_id)
+    _move_session(
+        cfg, session_id, verb="abort", to="aborted", allowed_from=("running", "paused")
+    )
     console.print(f"[red]Aborted[/red] session={session_id}")
 
 

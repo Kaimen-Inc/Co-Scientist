@@ -431,6 +431,42 @@ def test_pause_and_abort_update_a_known_session(h: Harness, command: str, expect
     assert h.session_status(sid) == expected
 
 
+@pytest.mark.parametrize(
+    ("command", "status"),
+    [
+        ("pause", "paused"),
+        ("pause", "done"),
+        ("pause", "failed"),
+        ("pause", "aborted"),
+        ("abort", "done"),
+        ("abort", "failed"),
+        ("abort", "aborted"),
+    ],
+)
+def test_pause_and_abort_leave_a_session_they_do_not_apply_to_alone(
+    h: Harness, command: str, status: SessionStatus
+) -> None:
+    """Only a running session is worked on, so a finished one must not be paused or have its
+    outcome rewritten to `aborted`. The web buttons refuse the same, and say why."""
+    sid = h.add_session(status=status)
+
+    result = h.invoke(command, sid)
+
+    assert_exit(result, 1)
+    assert f"Cannot {command} session {sid}" in flat(result.output)
+    assert status in flat(result.output)
+    assert h.session_status(sid) == status
+
+
+def test_abort_also_applies_to_a_paused_session(h: Harness) -> None:
+    sid = h.add_session(status="paused")
+
+    result = h.invoke("abort", sid)
+
+    assert_exit(result, 0)
+    assert h.session_status(sid) == "aborted"
+
+
 def test_feedback_rejects_an_unknown_session(h: Harness) -> None:
     h.init_db()
 
