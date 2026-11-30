@@ -30,7 +30,7 @@ from structlog.contextvars import get_contextvars
 from .. import ids
 from ..config import Config, load_config
 from ..logging import get_logger
-from ..models import FeedbackKind, SystemFeedback, human_feedback_problem
+from ..models import FeedbackKind, SystemFeedback, clean_target, human_feedback_problem
 from ..models.session import BENCH_ABORT_NOTE
 from ..orchestrator.events import GLOBAL_BUS
 from ..storage import db as db_mod
@@ -359,7 +359,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         kind: FeedbackKind = Form("directive"),
         target_id: str = Form("", max_length=MAX_ID_CHARS),
     ) -> JSONResponse:
-        if problem := human_feedback_problem(kind, target_id, text):
+        target = clean_target(target_id)
+        if problem := human_feedback_problem(kind, target, text):
             raise HTTPException(
                 status_code=422, detail=f"cannot record this feedback: {problem}"
             )
@@ -370,9 +371,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             # Hypothesis ids are global, so a pin or rejection sent to this URL
             # could otherwise change another session's idea. A target that does
             # not exist and one that belongs elsewhere get the same answer.
-            if target_id:
-                target = await hyp_repo.fetch(conn, target_id)
-                if target is None or target.session_id != session_id:
+            if target:
+                hyp = await hyp_repo.fetch(conn, target)
+                if hyp is None or hyp.session_id != session_id:
                     raise HTTPException(
                         status_code=422, detail="target_id is not a hypothesis of this session"
                     )
@@ -380,15 +381,15 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                 id=ids.feedback_id(), session_id=session_id,
                 created_at=datetime.now(UTC),
                 source="human", kind=kind,
-                target_id=target_id or None, text=text, active=True,
+                target_id=target, text=text, active=True,
             )
             await fb_repo.insert(conn, fb)
-            if kind == "pin" and target_id:
-                await hyp_repo.set_state(conn, target_id, "pinned")
-            elif kind == "rejection" and target_id:
-                await hyp_repo.set_state(conn, target_id, "rejected")
+            if kind == "pin" and target:
+                await hyp_repo.set_state(conn, target, "pinned")
+            elif kind == "rejection" and target:
+                await hyp_repo.set_state(conn, target, "rejected")
             await GLOBAL_BUS.publish(session_id, "human_feedback", {
-                "kind": kind, "target_id": target_id or None, "text": text[:200],
+                "kind": kind, "target_id": target, "text": text[:200],
             })
             return JSONResponse({"ok": True, "feedback_id": fb.id})
         finally:

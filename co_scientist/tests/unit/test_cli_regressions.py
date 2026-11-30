@@ -31,7 +31,13 @@ from co_scientist.config import (
     load_config,
 )
 from co_scientist.llm.provider import BackendStatus
-from co_scientist.models import Hypothesis, ResearchPlan, Session
+from co_scientist.models import (
+    Hypothesis,
+    ResearchPlan,
+    Session,
+    clean_target,
+    human_feedback_problem,
+)
 from co_scientist.models.session import SessionStatus
 from co_scientist.storage import db as db_mod
 from co_scientist.storage.repos import feedback as fb_repo
@@ -678,6 +684,73 @@ def test_the_cli_and_the_dashboard_take_the_same_feedback(
     if not taken:
         assert web.status_code == 422
         assert cli.exit_code == 2
+
+
+# A target is typed in the CLI and sent by a form that always sends the field, so both read it
+# the same way: padding is not part of an id, and a blank one is no target at all.
+# ("{hyp}" stands for the id of a real hypothesis of the session)
+# (kind, the target as typed, taken)
+FEEDBACK_TARGET_RULE = [
+    pytest.param("directive", "", True, id="directive-with-empty-target"),
+    pytest.param("directive", "   ", True, id="directive-with-blank-target"),
+    pytest.param("directive", "\t\n", True, id="directive-with-whitespace-target"),
+    pytest.param("directive", "  {hyp}  ", True, id="directive-with-padded-target"),
+    pytest.param("pin", "  {hyp}  ", True, id="pin-with-padded-target"),
+    pytest.param("rejection", "\t{hyp}\n", True, id="rejection-with-padded-target"),
+    pytest.param("pin", "   ", False, id="pin-with-blank-target"),
+    pytest.param("rejection", "\t\n", False, id="rejection-with-whitespace-target"),
+]
+
+
+@pytest.mark.parametrize(("kind", "typed", "taken"), FEEDBACK_TARGET_RULE)
+def test_the_cli_and_the_dashboard_read_a_typed_target_the_same_way(
+    h: Harness, kind: str, typed: str, taken: bool
+) -> None:
+    """The CLI refused `--target ""` and a padded id as "No hypothesis", and the dashboard
+    refused a padded one the same way but took `""`. Both refused a pin with a blank target
+    as an unknown hypothesis, not as a pin that names none."""
+    cli_sid, web_sid = h.add_session("ses_cli"), h.add_session("ses_web")
+    cli_hyp = h.add_hypothesis(cli_sid, "hyp_cli")
+    web_hyp = h.add_hypothesis(web_sid, "hyp_web")
+
+    cli = h.invoke(
+        "feedback", cli_sid, "a note", "--kind", kind, "--target", typed.format(hyp=cli_hyp)
+    )
+    with TestClient(create_app(h.cfg), base_url=LOCAL_UI) as client:
+        web = client.post(
+            f"/api/sessions/{web_sid}/feedback",
+            data={"text": "a note", "kind": kind, "target_id": typed.format(hyp=web_hyp)},
+        )
+
+    names_one = "{hyp}" in typed
+    state = {"pin": "pinned", "rejection": "rejected"}.get(kind, "draft") if taken else "draft"
+    assert (cli.exit_code, web.status_code) == ((0, 200) if taken else (2, 422)), (
+        cli.output, web.text
+    )
+    assert h.feedback_for(cli_sid) == ([(kind, cli_hyp if names_one else None)] if taken else [])
+    assert h.feedback_for(web_sid) == ([(kind, web_hyp if names_one else None)] if taken else [])
+    assert h.hypothesis_state(cli_hyp) == h.hypothesis_state(web_hyp) == state
+    if not taken:
+        assert "needs a target" in cli.output
+        assert "needs a target" in web.text
+
+
+@pytest.mark.parametrize("target", [None, "", "   ", "\t\n"])
+@pytest.mark.parametrize("kind", ["pin", "rejection"])
+def test_a_pin_or_a_rejection_with_no_target_is_refused_by_the_rule_itself(
+    kind: str, target: str | None
+) -> None:
+    """The rule must not depend on the caller having trimmed the target first."""
+    assert "needs a target" in (human_feedback_problem(kind, target, "a note") or "")
+
+
+def test_a_typed_target_is_the_id_without_its_padding() -> None:
+    assert clean_target("  hyp_1\n") == "hyp_1"
+    assert clean_target("hyp_1") == "hyp_1"
+    assert clean_target("   ") is None
+    assert clean_target("") is None
+    assert clean_target(None) is None
+    assert human_feedback_problem("pin", "  hyp_1  ", "a note") is None
 
 
 def test_feedback_reports_an_unknown_session_before_an_unknown_target(h: Harness) -> None:

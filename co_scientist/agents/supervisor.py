@@ -111,6 +111,9 @@ class Supervisor:
         wall_clock_seconds: int | None = None,
         resume_session_id: str | None = None,
     ) -> str:
+        # Trimmed once, here, for the stored preference and the plan prompt alike: a
+        # preferences file holding a newline, or a form field of spaces, is no preference.
+        preferences_text = (preferences_text or "").strip() or None
         conn = await db_mod.connect(self.cfg)
         session_id: str | None = None
         lock: SessionLock | None = None

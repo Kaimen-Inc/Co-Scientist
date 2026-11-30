@@ -11,6 +11,15 @@ FeedbackSource = Literal["human", "meta_review"]
 FeedbackKind = Literal["directive", "preference", "rejection", "pin", "system_feedback"]
 
 
+def clean_target(target: str | None) -> str | None:
+    """The hypothesis id a person typed, or None if it names no hypothesis.
+
+    The CLI takes it as `--target` and the dashboard as a form field that is always sent,
+    so padding is not part of an id and a blank one means no target, in both.
+    """
+    return (target or "").strip() or None
+
+
 def human_feedback_problem(kind: str, target_id: str | None, text: str) -> str | None:
     """Why feedback typed by a person cannot be taken, or None.
 
@@ -21,7 +30,7 @@ def human_feedback_problem(kind: str, target_id: str | None, text: str) -> str |
     """
     if not text.strip():
         return "the text is empty"
-    if kind in ("pin", "rejection") and not target_id:
+    if kind in ("pin", "rejection") and clean_target(target_id) is None:
         return f"a {kind} needs a target, the id of the hypothesis it is about"
     return None
 

@@ -653,8 +653,9 @@ def feedback(
 ) -> None:
     """Inject researcher feedback into a running (or future) session."""
     cfg, _ = ctx.obj
-    from .models import SystemFeedback, human_feedback_problem
+    from .models import SystemFeedback, clean_target, human_feedback_problem
 
+    target = clean_target(target)
     if problem := human_feedback_problem(kind, target, text):
         console.print(f"[red]Cannot record this feedback: {escape(problem)}.[/red]")
         raise typer.Exit(2)
