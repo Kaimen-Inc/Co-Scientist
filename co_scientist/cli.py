@@ -604,6 +604,9 @@ def serve(
     cfg, _ = ctx.obj
     host = host or cfg.web_ui.host
     port = port or cfg.web_ui.port
+    # The app's request guard accepts the host the UI is served on, so `--host`
+    # has to reach it too, not just the server.
+    cfg.web_ui.host = host
     import uvicorn
 
     from .web.app import create_app

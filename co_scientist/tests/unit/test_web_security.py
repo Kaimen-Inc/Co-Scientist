@@ -206,6 +206,21 @@ def test_configured_serve_host_name_is_allowed(tmp_cfg: Config) -> None:
         assert c.get("/healthz", headers={"Host": "attacker.example"}).status_code == 403
 
 
+def test_serve_host_flag_names_the_host_the_guard_allows(
+    cli: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served: dict[str, Any] = {}
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: served.update(app=app, **kwargs))
+
+    result = cli("serve", "--host", "research.lan", "--port", "7001")
+
+    assert result.exit_code == 0, result.output
+    assert served["host"] == "research.lan"
+    with TestClient(served["app"], base_url="http://research.lan:7001") as c:
+        assert c.get("/healthz").status_code == 200
+        assert c.get("/healthz", headers={"Host": "attacker.example"}).status_code == 403
+
+
 def test_wildcard_bind_allows_ip_literals_but_still_not_foreign_names(tmp_cfg: Config) -> None:
     tmp_cfg.web_ui.host = "0.0.0.0"
     with TestClient(create_app(tmp_cfg), base_url="http://10.0.0.7:7878") as c:

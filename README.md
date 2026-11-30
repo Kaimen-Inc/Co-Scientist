@@ -178,6 +178,10 @@ co-scientist eval [agent]     # run the rubric eval bundle (offline mode optiona
 co-scientist tools list       # show every registered tool the agents can call
 ```
 
+The dashboard has no login, so it only answers requests addressed to `localhost`, to an IP address, or to the host name it was started with (`--host`).
+It also refuses form posts that come from another site.
+A reverse proxy or tunnel that presents a different name gets a 403.
+
 ## LLM backend
 
 Two families of backend serve the same agents, selected with `[llm] provider`:
