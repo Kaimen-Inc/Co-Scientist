@@ -10,8 +10,8 @@ Anthropic-Message-shaped (`.content` blocks, `.stop_reason`, `.usage`) — see
 breakpoints and a Batch API.
 
 **Metered API, OpenAI-shaped** (`openai`, `openai_compatible`, and the named
-presets `openrouter` / `gemini` / `google` / `groq` / `together` / `mistral` /
-`ollama`) — translates to `openai.chat.completions.create` against the
+presets `atlas` / `openrouter` / `gemini` / `google` / `groq` / `together` /
+`mistral` / `ollama`) — translates to `openai.chat.completions.create` against the
 appropriate base_url.
 
 **Subscription CLI** (`claude_cli`, `codex_cli`) — drives a locally installed
@@ -24,14 +24,17 @@ reads their captured tool use rather than driving turns.
 Provider-specific features:
 - cache_control: honored only on Anthropic. Stripped before sending elsewhere;
   advisory under the CLI backends, whose harness manages its own cache.
-- thinking / extended reasoning: Anthropic uses numeric `[thinking]` budgets;
-  OpenAI reasoning models get `reasoning_effort`; the named Gemini provider
-  accepts optional semantic levels under `[llm.gemini]`; the CLI backends map
-  the budget onto `--effort` tiers.
+- thinking / extended reasoning: the `[thinking]` budgets are token counts.
+  Anthropic models older than 4.6 take one as `budget_tokens`; newer ones get
+  adaptive thinking at the effort tier the budget maps to, and `max_tokens` is
+  raised to make room. OpenAI reasoning models get `reasoning_effort`; the named
+  Gemini provider accepts optional semantic levels under `[llm.gemini]`; the CLI
+  backends map the budget onto `--effort` tiers.
 - provider-owned tool-call fields: retained as opaque metadata by the
   OpenAI-compatible adapter; only provider-documented request fields are
   replayed (currently Gemini's thought-signature envelope).
-- batch API: Anthropic only; the BatchPool still talks to Anthropic directly.
+- batch API: not wired. `llm/batch.py`'s BatchPool talks to Anthropic directly,
+  but nothing instantiates it, so every match runs synchronously on every provider.
 
 Users select a backend in `[llm] provider = "..."` and per-agent models in
 `[models]`. Model strings are passed verbatim to the configured backend, so
@@ -72,6 +75,7 @@ API_PROVIDERS = frozenset({
     "anthropic",
     "openai",
     "openai_compatible",
+    "atlas",          # convenience preset
     "openrouter",
     "gemini",
     "google",         # alias for "gemini"
@@ -94,6 +98,11 @@ class BackendUnavailable(RuntimeError):
 # `default_headers` are extra HTTP headers passed to AsyncOpenAI for that
 # vendor's accounting / attribution conventions.
 OPENAI_COMPAT_PRESETS: dict[str, dict[str, str | dict[str, str] | None]] = {
+    "atlas": {
+        "base_url": "https://api.atlascloud.ai/v1",
+        "api_key_env": "ATLASCLOUD_API_KEY",
+        "default_headers_factory": None,
+    },
     "openrouter": {
         "base_url": "https://openrouter.ai/api/v1",
         "api_key_env": "OPENROUTER_API_KEY",
@@ -161,8 +170,9 @@ def get_provider(
 ) -> LLMProvider:
     """Construct the backend configured in `cfg.llm.provider`.
 
-    Selection is case-insensitive. Unknown values fall back to `anthropic`
-    with a warning so older configs continue to work.
+    Selection is case-insensitive. A blank value selects `DEFAULT_PROVIDER`
+    (currently `openrouter`, see config.py); an unknown value falls back to the
+    same provider with a warning. It does not fall back to `anthropic`.
     """
     from ..logging import get_logger
 
@@ -291,12 +301,10 @@ def _check_cli_backend(cfg, name: str) -> BackendStatus:
     if name == "codex_cli":
         binary = cfg.llm.codex_cli.binary
         auth_cmd = [binary, "login", "status"]
-        auth_marker = "logged in"
     else:
         name = "claude_cli"
         binary = cfg.llm.claude_cli.binary
         auth_cmd = None
-        auth_marker = ""
 
     path = shutil.which(binary)
     if path is None:
@@ -306,16 +314,15 @@ def _check_cli_backend(cfg, name: str) -> BackendStatus:
             detail=f"{binary!r} not found on PATH — install it and sign in.",
         )
 
-    version = _probe(subprocess, [path, "--version"])
+    version = _probe(subprocess, [path, "--version"])[1] or None
 
     if auth_cmd is not None:
-        status_text = _probe(subprocess, [path, *auth_cmd[1:]]) or ""
-        authenticated = auth_marker in status_text.lower()
-        detail = status_text or "no auth status reported"
+        code, status_text = _probe(subprocess, [path, *auth_cmd[1:]])
+        authenticated, detail = _codex_login(code, status_text)
     else:
         authenticated = _claude_signed_in()
         detail = (
-            "signed in with a Claude subscription"
+            "Claude Code login found (account type not checked; a Console login bills per token)"
             if authenticated
             else "not signed in — run `claude` once and complete the login."
         )
@@ -335,6 +342,7 @@ def _check_cli_backend(cfg, name: str) -> BackendStatus:
 # every key leaves ids from the previous family in place. Nothing notices until
 # the first real model call, which 404s after a session has already started.
 _EXPECTS_VENDOR_PREFIX: dict[str, bool | None] = {
+    "atlas": True,
     "openrouter": True,
     "together": True,           # e.g. "meta-llama/Llama-3.3-70B-Instruct-Turbo"
     "openai_compatible": None,
@@ -383,13 +391,16 @@ def check_models(cfg) -> list[str]:
 
 
 def _claude_signed_in() -> bool:
-    """Detect a Claude Code subscription session without spending quota.
+    """Detect a Claude Code login without spending quota.
 
     Claude Code has no `login status` subcommand, and where it keeps the OAuth
     token is platform-dependent: the macOS keychain, or a credentials file
     elsewhere. `~/.claude.json` carries an `oauthAccount` record on every
     platform once login completes, so that is the portable signal; the file
     check covers installs that store credentials on disk.
+
+    A login is all this verifies. It does not look at the kind of account, so a
+    Console login, which bills per token, passes like a subscription one.
     """
     import json
     from pathlib import Path
@@ -404,11 +415,40 @@ def _claude_signed_in() -> bool:
     return (Path.home() / ".claude" / ".credentials.json").exists()
 
 
-def _probe(subprocess_mod, argv: list[str]) -> str | None:
+def _codex_login(code: int | None, status_text: str) -> tuple[bool, str]:
+    """Judge `codex login status`: (signed in on a ChatGPT subscription, detail).
+
+    Signed out, the command prints "Not logged in" and exits 1, which a plain
+    substring test for "logged in" accepts. Every signed-in state prints
+    "Logged in using <credential>", including API keys, access tokens and
+    Bedrock logins that bill per token. codex_cli is the subscription backend
+    and must never run on those, so only a ChatGPT login passes.
+    """
+    text = status_text.lower()
+    signed_in = code == 0 and text.startswith("logged in")
+    if signed_in and not text.startswith("logged in using chatgpt"):
+        return False, (
+            f"{status_text}. codex_cli runs on a ChatGPT subscription, not metered "
+            "credentials: run `codex login` and sign in with ChatGPT."
+        )
+    return signed_in, status_text or "no auth status reported"
+
+
+def _probe(subprocess_mod, argv: list[str]) -> tuple[int | None, str]:
+    """Run a status command: (exit code, output), or (None, "") if it cannot run.
+
+    It gets the same scrubbed environment as a real call. `codex login status`
+    reports an exported CODEX_ACCESS_TOKEN in place of the stored login, but a
+    call never sees that variable, so the unscrubbed answer would describe a
+    credential the backend does not use.
+    """
+    from .cli_backend.base import sanitized_env
+
     try:
         out = subprocess_mod.run(
             argv, capture_output=True, text=True, timeout=20, check=False,
+            env=sanitized_env(),
         )
     except (OSError, ValueError, subprocess_mod.SubprocessError):
-        return None
-    return (out.stdout or out.stderr or "").strip() or None
+        return None, ""
+    return out.returncode, (out.stdout or out.stderr or "").strip()

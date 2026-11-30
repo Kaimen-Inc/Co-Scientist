@@ -1,6 +1,7 @@
 """Durable task queue repository.
 
-Uses SQLite RETURNING (3.35+) for atomic claim. Lease TTL is set by the caller.
+Claiming is one UPDATE with a sub-select, so two workers can never take the same
+task. Lease TTL is set by the caller.
 """
 
 from __future__ import annotations
@@ -23,53 +24,69 @@ def _epoch_ms() -> int:
 
 
 async def enqueue(conn: aiosqlite.Connection, task: Task) -> bool:
-    """Insert a task; returns True on insert, False if idempotency_key collides."""
-    try:
-        await conn.execute(
-            """INSERT INTO tasks(
-                   id, session_id, created_at, agent, action, target_id, payload,
-                   priority, status, attempts, idempotency_key)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                task.id,
-                task.session_id,
-                task.created_at.isoformat(),
-                task.agent,
-                task.action,
-                task.target_id,
-                json.dumps(task.payload),
-                task.priority,
-                task.status,
-                task.attempts,
-                task.idempotency_key,
-            ),
-        )
-        await conn.commit()
-        return True
-    except aiosqlite.IntegrityError:
-        # idempotency_key UNIQUE collision; already enqueued.
-        return False
+    """Insert a task; returns True on insert, False if it is already queued.
+
+    "Already queued" is a collision on a unique column (the idempotency key). Any
+    other constraint failure, a task for a session that does not exist say, is an
+    error and raised. The statement skips a duplicate instead of failing on it: a
+    failed INSERT leaves its transaction open, and with it SQLite's write lock.
+    """
+    cur = await conn.execute(
+        """INSERT INTO tasks(
+               id, session_id, created_at, agent, action, target_id, payload,
+               priority, status, attempts, idempotency_key)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT DO NOTHING""",
+        (
+            task.id,
+            task.session_id,
+            task.created_at.isoformat(),
+            task.agent,
+            task.action,
+            task.target_id,
+            json.dumps(task.payload),
+            task.priority,
+            task.status,
+            task.attempts,
+            task.idempotency_key,
+        ),
+    )
+    inserted = cur.rowcount == 1
+    await conn.commit()
+    return inserted
 
 
 async def claim_one(
     conn: aiosqlite.Connection, session_id: str, worker_id: str, lease_seconds: int
 ) -> Task | None:
-    """Atomically claim the highest-priority pending task for a session."""
+    """Atomically claim the highest-priority pending task for a session.
+
+    Not `UPDATE ... RETURNING`: that statement stays open until its cursor is
+    closed, and a commit from any coroutine sharing the connection in that
+    window raises "cannot commit transaction - SQL statements in progress".
+    """
     expires_at = _epoch_ms() + lease_seconds * 1000
     started_at = _now()
-    async with conn.execute(
+    cur = await conn.execute(
         """UPDATE tasks
               SET status='leased', lease_owner=?, lease_expires_at=?, started_at=?
             WHERE id = (
                 SELECT id FROM tasks
                  WHERE session_id=? AND status='pending'
                  ORDER BY priority ASC, created_at ASC
-                 LIMIT 1)
-        RETURNING *""",
+                 LIMIT 1)""",
         (worker_id, expires_at, started_at, session_id),
-    ) as cur:
-        row = await cur.fetchone()
+    )
+    claimed = cur.rowcount > 0
     await conn.commit()
+    if not claimed:
+        return None
+    async with conn.execute(
+        """SELECT * FROM tasks
+            WHERE session_id=? AND status='leased' AND lease_owner=? AND started_at=?""",
+        (session_id, worker_id, started_at),
+    ) as found:
+        row = await found.fetchone()
     return _row_to_task(row) if row else None
 
 
@@ -133,9 +150,52 @@ async def fail(
     return "pending"
 
 
-async def cancel_pending_for_session(conn: aiosqlite.Connection, session_id: str) -> int:
+async def cancel_unfinished_for_session(conn: aiosqlite.Connection, session_id: str) -> int:
+    """Cancel everything not yet done. Call once no worker is running: a task
+    still `leased` or `in_progress` then belongs to a worker that was cancelled."""
     cur = await conn.execute(
-        "UPDATE tasks SET status='cancelled' WHERE session_id=? AND status='pending'",
+        """UPDATE tasks SET status='cancelled'
+            WHERE session_id=? AND status IN ('pending','leased','in_progress')""",
+        (session_id,),
+    )
+    n = cur.rowcount
+    await conn.commit()
+    return n
+
+
+async def dead_letter_unfinished(
+    conn: aiosqlite.Connection, session_id: str, action: str, error: str
+) -> int:
+    """End the session's unfinished tasks of one action `dead`, with `error` as the reason.
+
+    For work that must not be picked up again. Unlike `cancel_unfinished_for_session`
+    this is final: `requeue_cancelled` leaves a dead task alone, and so does a lease
+    reclaim. Returns how many were settled.
+    """
+    cur = await conn.execute(
+        """UPDATE tasks SET status='dead', last_error=?, finished_at=?
+            WHERE session_id=? AND action=?
+              AND status IN ('pending','leased','in_progress','cancelled')""",
+        (error[:4000], _now(), session_id, action),
+    )
+    n = cur.rowcount
+    await conn.commit()
+    return n
+
+
+async def requeue_cancelled(conn: aiosqlite.Connection, session_id: str) -> int:
+    """Put back the tasks finalizing cancelled, so a resumed session runs them.
+
+    Every stop cancels what did not finish (`cancel_unfinished_for_session`), and
+    nothing else ever sets `cancelled`, so these are exactly the tasks the stop
+    interrupted or never started. Attempts are kept: a task that kept failing
+    still runs out of them. Returns how many were requeued.
+    """
+    cur = await conn.execute(
+        """UPDATE tasks
+              SET status='pending', lease_owner=NULL, lease_expires_at=NULL,
+                  started_at=NULL, finished_at=NULL
+            WHERE session_id=? AND status='cancelled'""",
         (session_id,),
     )
     n = cur.rowcount
@@ -148,27 +208,36 @@ async def reclaim_expired_leases(
     session_id: str | None = None,
     *,
     max_attempts: int = 3,
+    expired_only: bool = True,
 ) -> dict[str, int]:
-    """On startup: reset expired-lease tasks; dead-letter those past max_attempts.
+    """Reset tasks a worker holds; dead-letter those past max_attempts.
+
+    With `expired_only` (the default) only tasks whose lease has run out are
+    taken back. A resume passes False: the run it replaces is gone, and its
+    leases last minutes, so honouring them would strand its in-flight tasks.
 
     Returns {"requeued": n, "dead": m}.
     """
     now_ms = _epoch_ms()
     sess_clause = " AND session_id=?" if session_id else ""
     base_args: tuple = (session_id,) if session_id else ()
+    lease_clause = (
+        " AND lease_expires_at IS NOT NULL AND lease_expires_at < ?" if expired_only else ""
+    )
+    lease_args: tuple = (now_ms,) if expired_only else ()
+    reason = "lease expired" if expired_only else "run interrupted"
 
     # First: those that would exceed max_attempts → dead-letter.
     sql_dead = f"""UPDATE tasks
                       SET status='dead',
                           attempts=attempts+1,
                           finished_at=?,
-                          last_error=COALESCE(last_error,'') || ' [lease expired; max attempts]'
+                          last_error=COALESCE(last_error,'') || ' [{reason}; max attempts]'
                     WHERE status IN ('leased','in_progress')
-                      AND lease_expires_at IS NOT NULL
-                      AND lease_expires_at < ?
                       AND attempts + 1 >= ?
+                      {lease_clause}
                       {sess_clause}"""
-    cur = await conn.execute(sql_dead, (_now(), now_ms, max_attempts, *base_args))
+    cur = await conn.execute(sql_dead, (_now(), max_attempts, *lease_args, *base_args))
     n_dead = cur.rowcount
 
     # Then: requeue the rest.
@@ -178,12 +247,11 @@ async def reclaim_expired_leases(
                          lease_expires_at=NULL,
                          started_at=NULL,
                          attempts=attempts+1,
-                         last_error=COALESCE(last_error,'') || ' [lease expired]'
+                         last_error=COALESCE(last_error,'') || ' [{reason}]'
                    WHERE status IN ('leased','in_progress')
-                     AND lease_expires_at IS NOT NULL
-                     AND lease_expires_at < ?
+                     {lease_clause}
                      {sess_clause}"""
-    cur = await conn.execute(sql_req, (now_ms, *base_args))
+    cur = await conn.execute(sql_req, (*lease_args, *base_args))
     n_req = cur.rowcount
     await conn.commit()
     return {"requeued": n_req, "dead": n_dead}

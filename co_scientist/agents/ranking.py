@@ -48,6 +48,9 @@ log = get_logger("ranking")
 
 PairMode = Literal["pairwise", "debate"]
 
+# How many close-Elo pairs one draw weighs against each other.
+_MAX_PAIR_CANDIDATES = 20
+
 
 class RankingAgent(BaseAgent):
     name = "ranking"
@@ -221,23 +224,23 @@ class RankingAgent(BaseAgent):
         """Among pairs with |Δelo|<200, sample weighted by exp(-Δelo/200)*(1-sim)."""
         if len(pool) < 2:
             return None
-        # Build a small candidate list of pairs (cap to keep cost low)
+        close = [
+            (a, b)
+            for i, a in enumerate(pool)
+            for b in pool[i + 1:]
+            if abs((a.elo or 1200) - (b.elo or 1200)) <= 200
+        ]
+        # Weigh a random handful to keep the similarity lookups cheap. Taking
+        # the first 20 in list order instead meant the head of the list played
+        # in every draw and most of a large pool never played at all.
         weights: list[float] = []
         pairs: list[tuple[Hypothesis, Hypothesis, float | None]] = []
-        for i, a in enumerate(pool):
-            for b in pool[i + 1:]:
-                d_elo = abs((a.elo or 1200) - (b.elo or 1200))
-                if d_elo > 200:
-                    continue
-                sim = self._similarity(store, a, b)
-                w_sim = 1.0 - (sim if sim is not None else 0.0)
-                w = float(np.exp(-d_elo / 200.0)) * max(w_sim, 0.05)
-                weights.append(w)
-                pairs.append((a, b, sim))
-                if len(pairs) >= 20:    # cap
-                    break
-            if len(pairs) >= 20:
-                break
+        for a, b in random.sample(close, min(len(close), _MAX_PAIR_CANDIDATES)):
+            d_elo = abs((a.elo or 1200) - (b.elo or 1200))
+            sim = self._similarity(store, a, b)
+            w_sim = 1.0 - (sim if sim is not None else 0.0)
+            weights.append(float(np.exp(-d_elo / 200.0)) * max(w_sim, 0.05))
+            pairs.append((a, b, sim))
         if not pairs:
             return None
         total = sum(weights)
@@ -272,7 +275,7 @@ class RankingAgent(BaseAgent):
         version called `reconstruct_n(0, n)` for every pair, materialising
         the full N×dim matrix just to read two rows.
         """
-        if store is None or store.index is None or store.n == 0:
+        if store is None or store.n == 0:
             return None
         i = store.offset_of(a.id)
         j = store.offset_of(b.id)

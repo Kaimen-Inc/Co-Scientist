@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from datetime import UTC, datetime
 
 import aiosqlite
@@ -48,10 +49,59 @@ async def fetch(conn: aiosqlite.Connection, session_id: str) -> Session | None:
     return _row_to_session(row)
 
 
-async def set_status(conn: aiosqlite.Connection, session_id: str, status: str) -> None:
+async def set_status(
+    conn: aiosqlite.Connection,
+    session_id: str,
+    status: str,
+    *,
+    allowed_from: Collection[str] | None = None,
+) -> bool:
+    """Set a session's status. Returns False when nothing was changed.
+
+    By default any session is set, so False means that no session has that id.
+    With `allowed_from` the change is made only while the session is in one of
+    those statuses. The UPDATE itself decides that, so a status written by
+    someone else in between (the Supervisor finishing the run) is never
+    overwritten from a stale read. False then means no such session or a status
+    outside `allowed_from`; a caller that must tell the two apart looks the row up.
+    """
+    if isinstance(allowed_from, str):
+        # A str is a Collection[str] too, and `tuple("aborted")` is eight statuses of one
+        # letter: nothing would match, and the False would read as "not in that status".
+        raise TypeError(f"allowed_from takes a collection of statuses: pass ({allowed_from!r},)")
+    sql = "UPDATE sessions SET status=?, updated_at=? WHERE id=?"
+    params: list[str] = [status, _now(), session_id]
+    if allowed_from is not None:
+        allowed = tuple(allowed_from)
+        sql += f" AND status IN ({','.join('?' * len(allowed))})"
+        params.extend(allowed)
+    cur = await conn.execute(sql, params)
+    changed = cur.rowcount > 0
+    await conn.commit()
+    return changed
+
+
+async def mark_done(conn: aiosqlite.Connection, session_id: str) -> bool:
+    """End a session as `done`, unless the user aborted it: that status stands.
+
+    One statement, so an `abort` that lands while the session finishes cannot be
+    overwritten between a read and the write. Returns False if it was kept.
+    """
+    cur = await conn.execute(
+        "UPDATE sessions SET status='done', updated_at=? WHERE id=? AND status != 'aborted'",
+        (_now(), session_id),
+    )
+    changed = cur.rowcount > 0
+    await conn.commit()
+    return changed
+
+
+async def set_wall_deadline(
+    conn: aiosqlite.Connection, session_id: str, deadline: datetime
+) -> None:
     await conn.execute(
-        "UPDATE sessions SET status=?, updated_at=? WHERE id=?",
-        (status, _now(), session_id),
+        "UPDATE sessions SET wall_deadline=?, updated_at=? WHERE id=?",
+        (deadline.isoformat(), _now(), session_id),
     )
     await conn.commit()
 
@@ -71,8 +121,10 @@ async def add_usage(
 
 
 async def set_final_overview(conn: aiosqlite.Connection, session_id: str, rel_path: str) -> None:
+    """Record where the overview was written. Leaves `status` to the caller:
+    an aborted session must stay aborted."""
     await conn.execute(
-        "UPDATE sessions SET final_overview=?, status='done', updated_at=? WHERE id=?",
+        "UPDATE sessions SET final_overview=?, updated_at=? WHERE id=?",
         (rel_path, _now(), session_id),
     )
     await conn.commit()

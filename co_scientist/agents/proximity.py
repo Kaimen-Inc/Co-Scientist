@@ -46,7 +46,13 @@ class ProximityAgent(BaseAgent):
         existing_for_model = {
             r["hypothesis_id"] for r in rows if r["model"] == embedder.model
         }
-        to_embed = [h for h in hyps if h.id not in existing_for_model]
+        # The index file is the source of truth for what is embedded. A row in
+        # embeddings_meta without a vector (a lost write, or an index rebuilt
+        # after `embeddings.dim` changed) would otherwise never be embedded again.
+        to_embed = [
+            h for h in hyps
+            if h.id not in existing_for_model or store.offset_of(h.id) is None
+        ]
 
         if to_embed:
             texts = [(h.title + "\n\n" + h.summary) for h in to_embed]
@@ -63,7 +69,6 @@ class ProximityAgent(BaseAgent):
                     faiss_offset=offset,
                     text_hash=ids.text_hash(h.title + "\n\n" + h.summary),
                 )
-            await store.save()
             log.info("proximity_embedded", n_new=len(to_embed))
 
         n_indexed = store.n
@@ -99,8 +104,7 @@ class ProximityAgent(BaseAgent):
 
         from sklearn.cluster import AgglomerativeClustering
 
-        n = store.n
-        if n < 2 or store.index is None:
+        if store.n < 2:
             return None
         sim = await store.cosine_matrix()    # locked + threaded
         dist = 1.0 - sim

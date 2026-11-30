@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from co_scientist.config import Config
 from co_scientist.llm.routing import (
     NEVER_DEGRADE,
@@ -96,6 +98,42 @@ def test_unknown_mini_model_uses_mini_tier_pricing() -> None:
     assert cost < 10.0
 
 
+@pytest.mark.parametrize("model", [
+    "gemini-3.1-pro-preview",
+    "google/gemini-3.1-pro-preview",
+    "google/gemini-2.5-pro-preview-06-05",
+    "gemini-2.0-pro-exp",
+    "gemini-3-ultra",
+])
+def test_unknown_gemini_model_prices_as_gemini_not_as_a_mini(model: str) -> None:
+    """The word "gemini" ends in "mini". A Gemini id that is not in the table
+    and has no "flash" in it used to be priced as gpt-mini ($1.1 in / $4.4
+    out), which under-estimated output cost 2-3x in admission, budgets and the
+    preflight estimate."""
+    cost = estimate_cost_usd(
+        model=model, input_tokens=1_000_000, output_tokens=1_000_000,
+    )
+    # gemini tier: 1.25 in + 10 out per million. The mini tier would be 5.5.
+    assert cost == pytest.approx(11.25)
+
+
+@pytest.mark.parametrize(("model", "cost"), [
+    # Unlisted ids that reach the "mini" family hint: 1.1 in + 4.4 out.
+    ("gpt-5-mini", 5.5),
+    ("o4-mini", 5.5),
+    ("gpt-4.1-mini", 5.5),
+    ("openai/gpt-5-mini", 5.5),
+    # The 4o-mini hint and the exact table entry: 0.15 in + 0.6 out.
+    ("gpt-4o-mini-2024-07-18", 0.75),
+    ("openai/gpt-4o-mini", 0.75),
+])
+def test_genuine_mini_models_still_price_as_minis(model: str, cost: float) -> None:
+    got = estimate_cost_usd(
+        model=model, input_tokens=1_000_000, output_tokens=1_000_000,
+    )
+    assert got == pytest.approx(cost)
+
+
 def test_unknown_opus_class_model_uses_opus_pricing() -> None:
     """Family hints map upward as well: an unknown opus-named model should
     NOT silently price as a sonnet (and risk underbudgeting)."""
@@ -109,6 +147,40 @@ def test_unknown_opus_class_model_uses_opus_pricing() -> None:
     # opus tier: 5 + 25 = $30/M+M, versus sonnet's 3 + 15 = $18/M+M.
     assert opus == 30.0
     assert opus > sonnet
+
+
+# Opus cost three times as much before 4.5. Every spelling a user can put in
+# `[models]` must reach that rate, not the current Opus rate of the family hint.
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-opus-4-20250514", "claude-opus-4-0",
+        "claude-opus-4-1-20250805", "claude-opus-4-1",
+        "claude-3-opus-20240229", "claude-3-opus-latest",
+        "anthropic/claude-opus-4", "anthropic/claude-opus-4.1", "anthropic/claude-3-opus",
+        "anthropic.claude-opus-4-1-20250805-v1:0", "claude-opus-4-1@20250805",
+    ],
+)
+def test_opus_before_4_5_is_priced_at_its_own_higher_rate(model: str) -> None:
+    cost = estimate_cost_usd(
+        model=model, input_tokens=1_000_000, output_tokens=1_000_000,
+        cache_write=1_000_000, cache_read=1_000_000,
+    )
+
+    assert cost == pytest.approx(15.0 + 75.0 + 18.75 + 1.5)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-opus-4-5", "claude-opus-4-5-20251101", "claude-opus-4-6", "claude-opus-4-7",
+        "claude-opus-5-5", "anthropic/claude-opus-4.8", "opus",
+    ],
+)
+def test_opus_from_4_5_on_keeps_the_current_rate(model: str) -> None:
+    cost = estimate_cost_usd(model=model, input_tokens=1_000_000, output_tokens=1_000_000)
+
+    assert cost == 30.0
 
 
 def test_known_model_takes_precedence_over_family_hint() -> None:

@@ -13,7 +13,7 @@ import contextlib
 import json
 import time
 from collections import defaultdict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -54,7 +54,7 @@ class EventBus:
             with contextlib.suppress(asyncio.QueueFull):
                 q.put_nowait(ev)
 
-    async def subscribe(self, session_id: str) -> AsyncIterator[Event]:
+    async def subscribe(self, session_id: str) -> AsyncGenerator[Event, None]:
         """Yield published events for `session_id`.
 
         The subscription is registered for the lifetime of the async generator.

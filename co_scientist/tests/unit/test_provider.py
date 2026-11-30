@@ -8,12 +8,13 @@ agent already depends on.
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from co_scientist.config import Config
+from co_scientist.config import _PROVIDER_ENV_VARS, Config
 from co_scientist.llm.anthropic_client import AgentCallSpec, CachedBlock, CallContext
 from co_scientist.llm.openai_client import (
     _TOOL_CALL_REPLAY_FIELDS_BY_PROVIDER,
@@ -25,7 +26,12 @@ from co_scientist.llm.openai_client import (
     _provider_fields_from_tool_call,
     _translate_anthropic_message,
 )
-from co_scientist.llm.provider import KNOWN_PROVIDERS, get_provider
+from co_scientist.llm.provider import (
+    KNOWN_PROVIDERS,
+    OPENAI_COMPAT_PRESETS,
+    check_backend,
+    get_provider,
+)
 from co_scientist.llm.routing import ModelRoute
 from co_scientist.llm.tool_loop import _content_to_dicts
 
@@ -39,6 +45,7 @@ def _route(model: str = "gpt-5", thinking: int = 0) -> ModelRoute:
 
 def test_known_providers_includes_presets() -> None:
     assert "anthropic" in KNOWN_PROVIDERS
+    assert "atlas" in KNOWN_PROVIDERS
     assert "openai" in KNOWN_PROVIDERS
     assert "openai_compatible" in KNOWN_PROVIDERS
     assert "openrouter" in KNOWN_PROVIDERS
@@ -56,7 +63,7 @@ def test_get_provider_returns_openrouter_by_default() -> None:
     with patch("openai.AsyncOpenAI"):
         p = get_provider(cfg, db=MagicMock(), budget=MagicMock())
     # OpenRouter speaks chat.completions, so it rides the OpenAI client.
-    assert type(p).__name__ == "OpenAIClient"
+    assert isinstance(p, OpenAIClient)
     assert p._provider_name == "openrouter"
 
 
@@ -94,7 +101,7 @@ def test_get_provider_returns_openai_when_configured() -> None:
     cfg.secrets.OPENAI_API_KEY = "sk-fake"
     with patch("openai.AsyncOpenAI"):
         p = get_provider(cfg, db=MagicMock(), budget=MagicMock())
-    assert type(p).__name__ == "OpenAIClient"
+    assert isinstance(p, OpenAIClient)
     assert p._provider_name == "openai"
 
 
@@ -104,7 +111,7 @@ def test_get_provider_unknown_falls_back_to_the_default() -> None:
     cfg.secrets.OPENROUTER_API_KEY = "sk-or-fake"
     with patch("openai.AsyncOpenAI"):
         p = get_provider(cfg, db=MagicMock(), budget=MagicMock())
-    assert type(p).__name__ == "OpenAIClient"
+    assert isinstance(p, OpenAIClient)
     assert p._provider_name == "openrouter"
 
 
@@ -132,6 +139,20 @@ def test_compat_mode_allows_empty_api_key() -> None:
 
 
 # ----------------------------- presets ----------------------------- #
+
+
+def test_provider_atlas_uses_compat_endpoint_and_key() -> None:
+    cfg = Config()
+    cfg.llm.provider = "atlas"
+    cfg.secrets.OPENAI_API_KEY = ""
+    cfg.secrets.ATLASCLOUD_API_KEY = "atlas-fake"
+    with patch("openai.AsyncOpenAI") as mock_sdk:
+        provider = get_provider(cfg, db=MagicMock(), budget=MagicMock())
+    kwargs = mock_sdk.call_args.kwargs
+    assert kwargs["base_url"] == "https://api.atlascloud.ai/v1"
+    assert kwargs["api_key"] == "atlas-fake"
+    assert isinstance(provider, OpenAIClient)
+    assert provider._provider_name == "atlas"
 
 
 def test_provider_openrouter_uses_preset_base_url_and_key() -> None:
@@ -237,6 +258,40 @@ def test_ollama_works_without_any_key() -> None:
     kwargs = mock_sdk.call_args.kwargs
     assert kwargs["base_url"] == "http://localhost:11434/v1"
     assert kwargs["api_key"]  # placeholder, non-empty
+
+
+# Every preset that needs a key, from the tables: a hand-written list left `atlas`
+# out, so a bug that gave it a placeholder key would have passed.
+_HOSTED_PRESETS = [
+    (name, str(preset["api_key_env"]))
+    for name, preset in sorted(OPENAI_COMPAT_PRESETS.items())
+    if _PROVIDER_ENV_VARS.get(name)
+]
+
+
+@pytest.mark.parametrize(("provider", "env_var"), _HOSTED_PRESETS)
+def test_hosted_preset_without_a_key_fails_at_construction(
+    keyless: Config, provider: str, env_var: str
+) -> None:
+    """A placeholder key only moves the failure to the first call, as a 401."""
+    cfg = keyless
+    cfg.llm.provider = provider
+    with (
+        patch("openai.AsyncOpenAI") as mock_sdk,
+        pytest.raises(RuntimeError, match=rf"no API key set \({env_var}\)"),
+    ):
+        get_provider(cfg, db=MagicMock(), budget=MagicMock())
+    mock_sdk.assert_not_called()
+
+
+def test_openai_compatible_works_without_any_key(keyless: Config) -> None:
+    """It points at whatever server the user chose, which may need no key."""
+    cfg = keyless
+    cfg.llm.provider = "openai_compatible"
+    cfg.llm.openai.base_url = "http://localhost:8000/v1"
+    with patch("openai.AsyncOpenAI") as mock_sdk:
+        get_provider(cfg, db=MagicMock(), budget=MagicMock())
+    assert mock_sdk.call_args.kwargs["api_key"]  # placeholder, non-empty
 
 
 # ----------------------------- request translation ----------------------------- #
@@ -667,3 +722,130 @@ async def test_openai_call_persists_transcript_and_charges_budget(tmp_cfg, conn)
         assert snap["_global"]["used_usd"] > 0
     finally:
         pass
+
+
+# ----------------------------- CLI preflight ----------------------------- #
+
+
+def _fake_codex(tmp_path: Path, *, login_text: str, login_exit: int = 0) -> Path:
+    """An executable that answers `codex --version` and `codex login status`.
+
+    Like the real CLI (checked against codex-cli 0.167.0), it reports the login
+    state on stderr and exits 1 when signed out.
+    """
+    script = tmp_path / "codex"
+    script.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo "codex-cli 0.167.0"; exit 0; fi\n'
+        'if [ "$1" = "login" ] && [ "$2" = "status" ]; then\n'
+        f"  printf '%s\\n' '{login_text}' >&2\n"
+        f"  exit {login_exit}\n"
+        "fi\n"
+        "exit 2\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def _codex_cfg(tmp_path: Path, login_text: str, login_exit: int = 0) -> Config:
+    cfg = Config()
+    cfg.llm.provider = "codex_cli"
+    cfg.llm.codex_cli.binary = str(
+        _fake_codex(tmp_path, login_text=login_text, login_exit=login_exit)
+    )
+    return cfg
+
+
+@pytest.mark.parametrize(
+    ("login_text", "login_exit", "ready"),
+    [
+        ("Logged in using ChatGPT", 0, True),
+        ("logged in using chatgpt", 0, True),
+        # Signed out. The text contains "logged in", so only the exit code and
+        # the start of the text tell it apart from a login.
+        ("Not logged in", 1, False),
+        ("Not logged in", 0, False),
+        # Signed in, but on credentials that bill per token. codex_cli is the
+        # subscription backend and must never run on these.
+        ("Logged in using an API key - sk-***abcd", 0, False),
+        ("Logged in using access token", 0, False),
+        ("Logged in using Amazon Bedrock API key", 0, False),
+        # A failing probe is not a login, whatever it printed.
+        ("Logged in using ChatGPT", 1, False),
+        ("Error checking login status: boom", 1, False),
+    ],
+)
+def test_codex_cli_is_ready_only_on_a_chatgpt_login(
+    tmp_path: Path, login_text: str, login_exit: int, ready: bool
+) -> None:
+    status = check_backend(_codex_cfg(tmp_path, login_text, login_exit))
+
+    assert status.authenticated is ready
+    assert status.ok is ready
+    assert status.version == "codex-cli 0.167.0"
+
+
+def test_codex_cli_says_why_a_metered_login_is_refused(tmp_path: Path) -> None:
+    """A bare "not ready: Logged in using an API key" would be baffling."""
+    status = check_backend(
+        _codex_cfg(tmp_path, "Logged in using an API key - sk-***abcd")
+    )
+
+    assert not status.authenticated
+    assert "ChatGPT" in status.detail
+    assert "codex login" in status.detail
+
+
+def test_codex_login_is_read_under_the_environment_a_call_would_get(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With CODEX_ACCESS_TOKEN exported, `codex login status` reports that
+    token in place of the stored login (checked on codex-cli 0.167.0). Calls
+    never see the variable, so the status has to be read without it, or a user
+    who is signed in with ChatGPT is refused over a credential nothing uses."""
+    script = tmp_path / "codex"
+    script.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo "codex-cli 0.167.0"; exit 0; fi\n'
+        'if [ -n "$CODEX_ACCESS_TOKEN" ]; then\n'
+        '  echo "Logged in using access token" >&2\n'
+        "else\n"
+        '  echo "Logged in using ChatGPT" >&2\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    cfg = Config()
+    cfg.llm.provider = "codex_cli"
+    cfg.llm.codex_cli.binary = str(script)
+    monkeypatch.setenv("CODEX_ACCESS_TOKEN", "sentinel-should-not-reach-the-cli")
+
+    status = check_backend(cfg)
+
+    assert status.detail == "Logged in using ChatGPT"
+    assert status.authenticated
+
+
+def test_claude_cli_readiness_still_follows_its_login_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`claude` has no status command; its probe is the login record, unchanged."""
+    fake = tmp_path / "claude"
+    fake.write_text('#!/bin/sh\necho "2.1.332 (Claude Code)"\n', encoding="utf-8")
+    fake.chmod(0o755)
+    cfg = Config()
+    cfg.llm.provider = "claude_cli"
+    cfg.llm.claude_cli.binary = str(fake)
+
+    monkeypatch.setattr("co_scientist.llm.provider._claude_signed_in", lambda: True)
+    signed_in = check_backend(cfg)
+    monkeypatch.setattr("co_scientist.llm.provider._claude_signed_in", lambda: False)
+    signed_out = check_backend(cfg)
+
+    assert signed_in.ok
+    assert signed_in.version == "2.1.332 (Claude Code)"
+    # The record is the same for a Console login, which bills per token, so the
+    # detail must not claim a subscription it did not check.
+    assert "subscription" not in signed_in.detail
+    assert not signed_out.ok

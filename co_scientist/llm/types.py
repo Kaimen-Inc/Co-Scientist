@@ -174,6 +174,25 @@ class LLMResponse:
     tool-use cycle itself or merely read back what the CLI already did.
     """
 
+    def tool_input(self, name: str) -> dict[str, Any] | None:
+        """Payload of the first call to the forced tool `name`, or None.
+
+        One-shot callers (the eval judge, the safety classifier) force a single
+        tool and want its input, whichever kind of backend answered. A CLI
+        backend reports the call through `capture`; an API backend has no
+        capture and returns it as a `tool_use` block in the response itself.
+        """
+        if self.capture is not None:
+            for tool, payload in self.capture.records:
+                if tool == name:
+                    return dict(payload)
+        for block in getattr(self.raw, "content", None) or []:
+            if getattr(block, "type", None) == "tool_use" and getattr(block, "name", "") == name:
+                block_input = getattr(block, "input", None)
+                if isinstance(block_input, dict):
+                    return dict(block_input)
+        return None
+
 
 # The API clients predate the rename and construct this by its old name.
 AnthropicResponse = LLMResponse

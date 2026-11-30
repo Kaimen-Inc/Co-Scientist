@@ -4,20 +4,28 @@ An open source re-implementation of Google's **AI co-scientist** ([Gottweis et a
 
 **It runs on an LLM API key or on your Claude Code / Codex subscription.** The default routes everything through **OpenRouter**, so one key reaches 200+ models from every vendor and `[models]` can mix them per agent. You can also point `[llm] provider` at Anthropic, OpenAI, or Gemini directly, or at a local `claude -p` / `codex exec` CLI that authenticates with its own OAuth login and bills nothing per token. Under the CLI backends, structured output and citation provenance come back through a bundled MCP server. Either way the agents are identical — see [LLM backend](#llm-backend).
 
-The agent roster, prompts, and control flow follow the paper. Source materials that were used to instruct the coding agent (mainly Claude Code) include:
+The agent roster, prompts, and control flow follow the paper, except where marked "designed, not yet wired" below.
+Source materials that were used to instruct the coding agent (mainly Claude Code) include:
 
-- [`reference/8 Pseudocode of Co-Scientist agents`](reference/) — the supplementary pseudocode for Supervisor, Generation, Reflection, Ranking, Evolution, Proximity, Meta-review.
-- [`reference/9 Prompts for the specialized agents in .md`](reference/) — the per-agent prompts from the paper's supplement, used verbatim (modulo Jinja interpolation) in [`config/prompts/`](config/prompts/).
-- [`reference/AICoScientist-*.png`](reference/) — the architecture and component diagrams from the paper.
+- `reference/8 Pseudocode of Co-Scientist agents`: the supplementary pseudocode for Supervisor, Generation, Reflection, Ranking, Evolution, Proximity, Meta-review.
+- `reference/9 Prompts for the specialized agents in .md`: the per-agent prompts from the paper's supplement, used verbatim (modulo Jinja interpolation) in [`co_scientist/resources/prompts/`](co_scientist/resources/prompts/).
+- `reference/AICoScientist-*.png`: the architecture and component diagrams from the paper.
+
+The `reference/` directory is gitignored, so a fresh clone does not contain these files.
 
 The agents:
 
-- **Generation** — proposes hypotheses via literature review and simulated scientific debate.
-- **Reflection** — reviews hypotheses for novelty, correctness, and testability; deep-verifies the underlying assumptions.
-- **Ranking** — runs an Elo tournament with simulated debates between hypotheses.
-- **Evolution** — combines, simplifies, makes more feasible, or out-of-box-reimagines top-ranked hypotheses.
-- **Proximity** — embeds and clusters hypotheses to drive dedup and informative tournament pairings.
-- **Meta-review** — synthesizes system-wide feedback and the final research overview.
+- **Generation**: proposes hypotheses via tool-driven literature review.
+  The paper's simulated scientific debate (`generation.debate`) is designed, not yet wired.
+  Its prompt template exists, but the agent raises `NotImplementedError` for any strategy other than `literature`.
+- **Reflection**: reviews hypotheses for novelty, correctness, and testability (the `full` review).
+  Deep verification of the underlying assumptions (`reflection.verification`) and the `observation` review are designed, not yet wired.
+  Their prompt templates exist, but the Supervisor never schedules them and the agent raises `NotImplementedError` for any kind other than `full`.
+- **Ranking**: runs an Elo tournament with simulated debates between hypotheses.
+- **Evolution**: combines, simplifies, or out-of-box-reimagines top-ranked hypotheses.
+  A `feasibility` rewrite is implemented in the agent, but the Supervisor never schedules it.
+- **Proximity**: embeds and clusters hypotheses to drive dedup and informative tournament pairings.
+- **Meta-review**: synthesizes system-wide feedback and the final research overview.
 
 A **Supervisor** parses the goal into a research plan and schedules agent tasks through a durable SQLite-backed queue with bounded concurrency.
 
@@ -35,6 +43,7 @@ This is an independent re-implementation in Python on top of pluggable LLM provi
 - [Configuration](#configuration)
 - [Bench: compare models head-to-head](#bench-compare-models-head-to-head)
 - [Repository layout](#repository-layout)
+- [Development](#development)
 
 ## Architecture
 
@@ -55,8 +64,8 @@ This is an independent re-implementation in Python on top of pluggable LLM provi
             ▼                     ▼                             ▼
    ┌──────────────┐      ┌──────────────┐              ┌──────────────┐
    │  Generation  │ hyp  │  Reflection  │ review       │   Ranking    │
-   │  literature  │─────►│  full +      │─────────────►│ pairwise vs  │──► Elo
-   │  + debate    │      │  verification│              │   debate     │
+   │  literature  │─────►│  full        │─────────────►│ pairwise vs  │──► Elo
+   │  (+ debate*) │      │ (+ verify.*) │              │   debate     │
    └──────────────┘      └──────────────┘              └──────────────┘
             ▲                     ▲                             │
             │                     │ informative pairings        ▼
@@ -64,12 +73,16 @@ This is an independent re-implementation in Python on top of pluggable LLM provi
    │  Evolution   │◄─────│ Meta-review  │              │  Proximity   │
    │ combine /    │ feed │ system fdbk  │              │ FAISS embed  │
    │ simplify /   │ back │ + final      │              │ + cluster /  │
-   │ feasibility /│      │ overview     │              │ dedup        │
+   │ feasibility*/│      │ overview     │              │ dedup        │
    │ out_of_box   │      └──────────────┘              └──────────────┘
    └──────────────┘
             │
             ▼
        new hypotheses re-enter the cycle
+
+   * Designed, not yet wired: Generation debate, Reflection verification and
+     observation. Their prompts exist, but the agents raise NotImplementedError.
+     Evolution feasibility is implemented, but the Supervisor never schedules it.
 
 
   Shared infrastructure
@@ -113,6 +126,7 @@ export OPENROUTER_API_KEY=...      # provider = "openrouter" (the default)
 # or, to talk to one vendor directly:
 export ANTHROPIC_API_KEY=...       # provider = "anthropic"
 export OPENAI_API_KEY=...          # provider = "openai"
+export ATLASCLOUD_API_KEY=...      # provider = "atlas"
 export GEMINI_API_KEY=...          # provider = "gemini"
 ```
 
@@ -135,7 +149,9 @@ co-scientist init
 co-scientist list
 ```
 
-`init` creates `data/` (artifacts, vectors, logs) and applies migrations to `data/co_scientist.db`. The output prints which backend it found and whether it is usable — a resolvable API key for an API provider, or the CLI's version and login state for a subscription backend.
+`init` creates `data/` (artifacts, vectors, and a `logs/` directory that nothing writes to yet) and applies migrations to `data/co_scientist.db`.
+The output prints which backend it found and whether it is usable: a resolvable API key for an API provider, or the CLI's version and login state for a subscription backend.
+Application logs are JSONL on stdout only; there is no per-session log file.
 
 ```bash
 co-scientist doctor    # backend readiness + MCP handshake, no model call
@@ -155,12 +171,28 @@ co-scientist serve            # FastAPI + htmx + SSE dashboard at localhost:7878
 co-scientist report <id>      # print the final overview
 co-scientist status <id>      # session metadata + counts
 co-scientist pause <id> | resume <id> | abort <id>
-co-scientist feedback <id> --kind directive --text "focus on metabolic pathways"
+co-scientist feedback <id> "focus on metabolic pathways" --kind directive
 co-scientist doctor           # verify backend readiness and the MCP server
 co-scientist estimate         # pre-flight equivalent-cost estimate
 co-scientist eval [agent]     # run the rubric eval bundle (offline mode optional)
 co-scientist tools list       # show every registered tool the agents can call
 ```
+
+`pause` lets the running process finish the tasks it has started and then wait.
+`abort` cancels the tasks in flight and ends the run, and the session keeps the `aborted` status.
+Both leave a finished session as it is: `pause` applies to a running session and `abort` to a running or paused one, in the dashboard as on the command line.
+The dashboard shows only the buttons that apply to the session's status.
+`resume` picks a session up again, whatever stopped it: a pause, an abort, a crash, or a run that reached its wall-clock or budget limit.
+It takes the session back from a run that is gone, requeues the tasks that stop cancelled or left half done, and gives the run a fresh wall clock.
+The spend limits still apply to the whole session.
+Only one process runs a session at a time.
+If another process still has it, `resume` unpauses a paused session (that process carries on) and refuses any other.
+The fence is an `flock` on a file under `locks/` in the data directory.
+Where there is no `flock` (Windows, some network file systems) a run starts without it and logs `session_lock_unavailable`, so do not `resume` a session that may still be running.
+
+The dashboard has no login, so it only answers requests addressed to `localhost`, to an IP address, or to the host name it was started with (`--host`).
+It also refuses form posts that come from another site, and every response forbids being shown inside another site's frame.
+A reverse proxy or tunnel that presents a different name gets a 403.
 
 ## LLM backend
 
@@ -168,7 +200,7 @@ Two families of backend serve the same agents, selected with `[llm] provider`:
 
 | Family | `provider` values | Billing | Needs |
 | --- | --- | --- | --- |
-| **Metered API** | `openrouter` *(default)*, `anthropic`, `openai`, `gemini`/`google`, `groq`, `together`, `mistral`, `ollama`, `openai_compatible` | per token | an API key |
+| **Metered API** | `openrouter` *(default)*, `anthropic`, `atlas`, `openai`, `gemini`/`google`, `groq`, `together`, `mistral`, `ollama`, `openai_compatible` | per token | an API key |
 | **Subscription CLI** | `claude_cli`, `codex_cli` | included in a subscription you already pay for | the CLI installed and signed in |
 
 They are fully interchangeable from the agents' point of view — the same six
@@ -180,12 +212,15 @@ by whichever family you pick, so switching usually means revisiting it.
 
 Every agent talks to one provider per session. `openrouter` is the default because one key reaches every vendor's catalog, which is also the only way to give different agents different vendors in a single session. Any of the providers below works; pick whichever you have a key for.
 
-Config is **deep-merged** over [`config/default.toml`](config/default.toml), whose `[models]` defaults are OpenRouter ids (`anthropic/claude-opus-4-7` and friends). So if you switch `provider` away from `openrouter`, override **every** key in `[models]` — any key you leave out keeps its OpenRouter default and will be sent to your new provider, which will reject it. `co-scientist doctor` and every `run` warn about ids that look like they belong to another provider, so you find out in preflight rather than at the first model call. Fill in model ids your chosen provider exposes (see the provider table below for examples per vendor):
+Config is **deep-merged** over [`co_scientist/resources/default.toml`](co_scientist/resources/default.toml), whose `[models]` defaults are OpenRouter ids (`anthropic/claude-opus-4-7` and friends).
+So if you switch `provider` away from `openrouter`, override **every** key in `[models]`: any key you leave out keeps its OpenRouter default and will be sent to your new provider, which will reject it.
+`co-scientist doctor` and every `run` warn about ids that look like they belong to another provider, so you find out in preflight rather than at the first model call.
+Fill in model ids your chosen provider exposes (see the provider table below for examples per vendor):
 
 ```toml
 [llm]
 # Pick one. See the provider table below.
-provider = "openai"   # openrouter | anthropic | openai | gemini | google | groq | together | mistral | ollama | openai_compatible
+provider = "openai"   # openrouter | anthropic | atlas | openai | gemini | google | groq | together | mistral | ollama | openai_compatible
 
 [models]
 # Override ALL of these with model ids from your chosen provider.
@@ -209,6 +244,7 @@ Providers are listed alphabetically. `openrouter` is the default, but nothing el
 | provider              | Endpoint                                                | API-key env var         | Example models                                            |
 | --------------------- | ------------------------------------------------------- | ----------------------- | --------------------------------------------------------- |
 | `anthropic`           | api.anthropic.com                                       | `ANTHROPIC_API_KEY`     | `claude-opus-4-7`, `claude-sonnet-4-6`                    |
+| `atlas`               | api.atlascloud.ai/v1 (OpenAI-compat)                    | `ATLASCLOUD_API_KEY`    | `anthropic/claude-sonnet-4.6`, `openai/gpt-5.4`           |
 | `gemini` / `google`   | generativelanguage.googleapis.com (OpenAI-compat)       | `GEMINI_API_KEY`        | `gemini-3-pro`, `gemini-3-flash`, `gemini-2.5-pro`        |
 | `groq`                | api.groq.com                                            | `GROQ_API_KEY`          | `llama-3.3-70b-versatile`, `mixtral-8x7b-32768`           |
 | `mistral`             | api.mistral.ai                                          | `MISTRAL_API_KEY`       | `mistral-large-latest`, `codestral-latest`                |
@@ -218,7 +254,9 @@ Providers are listed alphabetically. `openrouter` is the default, but nothing el
 | `openrouter` *(default)* | openrouter.ai — 200+ models from every major vendor  | `OPENROUTER_API_KEY`    | `openai/gpt-5`, `google/gemini-2.5-pro`, `anthropic/claude-3.5-sonnet`, `meta-llama/llama-3.3-70b-instruct` |
 | `together`            | api.together.xyz                                        | `TOGETHER_API_KEY`      | `meta-llama/Llama-3.3-70B-Instruct-Turbo`                 |
 
-> Key precedence: for every OpenAI-compatible preset (`openrouter`, `gemini`, `groq`, `together`, `mistral`, `ollama`), `OPENAI_API_KEY` is used **first** if it's set, and the provider-specific var above is only the fallback. So if you have a stray `OPENAI_API_KEY` in your environment it will be sent to the preset's endpoint (and rejected) — unset it, or set only the provider's own key, when using a preset.
+> Key precedence: for every OpenAI-compatible preset (`atlas`, `openrouter`, `gemini`, `groq`, `together`, `mistral`, `ollama`), `OPENAI_API_KEY` is used **first** if it's set, and the provider-specific var above is only the fallback.
+> So if you have a stray `OPENAI_API_KEY` in your environment it will be sent to the preset's endpoint (and rejected).
+> Unset it, or set only the provider's own key, when using a preset.
 
 #### Gemini thinking and tool calls
 
@@ -244,7 +282,7 @@ thinking_level = "medium"  # default | minimal | low | medium | high
 
 [llm.gemini.thinking_by_mode]
 "parse_goal" = "minimal"
-"reflection.verification" = "high"
+"reflection.full" = "high"
 "metareview.final" = "high"
 ```
 
@@ -278,9 +316,14 @@ Cost is estimated via `co_scientist/llm/routing.py`'s `PRICE_TABLE`; unknown mod
 | Feature                     | `anthropic` | everything else (OpenAI + all OpenAI-compatible providers) |
 | --------------------------- | ----------- | ---------------------------------------------------------- |
 | Tool / function call *(required)* | ✅    | ✅ native OpenAI; on other endpoints it must be supported or the run fails |
-| Extended reasoning          | ✅ via numeric `[thinking]` budgets | ✅ OpenAI reasoning models use `reasoning_effort`; Gemini uses optional `[llm.gemini]` semantic levels |
+| Extended reasoning          | ✅ `[thinking]` budgets: a token budget on models before 4.6, an effort tier on newer ones | ✅ OpenAI reasoning models use `reasoning_effort`; Gemini uses optional `[llm.gemini]` semantic levels |
 | Prompt-cache breakpoints    | ✅          | ❌ (stripped before sending)                               |
-| Batch API (50%-off ranking) | ✅          | ❌ (Anthropic-only; other providers run all matches synchronously) |
+| Batch API (50%-off ranking) | ❌ not wired: the client in `llm/batch.py` is Anthropic-only and never called | ❌ |
+
+> The Batch API row is designed, not yet wired.
+> `BatchPool` in [`llm/batch.py`](co_scientist/llm/batch.py) is unit-tested but never instantiated by the Supervisor or the Ranking agent.
+> `[ranking] batch_below_decile` and `batch_submit_every_seconds` are not read by any code.
+> Every tournament match runs synchronously, on every provider.
 
 > For direct OpenAI and generic OpenAI-compatible endpoints, the reasoning-model check is a name heuristic ([`openai_client.py`](co_scientist/llm/openai_client.py) `_is_reasoning_model`). Model ids that do not match it still work, but do not receive a numeric `[thinking]` budget translated to `reasoning_effort`. The named Gemini provider uses its explicit semantic configuration instead.
 
@@ -305,16 +348,27 @@ max_parallel = 3          # bounded by the subscription rate limit, not CPU
 replace_system_prompt = true
 
 [models]
-# `--model` accepts full ids, and those are what `[thinking]` budgets and the
-# price table key off — so the defaults work unchanged under this backend.
-generation = "claude-opus-4-7"
-ranking_pairwise = "claude-sonnet-4-6"
-classifier = "claude-haiku-4-5-20251001"
+# Replace ALL of them. A key left out keeps its OpenRouter default
+# ("anthropic/claude-opus-4-7"), which `claude --model` does not accept, and
+# `co-scientist doctor` flags it. Full ids or the aliases "opus" / "sonnet" /
+# "haiku" both work, as long as there is no vendor prefix.
+parse_goal          = "claude-sonnet-4-6"
+generation          = "claude-opus-4-7"
+reflection          = "claude-opus-4-7"
+evolution           = "claude-opus-4-7"
+ranking_pairwise    = "claude-sonnet-4-6"
+ranking_debate      = "claude-sonnet-4-6"
+ranking_priority    = "claude-opus-4-7"
+metareview_feedback = "claude-sonnet-4-6"
+metareview_final    = "claude-opus-4-7"
+classifier          = "claude-haiku-4-5-20251001"
+judge               = "claude-sonnet-4-6"
 ```
 
-Any `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` present in your environment is
-**stripped from the CLI subprocess** ([`cli_backend/base.py`](co_scientist/llm/cli_backend/base.py)
-`BILLING_ENV_VARS`), so a call can never silently fall back to metered billing.
+Every `ANTHROPIC_*`, `OPENAI_*` and `CLAUDE_CODE_USE_*` variable in your environment, plus `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN` and `AWS_BEARER_TOKEN_BEDROCK`, is **stripped from the CLI subprocess**
+([`cli_backend/base.py`](co_scientist/llm/cli_backend/base.py) `BILLING_ENV_VARS` and `BILLING_ENV_PREFIXES`).
+That covers API keys, custom endpoints, and the Bedrock, Vertex, Foundry, Mantle and gateway switches, so an exported credential cannot silently route a call to metered billing.
+`CLAUDE_CODE_OAUTH_TOKEN`, the subscription token, is kept.
 A test asserts this.
 
 ### How structured output survives without an API
@@ -362,6 +416,10 @@ that server and lands in your transcripts.
   entitled to the model you name fails the run with
   `"model is not supported when using Codex with a ChatGPT account"`. Check
   with `co-scientist doctor` before a long run.
+- **`codex_cli` runs on a ChatGPT login only.**
+  `co-scientist doctor` reports a Codex signed in with an API key, an access token, or Amazon Bedrock credentials as not signed in, and `run`, `resume`, `bench` and `eval` (unless `--offline`) refuse to run on it.
+  Those bill per token, which this backend must never do.
+  Run `codex login` and sign in with ChatGPT.
 
 ### Embeddings — independent of the backend
 
@@ -386,7 +444,19 @@ mismatch and rebuilds rather than corrupting them.
 
 ## Configuration
 
-Layered: [`config/default.toml`](config/default.toml) → `~/.co-scientist/config.toml` → `./co-scientist.toml` → `--config <path>`. Secrets come from environment only (see [`.env.example`](.env.example)).
+Layered: [`co_scientist/resources/default.toml`](co_scientist/resources/default.toml) → `~/.co-scientist/config.toml` → `./co-scientist.toml` → `--config <path>`. Secrets come from environment only (see [`.env.example`](.env.example)).
+
+A relative `storage.data_dir` (default `./data`) is rooted at the repository when you run from a source checkout.
+In a pip-installed copy it is rooted at `~/.co-scientist`, so an upgrade never deletes your sessions.
+Set an absolute path, or one starting with `~`, to put the data anywhere else.
+
+A setting that no section declares, a value of the wrong type or out of range, and an unknown `[llm] provider`, `[web_search] provider` or `[embeddings] provider` are errors that name the file and the key.
+A misspelled `budjet_usd` therefore stops the run instead of leaving you on the default budget.
+So does a `budget_usd` that is `nan` or not above 0, and a `concurrency` of 0.
+
+`[run] budget_tokens` counts the output plus the input that was not served from a cache.
+`anthropic`, `claude_cli` and `codex_cli` report cache reads and writes beside the plain input, so those are left out of the count and priced into `budget_usd` instead.
+The OpenAI-compatible providers are counted by `prompt_tokens`, which includes any cached part, so there the whole prompt counts.
 
 ## Bench: compare models head-to-head
 
@@ -491,10 +561,15 @@ The auto-generated [`docs/BENCH_RESULTS.md`](docs/BENCH_RESULTS.md) (rebuild wit
 
 ### Mechanics
 
-- **Generation runs in parallel** per candidate under a deep-copied Config (`cfg.llm.provider`, `cfg.models.*`, thinking budgets zeroed for non-Anthropic).
+- **Generation runs in parallel** per candidate under a deep-copied Config (`cfg.llm.provider`, `cfg.models.*`, budget shares flattened onto generation; `[thinking]` budgets are kept as configured and each backend decides what to do with them).
 - **Round-robin pairings**: every pair plays `--matches` head-to-heads (one random hypothesis from each side per match).
 - **Structured verdict** via a forced `record_verdict` function call — no fragile `better idea: <N>` text parsing across providers.
-- Bench runs are **isolated from regular sessions** — they don't write to `tournament_matches` or affect any session's leaderboard.
+- Bench runs do not write to `tournament_matches` or affect any session's leaderboard.
+  They are not fully isolated from regular sessions, though: each bench leaves one private session row, marked `done` (`failed` if no candidate produced a hypothesis or, when matches were asked for, no match gave a valid verdict, `aborted` if it was interrupted).
+  That row is visible in `co-scientist list` and the web index.
+  It is not a research run, so `pause` and `resume` refuse it, on the command line and in the dashboard.
+  `abort` marks it `aborted`, which is how a row that a killed bench left `running` is cleared.
+  It does not stop a bench that is still running: stop that with Ctrl-C.
 
 ## Repository layout
 
@@ -514,18 +589,42 @@ co_scientist/
   obs/          # metrics (tokens, cost, cache hit ratio, latency)
   web/          # FastAPI + htmx + SSE UI + sanitized markdown renderer
   evals/        # per-agent + e2e + regression evals
-  tests/        # 213 unit tests + fixtures + smoke
-config/
-  default.toml
-  prompts/      # 14 Jinja2 templates (one per agent.mode), derived from
+  tests/        # unit tests + fixtures + smoke
+  resources/    # ships inside the wheel:
+    default.toml
+    prompts/    # 14 Jinja2 templates (one per agent.mode), derived from
                 # the paper's supplementary prompts
 docs/
   BENCH_RESULTS.md   # every bench ever run (auto-generated)
 scripts/
   build_bench_report.py
-reference/      # paper source materials (pseudocode, prompts, diagrams)
+  smoke_installed_package.py   # checks a built wheel from a clean environment
+reference/      # gitignored; paper source materials (pseudocode, prompts, diagrams)
 data/           # gitignored; runtime artifacts (SQLite, FAISS, transcripts)
-vendor/         # gitignored; pinned clone of google-deepmind/science-skills
+vendor/         # gitignored; a clone of google-deepmind/science-skills (not pinned or checked)
+```
+
+## Development
+
+Install the dev tools, then run the checks CI runs:
+
+```bash
+pip install -e ".[dev]"
+pytest co_scientist/tests/unit -q   # no network and no API keys needed
+ruff check .
+mypy co_scientist
+```
+
+The unit tests run against a checkout, where the default config and the prompt templates sit beside the code.
+They cannot tell whether those files reach an installed copy, or whether a new release of a dependency breaks the CLI at import.
+CI covers that by building the wheel, installing it into a clean environment, and running it from outside the checkout.
+To do the same locally:
+
+```bash
+pip wheel . --no-deps --wheel-dir /tmp/dist
+python -m venv /tmp/venv
+/tmp/venv/bin/pip install /tmp/dist/*.whl
+cd /tmp && /tmp/venv/bin/python <path-to-checkout>/scripts/smoke_installed_package.py
 ```
 
 ## License

@@ -6,9 +6,37 @@ Costs are USD per 1M tokens (input / output / cache write / cache read).
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from ..config import Config
+
+# What a model accepts and what it costs change with its version, so both are keyed
+# on the version instead of a list of ids. A vendor prefix ("anthropic/"), a dated
+# suffix ("-20250514") and a cloud's decoration are tolerated.
+_CLAUDE_ID = re.compile(
+    r"claude-(?:"
+    r"(?P<family>opus|sonnet|haiku|fable|mythos)-(?P<major>\d+)(?:[-.](?P<minor>\d{1,2})(?!\d))?"
+    r"|(?P<old_major>\d+)(?:[-.](?P<old_minor>\d{1,2})(?!\d))?-(?P<old_family>opus|sonnet|haiku)"
+    r")"
+)
+
+
+def claude_version(model: str) -> tuple[str, int, int] | None:
+    """`(family, major, minor)` of a Claude model id, or None if it is not one.
+
+    A vendor prefix ("anthropic/") is ignored and a dated suffix
+    ("-20250514") is not mistaken for a minor version. Both the current
+    spelling ("claude-opus-4-7") and the old one ("claude-3-7-sonnet-...")
+    are understood.
+    """
+    m = _CLAUDE_ID.search(model.lower())
+    if m is None:
+        return None
+    if m["family"]:
+        return m["family"], int(m["major"]), int(m["minor"] or 0)
+    return m["old_family"], int(m["old_major"]), int(m["old_minor"] or 0)
+
 
 # USD per 1M tokens. Cache writes are ~1.25x input; cache reads are ~0.1x input.
 # These are placeholders the user should sanity-check against current vendor
@@ -86,6 +114,11 @@ PRICE_TABLE: dict[str, dict[str, float]] = {
 # over-estimate cost than free-run a misconfigured route.
 _FALLBACK_PRICE = {"input": 3.0, "output": 15.0, "cache_write": 3.75, "cache_read": 0.3}
 
+# Claude 3 Opus, Opus 4 and Opus 4.1 cost three times what Opus costs from 4.5 on, which
+# is what the "opus" family hint below charges. They are told apart by version, not by
+# a list of ids, because each is spelled many ways (dated, alias, "4.1", a vendor prefix).
+_LEGACY_OPUS_PRICE = {"input": 15.0, "output": 75.0, "cache_write": 18.75, "cache_read": 1.5}
+
 
 # Family hints: substring → representative price. When `estimate_cost_usd` is
 # called with a model id we don't recognise (e.g. a brand-new preview), match
@@ -95,6 +128,10 @@ _FAMILY_PRICE_HINTS: list[tuple[str, dict[str, float]]] = [
     # Flash / Lite / Mini variants — cheap tier
     ("flash-lite", {"input": 0.1,  "output": 0.4,  "cache_write": 0.1,  "cache_read": 0.025}),
     ("flash",      {"input": 0.3,  "output": 2.5,  "cache_write": 0.3,  "cache_read": 0.075}),
+    # Every other Gemini. It has to come before "mini", which "gemini" ends
+    # in: listed after it, this entry is never reached and an unlisted Gemini
+    # Pro is priced as gpt-mini.
+    ("gemini",     {"input": 1.25, "output": 10.0, "cache_write": 1.25, "cache_read": 0.3}),
     ("haiku",      {"input": 1.0,  "output": 5.0,  "cache_write": 1.25, "cache_read": 0.1}),
     ("4o-mini",    {"input": 0.15, "output": 0.6,  "cache_write": 0.15, "cache_read": 0.075}),
     ("mini",       {"input": 1.1,  "output": 4.4,  "cache_write": 1.1,  "cache_read": 0.55}),
@@ -105,7 +142,6 @@ _FAMILY_PRICE_HINTS: list[tuple[str, dict[str, float]]] = [
     ("sonnet",     {"input": 3.0,  "output": 15.0, "cache_write": 3.75, "cache_read": 0.3}),
     ("gpt-4o",     {"input": 2.5,  "output": 10.0, "cache_write": 2.5,  "cache_read": 0.25}),
     ("gpt-4.1",    {"input": 2.0,  "output":  8.0, "cache_write": 2.0,  "cache_read": 0.2}),
-    ("gemini",     {"input": 1.25, "output": 10.0, "cache_write": 1.25, "cache_read": 0.3}),
     # High tier
     ("fable",      {"input": 10.0, "output": 50.0, "cache_write": 12.5, "cache_read": 1.0}),
     ("opus",       {"input": 5.0,  "output": 25.0, "cache_write": 6.25, "cache_read": 0.5}),
@@ -125,6 +161,9 @@ def _price_for_model(model: str) -> dict[str, float]:
     direct = PRICE_TABLE.get(model)
     if direct is not None:
         return direct
+    version = claude_version(model)
+    if version is not None and version[0] == "opus" and version[1:] < (4, 5):
+        return _LEGACY_OPUS_PRICE
     ml = model.lower()
     for needle, price in _FAMILY_PRICE_HINTS:
         if needle in ml:
@@ -147,7 +186,7 @@ DEGRADE_CHAINS: tuple[list[str], ...] = (
     ["opus", "sonnet", "haiku"],
     [
         # OpenRouter spells the Haiku tier with a dot; using the dashed form
-        # here would degrade onto an id that misses OPENROUTER_PRICE_TABLE.
+        # here would degrade onto an id that misses PRICE_TABLE.
         "anthropic/claude-opus-4-7",
         "anthropic/claude-sonnet-4-6",
         "anthropic/claude-haiku-4.5",
@@ -204,9 +243,34 @@ def thinking_budget_for(cfg: Config, mode: str) -> int:
     }.get(mode, 0)
 
 
+# Thinking budgets are token counts; the agent CLIs and current Claude models
+# take a discrete effort level instead. Map a budget onto the nearest tier
+# rather than dropping the signal.
+_EFFORT_TIERS: tuple[tuple[int, str], ...] = (
+    (1, "low"),
+    (4_000, "medium"),
+    (8_000, "high"),
+    (16_000, "xhigh"),
+)
+
+
+def effort_for_thinking_tokens(thinking_tokens: int, *, top: str = "max") -> str:
+    """Nearest effort tier for a thinking-token budget.
+
+    `top` is what a budget above the last ceiling maps to: the Claude scale
+    continues to "max", while Codex's stops at "xhigh".
+    """
+    for ceiling, tier in _EFFORT_TIERS:
+        if thinking_tokens <= ceiling:
+            return tier
+    return top
+
+
 def route(cfg: Config, agent: str, mode: str | None = None, *, degraded: bool = False) -> ModelRoute:
     """Pick a model for a given (agent, mode). If `degraded`, walk one step down."""
     m = cfg.models
+    # Keep `config.ROUTE_KEYS` in step with these keys: it decides which
+    # `[llm.gemini.thinking_by_mode]` keys load. A test compares the two.
     model = {
         ("generation", "literature"):  m.generation,
         ("generation", "debate"):      m.generation,

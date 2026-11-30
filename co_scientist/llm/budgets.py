@@ -78,8 +78,9 @@ class TokenBudget:
                     f"session budget exhausted (used_usd={self._global.used_usd:.2f},"
                     f" reserved={self._global.reserved_usd:.2f}, cap={self.budget_usd:.2f})"
                 )
-            # Per-agent share (skip for never-degrade agents — caller passes 'metareview_final'
-            # via the same agent='metareview' key, but the reserve covers it).
+            # Per-agent share, plus half the reserve. No call is exempt, the final overview
+            # included: it is one call, a small part of the metareview cap at the default
+            # budget, so the share binds it only after the agent has spent most of its own.
             cap_usd = self.share_usd(agent) + self.cfg.budget_shares.reserve * self.budget_usd / 2
             if ctr.used_usd + ctr.reserved_usd + est_usd > cap_usd:
                 raise BudgetExceeded(
@@ -126,6 +127,14 @@ class TokenBudget:
             self._global.used_input_tokens += actual_input_tokens
             self._global.used_output_tokens += actual_output_tokens
             self._global.used_usd += actual_usd
+
+    async def release(self, agent: str, *, est_tokens: int, est_usd: float) -> None:
+        """Give a reservation back without crediting any usage: the call failed.
+
+        Every `admit` must end in exactly one `settle` or `release`, or the
+        reservation stays counted against the session for good.
+        """
+        await self.settle(agent, est_tokens=est_tokens, est_usd=est_usd, actual_usd=0.0)
 
     def snapshot(self) -> dict[str, dict[str, float | int]]:
         out: dict[str, dict[str, float | int]] = {

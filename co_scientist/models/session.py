@@ -9,6 +9,13 @@ from pydantic import BaseModel, Field
 
 SessionStatus = Literal["running", "paused", "done", "failed", "aborted"]
 
+# What `abort` tells the person who aborted a bench's private session, in the CLI and the
+# dashboard: it is the way to clear a row a killed bench left `running`, and it stops nothing.
+BENCH_ABORT_NOTE = (
+    "This is the private session of a bench, not a research run. "
+    "A bench that is still running is not stopped by this: press Ctrl-C in its terminal."
+)
+
 
 class ResearchPlan(BaseModel):
     """The Supervisor's parsed view of the scientist's goal.
@@ -38,3 +45,15 @@ class Session(BaseModel):
     budget_used_usd: float = 0.0
     wall_deadline: datetime | None = None
     final_overview: str | None = None     # relative path under data_dir
+
+    @property
+    def is_bench_session(self) -> bool:
+        """Whether this is the private session a bench keeps its generation calls in.
+
+        The bench runner marks it with a `bench_id` in the snapshot. It is not a research
+        run: nothing reads its status while the bench works, and the bench settles it when
+        it ends, so `pause` and `resume` refuse it. `abort` only marks the row (see
+        `BENCH_ABORT_NOTE`): a bench that was killed never settles its session, and this
+        is how it is cleared.
+        """
+        return "bench_id" in self.config_snapshot

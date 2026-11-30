@@ -7,8 +7,10 @@ The DB stores the path *relative* to `data_dir` for portability.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -54,11 +56,70 @@ def session_root(cfg: Config, session_id: str) -> Path:
     return cfg.data_dir / "artifacts" / session_id
 
 
-def _write(p: Path, payload: Any) -> None:
+def replace_lone_surrogates(value: Any) -> Any:
+    """`value` with each lone surrogate replaced by U+FFFD: in a string, or in every string
+    and key of the dicts and lists it holds. Anything else comes back as it is.
+
+    A model's JSON escape ("\\ud835", half of a UTF-16 pair) decodes to a lone surrogate,
+    which neither UTF-8 nor SQLite can carry. Refusing it threw away a response that had
+    already been paid for, so only the character is lost. A complete pair is one character
+    and stays. A container comes back as a new one and `value` is left as it was. The walk
+    is a loop because a model's JSON can nest deeper than the interpreter recurses.
+    """
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+        return value
+    if not isinstance(value, dict | list):
+        return value
+    copy: Any = {} if isinstance(value, dict) else []
+    todo = [(value, copy)]
+    while todo:
+        source, into = todo.pop()
+        for key, item in source.items() if isinstance(source, dict) else enumerate(source):
+            if isinstance(item, dict | list):
+                inner: Any = {} if isinstance(item, dict) else []
+                todo.append((item, inner))
+                item = inner
+            else:
+                item = replace_lone_surrogates(item)
+            if isinstance(into, dict):
+                into[replace_lone_surrogates(key)] = item
+            else:
+                into.append(item)
+    return copy
+
+
+def _utf8(text: str) -> bytes:
+    return replace_lone_surrogates(text).encode("utf-8")
+
+
+def _atomic_write(p: Path, data: bytes) -> None:
+    """Write `data` to `p` so that a reader sees all of it or none, and a failed write
+    leaves no temp file behind.
+
+    Each write has a temp file of its own, next to `p` so the rename stays on one filesystem.
+    Two writers of one path (a task retried while its first attempt still runs) used to share
+    `<name>.tmp`: one renamed the file the other was still writing, so a reader saw half a
+    file and the other writer failed at its rename, and a writer whose write failed removed
+    the other's file. Now the last rename wins and every one is a whole file.
+    The mode is the one a plain write gives (`mkstemp` would make every artifact owner-only).
+    """
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, default=str, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(p)  # atomic on POSIX
+    tmp = p.with_name(f"{p.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(p)  # atomic on POSIX
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _write(p: Path, payload: Any) -> None:
+    _atomic_write(p, _utf8(json.dumps(payload, indent=2, default=str, ensure_ascii=False)))
 
 
 def _read(p: Path) -> Any:
@@ -93,11 +154,5 @@ async def write_text(cfg: Config, session_id: str, kind: str, id_: str, suffix: 
     p = root / kind / f"{id_}{suffix}"
     _resolved_under(root.parent, p)
 
-    def _do() -> None:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(p.suffix + ".tmp")
-        tmp.write_text(body, encoding="utf-8")
-        tmp.replace(p)
-
-    await asyncio.to_thread(_do)
+    await asyncio.to_thread(lambda: _atomic_write(p, _utf8(body)))
     return _rel(cfg, p)

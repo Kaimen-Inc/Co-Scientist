@@ -52,6 +52,14 @@ class FixtureResult:
     notes: str | None = None
 
 
+def agents_with_fixtures() -> list[str]:
+    """The agents `eval` can run: those with a bundled fixture file.
+
+    Every agent in `RUBRICS` has a rubric, but only these have anything to score.
+    """
+    return [agent for agent in RUBRICS if (FIXTURES_DIR / f"{agent}.jsonl").is_file()]
+
+
 def _check_structure(agent: str, candidate: str, expected: dict[str, Any]) -> list[str]:
     """Cheap structural checks that don't need an LLM."""
     errors: list[str] = []
@@ -134,9 +142,17 @@ async def run_agent(
         "agent": agent,
         "n_fixtures": len(results),
         "structural_pass_rate": sum(1 for r in results if r.structural_ok) / max(1, len(results)),
+        # The mean is over the fixtures the judge scored, so say how many that was.
+        "n_scored": len(weighted_scores),
         "mean_weighted": sum(weighted_scores) / len(weighted_scores) if weighted_scores else None,
         "results": [asdict(r) for r in results],
     }
+
+
+def scored_fixtures(result: dict[str, Any]) -> int:
+    """How many fixtures got a judge score, in the result of `run_agent` or `run_all`."""
+    agents = result["agents"].values() if "agents" in result else [result]
+    return sum(a.get("n_scored", 0) for a in agents)
 
 
 async def run_all(cfg: Config, *, offline: bool = False) -> dict[str, Any]:
@@ -152,7 +168,10 @@ def _main() -> None:  # pragma: no cover
     from ..config import load_config
 
     parser = argparse.ArgumentParser(prog="co-scientist-evals")
-    parser.add_argument("agent", nargs="?", help="generation|reflection|ranking|overview, or omit for all")
+    parser.add_argument(
+        "agent", nargs="?", choices=agents_with_fixtures(),
+        help="an agent that has fixtures, or omit for all",
+    )
     parser.add_argument("--offline", action="store_true", help="Skip judge calls; structural only.")
     args = parser.parse_args()
     cfg = load_config()

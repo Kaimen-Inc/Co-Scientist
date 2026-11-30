@@ -6,6 +6,8 @@ anyway). We use aiosqlite for the async API and set PRAGMAs on each connect.
 
 from __future__ import annotations
 
+import sqlite3
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -70,6 +72,18 @@ def _discover_migrations() -> list[tuple[int, str, Path]]:
     return out
 
 
+def _statements(script: str) -> Iterator[str]:
+    """Split a SQL script into its statements, as SQLite itself would."""
+    buffer = ""
+    for line in script.splitlines(keepends=True):
+        buffer += line
+        if sqlite3.complete_statement(buffer):
+            yield buffer.strip()
+            buffer = ""
+    if buffer.strip():
+        yield buffer.strip()
+
+
 async def _apply_pending(conn: aiosqlite.Connection) -> None:
     applied = await _applied_versions(conn)
     for version, name, path in _discover_migrations():
@@ -77,25 +91,44 @@ async def _apply_pending(conn: aiosqlite.Connection) -> None:
             continue
         # v1 special-case: load the canonical schema.sql to avoid duplication.
         sql = SCHEMA_PATH.read_text() if version == 1 else path.read_text()
-        try:
-            await conn.executescript(sql)
-        except aiosqlite.OperationalError as e:
-            # When the canonical schema.sql is already ahead of an early
-            # migration (e.g. fresh init creates v1 with `feasibility`, then
-            # v2 tries to ALTER TABLE … ADD COLUMN feasibility), the ALTER
-            # becomes a no-op. Mark it applied and move on.
-            msg = str(e).lower()
-            if "duplicate column name" in msg or (
-                "already exists" in msg and "create" not in sql.lower()
-            ):
-                pass
-            else:
-                raise
+        await _apply_one(conn, version, name, sql)
+
+
+async def _apply_one(conn: aiosqlite.Connection, version: int, name: str, sql: str) -> None:
+    """Apply one migration and record it, all or nothing.
+
+    `executescript` runs outside any transaction, so a migration that stopped
+    halfway stayed half applied, and the next start skipped the rest of it:
+    the first ALTER that had already run raised "duplicate column name", which
+    was treated as "already applied" for the whole script. Here the migration
+    and its row in schema_migrations commit together or not at all.
+    """
+    await conn.execute("BEGIN IMMEDIATE")
+    try:
+        # Another process may have applied it while this one waited for the lock.
+        async with conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE version=?", (version,)
+        ) as cur:
+            if await cur.fetchone():
+                await conn.rollback()
+                return
+        for statement in _statements(sql):
+            try:
+                await conn.execute(statement)
+            except aiosqlite.OperationalError as e:
+                # schema.sql is the current schema, so a fresh database already
+                # has the column an early migration adds. Skip that statement
+                # and carry on with the rest.
+                if "duplicate column name" not in str(e).lower():
+                    raise
         await conn.execute(
             "INSERT INTO schema_migrations(version, applied_at, name) VALUES (?, ?, ?)",
             (version, datetime.now(UTC).isoformat(), name),
         )
         await conn.commit()
+    except BaseException:
+        await conn.rollback()
+        raise
 
 
 async def table_names(conn: aiosqlite.Connection) -> list[str]:

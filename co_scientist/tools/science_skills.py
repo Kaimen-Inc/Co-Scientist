@@ -60,7 +60,7 @@ def parse_skill_md(skill_dir: Path) -> SkillMeta | None:
     m = _FRONT_MATTER_RE.match(body)
     if m:
         try:
-            import yaml  # type: ignore[import-not-found]
+            import yaml
 
             front = yaml.safe_load(m.group(1)) or {}
         except Exception:
@@ -201,12 +201,15 @@ class ScienceSkillTool:
                     timeout=self.meta.timeout_seconds,
                 )
             except TimeoutError:
-                proc.kill()
-                await proc.wait()
                 return ToolResult(
                     is_error=True,
                     error_message=f"timeout after {self.meta.timeout_seconds}s",
                 )
+            finally:
+                # Timed out or cancelled: the script must not keep running.
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
         except FileNotFoundError as e:
             return ToolResult(
                 is_error=True, error_message=f"could not exec {cmd[0]}: {e}"

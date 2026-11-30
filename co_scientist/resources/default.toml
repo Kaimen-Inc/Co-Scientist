@@ -1,8 +1,9 @@
 # AI Co-Scientist — default configuration
 # User overrides: ~/.co-scientist/config.toml or ./co-scientist.toml
-# Secrets: env vars only, and none of them are for an LLM. Reasoning runs on
-# the Claude Code / Codex CLIs under your existing subscription; the only keys
-# are OPENAI_API_KEY (embeddings) and TAVILY/BRAVE/NCBI (data sources).
+# Secrets: env vars only (see .env.example). The default provider is OpenRouter,
+# so a run needs OPENROUTER_API_KEY. The subscription CLI backends (claude_cli,
+# codex_cli) need no LLM key. Embeddings use VOYAGE_API_KEY or OPENAI_API_KEY
+# (else a local hash fallback), and TAVILY/BRAVE/NCBI keys are for data sources.
 
 [run]
 concurrency = 4
@@ -10,10 +11,12 @@ max_ideas = 60
 max_matches_per_idea = 12
 wall_clock_seconds = 7200            # 2h default
 budget_tokens = 5_000_000
-# Not a spend gate: a subscription has no marginal per-call price. The CLI
-# reports an equivalent API cost per call and this caps that gauge, which is
-# still useful for spotting a runaway session. Real limits are
-# wall_clock_seconds and max_ideas.
+# Under an API provider (the default openrouter included) this caps estimated
+# spend, computed from token usage and the price table in llm/routing.py.
+# Under claude_cli / codex_cli it is not a spend gate: a subscription has no
+# marginal per-call price. The CLI reports an equivalent API cost per call and
+# this caps that gauge, which still catches a runaway session. There the real
+# limits are wall_clock_seconds and max_ideas.
 budget_usd = 25.0
 
 [storage]
@@ -21,7 +24,7 @@ data_dir = "./data"
 
 [science_skills]
 path = "./vendor/science-skills"
-pinned_commit = ""                   # set after first clone
+pinned_commit = ""                   # not read by the code yet: the clone is not pinned or checked
 
 # Chosen independently of [llm]. No agent CLI exposes an embedding endpoint, so
 # under claude_cli / codex_cli this is the one place a hosted key still helps.
@@ -35,7 +38,7 @@ model = "voyage-3-large"
 dim = 1024
 
 [vectors]
-backend = "faiss"
+backend = "faiss"                    # not read by the code yet: FAISS is the only store
 dedup_cosine_threshold = 0.92
 cluster_threshold = 0.15
 full_recluster_every_matches = 20
@@ -46,10 +49,14 @@ k_factor_warm = 16
 elo_initial = 1200
 debate_when_matches_lt = 2
 debate_when_elo_delta_lt = 50
+# The next two are not read by any code: nothing builds a BatchPool or sends
+# matches to the Anthropic Batch API (llm/batch.py is unit-tested but not wired),
+# so every match runs synchronously whatever they say.
 batch_below_decile = true
 batch_submit_every_seconds = 1800    # 30 min
 p_new = 0.4
 p_close = 0.4
+# Not read by the code yet: the random pull takes whatever p_new and p_close leave.
 p_random = 0.2
 
 [termination]
@@ -100,14 +107,15 @@ reflection          = "anthropic/claude-opus-4-7"
 evolution           = "anthropic/claude-opus-4-7"
 ranking_pairwise    = "anthropic/claude-sonnet-4-6"
 ranking_debate      = "anthropic/claude-sonnet-4-6"
-ranking_priority    = "anthropic/claude-opus-4-7"
+ranking_priority    = "anthropic/claude-opus-4-7"   # not used yet: no agent routes ranking.priority
 metareview_feedback = "anthropic/claude-sonnet-4-6"
 metareview_final    = "anthropic/claude-opus-4-7"
 classifier          = "anthropic/claude-haiku-4.5"
 judge               = "anthropic/claude-sonnet-4-6"
 
 # Extended-reasoning budgets, in tokens. Only `provider = "anthropic"` sends
-# these as a real thinking budget. Under the default OpenRouter provider they
+# these on: as `budget_tokens` to models before 4.6, and as an effort tier with
+# adaptive thinking to newer ones. Under the default OpenRouter provider they
 # are dropped before the request: routing zeroes them for any model without
 # "opus" in its name, and the OpenAI-compatible adapter only translates a budget
 # into `reasoning_effort` for o-series ids. They are kept at these values so
@@ -117,6 +125,8 @@ judge               = "anthropic/claude-sonnet-4-6"
 # Per agent.mode reasoning budgets; 0 = disabled. The CLIs take discrete
 # effort tiers rather than token budgets, so these map onto
 # --effort low/medium/high/xhigh/max (see cli_backend/claude_code.py).
+# generation_debate, reflection_verification and reflection_observation belong
+# to modes that are designed but not wired yet, so they have no effect today.
 generation_literature   = 4000
 generation_debate       = 8000
 reflection_full         = 0
@@ -131,22 +141,35 @@ evolution_simplify      = 0
 metareview_feedback     = 8000
 metareview_final        = 16000
 
-# The CLI backends run their own agentic loop, so *_max_iters no longer
-# counts turns we drive — it caps how many times we re-ask for a structured
-# record when the agent finishes without one. parallel_cap and
-# tool_timeout_seconds are enforced inside the MCP tool server.
+# What these mean depends on the backend family. Only generation, reflection
+# and evolution run a tool loop at all.
+#   API providers (openrouter, anthropic, openai, ...): the loop is driven here.
+#     *_max_iters is the number of model turns allowed, parallel_cap bounds the
+#     tool calls run per turn (extra calls in a turn are dropped), and
+#     tool_timeout_seconds bounds each tool call.
+#   claude_cli / codex_cli: the CLI runs its own agentic loop. *_max_iters only
+#     decides whether one "record your answer now" retry is allowed when the
+#     agent ends without a structured record (any value >= 2 behaves the same),
+#     parallel_cap has no effect, and tool_timeout_seconds is enforced inside
+#     the MCP tool server.
 [tool_loop]
 generation_max_iters = 8
 reflection_max_iters = 8
-ranking_max_iters    = 3
+ranking_max_iters    = 3             # not read by the code yet: Ranking never runs the tool loop
 evolution_max_iters  = 6
-metareview_max_iters = 12
+metareview_max_iters = 12            # not read by the code yet: Meta-review never runs the tool loop
 parallel_cap         = 4
 tool_timeout_seconds = 30
 
-# Subprocess retry. max_attempts_429 is the attempt budget; rate-limit
-# backoff is floored at 30s and allowed to reach 10min, because a
-# subscription limit clears over hours, not seconds.
+# How these are read depends on the backend family.
+#   API providers: max_attempts_429 / _529 / _5xx / _timeout are per-error-class
+#     caps (a fixed total of 12 also applies), with exponential backoff and full
+#     jitter from base_ms up to cap_ms. Retry-After is honored for 429 and 529.
+#   claude_cli / codex_cli: only max_attempts_429 is read, as the single attempt
+#     budget for any retryable failure (the 529, 5xx and timeout caps are
+#     ignored). base_ms and cap_ms apply, but rate-limit failures are floored at
+#     30s and allowed to reach 10min (fixed in llm/retry.py), because a
+#     subscription limit clears over hours, not seconds.
 [retry]
 max_attempts_429 = 6
 max_attempts_529 = 8
@@ -154,14 +177,14 @@ max_attempts_5xx = 5
 max_attempts_timeout = 3
 base_ms = 1000
 cap_ms = 60_000
-per_call_timeout_seconds = 120
-per_call_timeout_thinking_seconds = 300
+per_call_timeout_seconds = 120               # not read by the code yet
+per_call_timeout_thinking_seconds = 300      # not read by the code yet
 
 [lease]
 default_seconds      = 300
-reflection_seconds   = 600
-metareview_final_seconds = 1800
-heartbeat_seconds    = 60
+reflection_seconds   = 600       # not read by the code yet: every task uses default_seconds
+metareview_final_seconds = 1800  # not read by the code yet: every task uses default_seconds
+heartbeat_seconds    = 60        # not read by the code yet: leases are not heartbeated
 max_attempts         = 3
 
 [web_search]
@@ -173,6 +196,8 @@ max_bytes = 5_000_000
 timeout_seconds = 30
 user_agent = "co-scientist/0.1 (+research; contact via project README)"
 
+# Not read by the code yet: no code-execution tool exists, so none of the keys
+# in this section do anything.
 [code_exec]
 provider = "local"
 local_cpu_seconds = 30
@@ -202,9 +227,13 @@ classifier_warn_categories = ["dual_use_bio"]
 #                  OPENROUTER_API_KEY. Models: "anthropic/claude-opus-4-7",
 #                  "openai/gpt-5", "google/gemini-3-pro".
 #   "anthropic"  — Claude via the Anthropic SDK. The only backend with prompt
-#                  cache breakpoints and the Batch API. Set ANTHROPIC_API_KEY.
+#                  cache breakpoints. (llm/batch.py can drive its Batch API,
+#                  but nothing calls it yet.) Set ANTHROPIC_API_KEY.
 #                  Models: "claude-opus-4-7", "claude-sonnet-4-6".
 #   "openai"     — OpenAI Chat Completions. Set OPENAI_API_KEY.
+#   "atlas"      — Atlas Cloud's OpenAI-compatible API. Set ATLASCLOUD_API_KEY.
+#                  Models use vendor-prefixed ids such as
+#                  "anthropic/claude-sonnet-4.6" or "openai/gpt-5.4".
 #   "gemini"     — Google Gemini via OpenAI-compat endpoint. Set
 #                  GEMINI_API_KEY. Models: "gemini-3-flash", "gemini-3-pro",
 #                  "gemini-2.5-pro".

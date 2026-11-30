@@ -56,8 +56,14 @@ dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
     "pytest-recording>=0.13.2",
-    "ruff>=0.6.0",
-    "mypy>=1.11.0",
+    # Capped: a new minor release can add findings to the rule families selected
+    # below, which would turn CI red on a change that touched nothing.
+    "ruff>=0.15,<0.16",
+    "mypy>=2.1,<2.2",
+    # Stubs for the dependencies that ship no type information of their own.
+    "types-Markdown",
+    "types-PyYAML",
+    "types-jsonschema",
 ]
 # Retained so older `pip install co-scientist[openai]` invocations keep
 # resolving; the SDK is in the default dependency set (embeddings only).
@@ -77,16 +83,32 @@ target-version = "py311"
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
 ignore = ["E501", "RUF002"]
 
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Form"]         # route parameters, not shared defaults
+
 [tool.ruff.lint.per-file-ignores]
 "co_scientist/cli.py" = ["B008"]                  # typer.Option/Argument as defaults
 "co_scientist/tools/*.py" = ["RUF012"]            # ClassVar JSONSchema dicts read-only
 "co_scientist/tools/**/*.py" = ["RUF012"]
+"scripts/*.py" = ["RUF001"]                       # report text uses real minus/times/delta signs
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# Set explicitly: pytest-asyncio 0.24 to 0.26 warn when it is left unset.
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["co_scientist/tests"]
+# pytest resets warning filters around each test, so the filter in web_fetch.py
+# does not reach the test that first imports trafilatura.
+filterwarnings = ["ignore:SOCKS support in urllib3"]
 
 [tool.mypy]
-python_version = "3.11"
+# Not 3.11, which `requires-python` allows: numpy's type stubs use 3.12 syntax
+# (`type X = ...`), which mypy refuses to parse when asked to check as 3.11.
+# The 3.11 job in the CI test matrix is what covers that Python.
+python_version = "3.12"
 strict = false
 warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = ["sklearn.*"]                            # scikit-learn ships no type information
+ignore_missing_imports = true

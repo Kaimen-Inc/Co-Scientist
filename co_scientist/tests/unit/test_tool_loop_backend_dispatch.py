@@ -97,7 +97,7 @@ async def test_a_real_cli_backend_takes_the_captured_path(
 
     budget = await _session(conn, tmp_cfg, "ses_cli")
     client = get_provider(tmp_cfg, db=conn, budget=budget)
-    assert client.runs_own_loop is True
+    assert getattr(client, "runs_own_loop", False) is True
     assert tmp_cfg.llm.provider in CLI_BACKENDS
 
     result = await run_tool_loop(

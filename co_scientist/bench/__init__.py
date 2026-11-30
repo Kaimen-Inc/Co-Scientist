@@ -13,10 +13,19 @@ the bench:
 4. Persists everything to bench_runs / bench_candidates / bench_matches
    and writes a JSON artifact summary.
 
-This is a *separate* code path from Supervisor / sessions — bench runs do
-NOT create a `sessions` row, do NOT enter the main task queue, and do NOT
-share Elo state with regular sessions. They reuse the underlying
-GenerationAgent and the Elo math.
+This is a *separate* code path from Supervisor: a bench never runs one, never
+writes `tournament_matches`, and shares no Elo state with regular sessions. It
+reuses the underlying GenerationAgent and the Elo math.
+
+It does leave rows in the main tables. The hypotheses and transcripts the
+Generation agent and the LLM clients write have foreign keys into `sessions` and
+`tasks`, so each bench creates one private session (found again through
+`config_snapshot.bench_id`) and one task per generation call. Nothing in the
+bench queues or claims those tasks for a worker. When the bench ends, the
+session is marked `done` (`failed` if the bench failed or produced nothing,
+`aborted` if it was interrupted) and any task still unfinished is cancelled, so
+`co-scientist list` shows a finished session rather than a live run and no work
+is left for a worker to pick up.
 """
 
 from .goldset import (

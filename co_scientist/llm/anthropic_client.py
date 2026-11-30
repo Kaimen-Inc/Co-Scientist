@@ -11,6 +11,7 @@ The normalized request/response types this client speaks live in `types.py`,
 shared with every other backend (OpenAI-compatible and CLI-driven alike). They
 are re-exported below because a great deal of code — and most of the test
 suite — has imported them from here since before there was anywhere else.
+`claude_version` lives in `routing.py`, with the price table that also keys on it.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ from ..storage.repos import sessions as sessions_repo
 from ..storage.repos import transcripts as transcripts_repo
 from .budgets import TokenBudget
 from .retry import RetryPolicy, with_retry
-from .routing import estimate_cost_usd
+from .routing import claude_version, effort_for_thinking_tokens, estimate_cost_usd
 from .types import (
     AgentCallSpec,
     AnthropicResponse,
@@ -57,7 +58,7 @@ class AnthropicClient:
         self,
         cfg: Config,
         *,
-        db: aiosqlite.Connection,
+        db: aiosqlite.Connection | None,
         budget: TokenBudget,
         retry_policy: RetryPolicy | None = None,
     ) -> None:
@@ -75,7 +76,9 @@ class AnthropicClient:
         api_key = cfg.secrets.ANTHROPIC_API_KEY or os.environ.get("ANTHROPIC_API_KEY") or ""
         if not api_key:
             raise RuntimeError("ANTHROPIC_API_KEY not set")
-        self._client = AsyncAnthropic(api_key=api_key)
+        # `max_retries=0`: `with_retry` owns retrying. The SDK's own two retries
+        # would stack beneath it and make `[retry]` a lie.
+        self._client = AsyncAnthropic(api_key=api_key, max_retries=0)
 
     # ----------------------------- main call ----------------------------- #
 
@@ -87,43 +90,13 @@ class AnthropicClient:
         est_input_tokens: int | None = None,
     ) -> AnthropicResponse:
         """Issue one messages.create with cache breakpoints, retries, accounting."""
-        # Build payload
-        system = _build_blocks(spec.system_blocks) or None
-        first_user = _build_blocks(spec.user_blocks)
-        messages: list[dict[str, Any]] = []
-        if first_user:
-            messages.append({"role": "user", "content": first_user})
-        messages.extend(spec.extra_messages)
+        request = build_request(spec)
 
-        request: dict[str, Any] = {
-            "model": spec.route.model,
-            "max_tokens": spec.max_output_tokens,
-            "messages": messages,
-        }
-        if system is not None:
-            request["system"] = system
-        if spec.tools:
-            request["tools"] = spec.tools
-        if spec.tool_choice is not None:
-            request["tool_choice"] = spec.tool_choice
-        if spec.stop_sequences:
-            request["stop_sequences"] = spec.stop_sequences
-        # Anthropic constraint: extended thinking is incompatible with a forced
-        # tool_choice (must be "auto" or "none"). Silently drop the budget when
-        # caller forced a specific tool; tool-use loops with `auto` keep thinking.
-        thinking_ok = (
-            spec.route.thinking_tokens > 0
-            and (spec.tool_choice is None or spec.tool_choice.get("type") in ("auto", "none"))
-        )
-        if thinking_ok:
-            request["thinking"] = {
-                "type": "enabled",
-                "budget_tokens": spec.route.thinking_tokens,
-            }
-
-        # Estimate cost upfront and admit
+        # Estimate cost upfront and admit. The worst case is what the request may
+        # spend: adaptive thinking is paid out of max_tokens, which build_request
+        # raises above the answer length the agent asked for.
         est_in = est_input_tokens or _rough_token_count(spec)
-        est_out = spec.max_output_tokens
+        est_out = request["max_tokens"]
         est_cost = estimate_cost_usd(
             model=spec.route.model, input_tokens=est_in, output_tokens=est_out
         )
@@ -137,34 +110,27 @@ class AnthropicClient:
         async def _do() -> Any:
             return await self._client.messages.create(**request)
 
-        # The retry loop can raise after exhausting attempts; if we don't release
-        # the reservation in that case it leaks for the remainder of the session.
+        # Anything that goes wrong before the usage is known must give the
+        # reservation back, or it counts against the session for good.
         try:
             resp = await with_retry(_do, policy=self._retry)
-        except BaseException:
-            await self._budget.settle(
-                ctx.agent,
-                est_tokens=est_in + est_out,
-                est_usd=est_cost,
-                actual_input_tokens=0,
-                actual_output_tokens=0,
-                actual_usd=0.0,
-            )
-            raise
-        finished = datetime.now(UTC)
+            finished = datetime.now(UTC)
 
-        usage = resp.usage
-        in_tok = getattr(usage, "input_tokens", 0) or 0
-        out_tok = getattr(usage, "output_tokens", 0) or 0
-        cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
-        cache_write = getattr(usage, "cache_creation_input_tokens", 0) or 0
-        cost_usd = estimate_cost_usd(
-            model=spec.route.model,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            cache_read=cache_read,
-            cache_write=cache_write,
-        )
+            usage = resp.usage
+            in_tok = getattr(usage, "input_tokens", 0) or 0
+            out_tok = getattr(usage, "output_tokens", 0) or 0
+            cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
+            cache_write = getattr(usage, "cache_creation_input_tokens", 0) or 0
+            cost_usd = estimate_cost_usd(
+                model=spec.route.model,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read=cache_read,
+                cache_write=cache_write,
+            )
+        except BaseException:
+            await self._budget.release(ctx.agent, est_tokens=est_in + est_out, est_usd=est_cost)
+            raise
 
         await self._budget.settle(
             ctx.agent,
@@ -174,6 +140,20 @@ class AnthropicClient:
             actual_output_tokens=out_tok,
             actual_usd=cost_usd,
         )
+
+        # One-off callers (the eval judge, the safety classifier) pass db=None:
+        # there is no session to attach a transcript to. Skip persistence, as the
+        # CLI backends do, rather than failing after the call is already paid for.
+        if self._db is None:
+            return AnthropicResponse(
+                raw=resp,
+                transcript_id="",
+                cost_usd=cost_usd,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read=cache_read,
+                cache_write=cache_write,
+            )
 
         # Persist artifact + transcript row
         trn_id = transcript_id()
@@ -216,6 +196,132 @@ class AnthropicClient:
             cache_read=cache_read,
             cache_write=cache_write,
         )
+
+
+# --------------------------------------------------------------------------- #
+# request building
+#
+# What a model accepts changes with nearly every release, so the rules below key
+# on the model's version instead of a list of ids. The set of models that still
+# take a manual thinking budget is closed (everything before 4.6); the set that
+# does not keeps growing, and an id we cannot parse is treated as a new one.
+
+# A manual thinking budget must be at least this, and the answer needs room too.
+_MIN_THINKING_BUDGET = 1024
+
+# The SDK refuses non-streaming requests whose max_tokens implies more than ten
+# minutes of generation (21,333 tokens). Headroom for thinking stops short of it.
+_MAX_NONSTREAMING_TOKENS = 21_000
+
+
+def _uses_manual_thinking(model: str) -> bool:
+    """Only models before 4.6 take `budget_tokens`; 4.7 and later reject it."""
+    version = claude_version(model)
+    return version is not None and version[1:] < (4, 6)
+
+
+def _supports_xhigh(model: str) -> bool:
+    """`xhigh` effort arrived with 4.7; 4.6 accepts low, medium, high and max."""
+    version = claude_version(model)
+    return version is None or version[1:] >= (4, 7)
+
+
+def _rejects_forced_tool_choice(model: str) -> bool:
+    """Whether `tool_choice` of type "tool" or "any" returns a 400.
+
+    Fable and Mythos stopped accepting it at 5.1, Opus and Sonnet at 5.5.
+    """
+    version = claude_version(model)
+    if version is None:
+        return False
+    family, major, minor = version
+    if family in ("fable", "mythos"):
+        return (major, minor) >= (5, 1)
+    if family in ("opus", "sonnet"):
+        return (major, minor) >= (5, 5)
+    return False
+
+
+def _allows_thinking(tool_choice: dict[str, Any] | None) -> bool:
+    """Thinking only combines with an unset, `auto` or `none` tool choice."""
+    return tool_choice is None or tool_choice.get("type") in ("auto", "none")
+
+
+def _forced_tool_instruction(tool_choice: dict[str, Any]) -> str:
+    name = tool_choice.get("name")
+    target = f"the `{name}` tool" if name else "one of the provided tools"
+    return (
+        f"You must finish by calling {target}. "
+        "Prose alone does not count as an answer."
+    )
+
+
+def build_request(spec: AgentCallSpec) -> dict[str, Any]:
+    """The `messages.create` payload for `spec`, shaped to what its model accepts."""
+    model = spec.route.model
+    system = _build_blocks(spec.system_blocks)
+    messages: list[dict[str, Any]] = []
+    first_user = _build_blocks(spec.user_blocks)
+    if first_user:
+        messages.append({"role": "user", "content": first_user})
+    messages.extend(spec.extra_messages)
+
+    tool_choice = spec.tool_choice
+    if (
+        tool_choice is not None
+        and tool_choice.get("type") in ("tool", "any")
+        and _rejects_forced_tool_choice(model)
+    ):
+        # The newest models only accept `auto`. Steer from the prompt instead,
+        # which also lets thinking stay on. Only the type changes, and the tool's
+        # name goes: `disable_parallel_tool_use` and any other option stay.
+        system.append({"type": "text", "text": _forced_tool_instruction(tool_choice)})
+        tool_choice = {k: v for k, v in tool_choice.items() if k != "name"}
+        tool_choice["type"] = "auto"
+
+    request: dict[str, Any] = {
+        "model": model,
+        "max_tokens": spec.max_output_tokens,
+        "messages": messages,
+    }
+    if system:
+        request["system"] = system
+    if spec.tools:
+        request["tools"] = spec.tools
+    if tool_choice is not None:
+        request["tool_choice"] = tool_choice
+    if spec.stop_sequences:
+        request["stop_sequences"] = spec.stop_sequences
+    # Extended thinking cannot be combined with a forced tool choice, so a
+    # forced call runs without it; tool-use loops on `auto` keep thinking.
+    if spec.route.thinking_tokens > 0 and _allows_thinking(tool_choice):
+        _enable_thinking(request, spec.route.thinking_tokens)
+    return request
+
+
+def _enable_thinking(request: dict[str, Any], thinking_tokens: int) -> None:
+    """Add the thinking fields the request's model understands."""
+    model = request["model"]
+    answer_tokens = request["max_tokens"]
+
+    if _uses_manual_thinking(model):
+        # The budget has to sit inside max_tokens, which the agents size for
+        # the visible answer alone. Shrink the budget rather than the answer.
+        budget = min(thinking_tokens, answer_tokens - _MIN_THINKING_BUDGET)
+        if budget >= _MIN_THINKING_BUDGET:
+            request["thinking"] = {"type": "enabled", "budget_tokens": budget}
+        return
+
+    effort = effort_for_thinking_tokens(thinking_tokens)
+    if effort == "xhigh" and not _supports_xhigh(model):
+        effort = "high"
+    request["thinking"] = {"type": "adaptive"}
+    # `extra_body` so an older SDK that predates `output_config` still sends it.
+    request["extra_body"] = {"output_config": {"effort": effort}}
+    # Adaptive thinking is paid out of max_tokens too; make room for it.
+    request["max_tokens"] = max(
+        answer_tokens, min(answer_tokens + thinking_tokens, _MAX_NONSTREAMING_TOKENS)
+    )
 
 
 # --------------------------------------------------------------------------- #

@@ -54,6 +54,11 @@ from .budgets import TokenBudget
 from .retry import RetryPolicy, with_retry
 from .routing import estimate_cost_usd
 
+# Providers that may legitimately need no API key: a local Ollama, or whatever
+# server the user pointed `openai_compatible` at. Every other OpenAI-compatible
+# provider is a hosted API.
+_KEYLESS_PROVIDERS = frozenset({"ollama", "openai_compatible"})
+
 _CANONICAL_TOOL_CALL_FIELDS = frozenset({"id", "type", "function"})
 _NO_TOOL_CALL_REPLAY_FIELDS: frozenset[str] = frozenset()
 
@@ -132,7 +137,7 @@ class OpenAIClient:
         self,
         cfg: Config,
         *,
-        db: aiosqlite.Connection,
+        db: aiosqlite.Connection | None,
         budget: TokenBudget,
         retry_policy: RetryPolicy | None = None,
         compat_mode: bool = False,
@@ -188,8 +193,10 @@ class OpenAIClient:
                 or ""
             )
         # Local OpenAI-compat servers (Ollama, vLLM, LM Studio) often don't
-        # need a real key but the SDK rejects an empty string.
-        if not api_key and self._compat_mode:
+        # need a real key but the SDK rejects an empty string. A hosted preset
+        # gets no placeholder: it must fail here, with the message below, not
+        # as a 401 on its first call.
+        if not api_key and self._provider_name in _KEYLESS_PROVIDERS:
             api_key = "compat-no-key"
         if not api_key:
             raise RuntimeError(
@@ -202,7 +209,9 @@ class OpenAIClient:
             or os.environ.get("OPENAI_BASE_URL")
             or preset_base_url
         )
-        kwargs: dict[str, Any] = {"api_key": api_key}
+        # `max_retries=0`: `with_retry` owns retrying. The SDK's own two retries
+        # would stack beneath it and make `[retry]` a lie.
+        kwargs: dict[str, Any] = {"api_key": api_key, "max_retries": 0}
         if base_url:
             kwargs["base_url"] = base_url
         if default_headers:
@@ -247,25 +256,24 @@ class OpenAIClient:
         async def _do() -> Any:
             return await self._client.chat.completions.create(**request)
 
+        # Reading the response can fail as well (a 200 that is not a chat
+        # completion, a malformed tool call), and that must give the reservation
+        # back too, or it counts against the session for good.
         try:
             raw = await with_retry(_do, policy=self._retry)
-        except BaseException:
-            await self._budget.settle(
-                ctx.agent,
-                est_tokens=est_in + est_out, est_usd=est_cost,
-                actual_input_tokens=0, actual_output_tokens=0, actual_usd=0.0,
-            )
-            raise
-        finished = datetime.now(UTC)
+            finished = datetime.now(UTC)
 
-        message = _adapt_response(raw, spec.route.model)
-        in_tok = message.usage.input_tokens
-        out_tok = message.usage.output_tokens
-        cost_usd = estimate_cost_usd(
-            model=spec.route.model,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-        )
+            message = _adapt_response(raw, spec.route.model)
+            in_tok = message.usage.input_tokens
+            out_tok = message.usage.output_tokens
+            cost_usd = estimate_cost_usd(
+                model=spec.route.model,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+            )
+        except BaseException:
+            await self._budget.release(ctx.agent, est_tokens=est_in + est_out, est_usd=est_cost)
+            raise
 
         await self._budget.settle(
             ctx.agent,
@@ -275,6 +283,20 @@ class OpenAIClient:
             actual_output_tokens=out_tok,
             actual_usd=cost_usd,
         )
+
+        # One-off callers (the eval judge, the safety classifier) pass db=None:
+        # there is no session to attach a transcript to. Skip persistence, as the
+        # CLI backends do, rather than failing after the call is already paid for.
+        if self._db is None:
+            return AnthropicResponse(
+                raw=message,
+                transcript_id="",
+                cost_usd=cost_usd,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read=0,
+                cache_write=0,
+            )
 
         trn_id = transcript_id()
         artifact = {
@@ -518,6 +540,13 @@ _STOP_REASON_MAP = {
 }
 
 def _adapt_response(raw: Any, model: str) -> _Message:
+    if not hasattr(raw, "choices"):
+        # A 200 that is not JSON (a login page, a proxy error, a wrong base_url)
+        # comes back from the SDK as a plain string.
+        raise ValueError(
+            "the endpoint answered 200 with something that is not a chat completion "
+            f"(check llm.openai.base_url): {str(raw)[:200]!r}"
+        )
     choice = raw.choices[0] if raw.choices else None
     finish = (getattr(choice, "finish_reason", None) or "stop") if choice else "stop"
     stop_reason = _STOP_REASON_MAP.get(finish, "end_turn")
@@ -532,12 +561,17 @@ def _adapt_response(raw: Any, model: str) -> _Message:
         for tc in tool_calls:
             fn = getattr(tc, "function", None)
             name = getattr(fn, "name", "") if fn else ""
-            args_raw = getattr(fn, "arguments", "{}") if fn else "{}"
+            args_raw = getattr(fn, "arguments", None) if fn else None
+            args_obj: dict[str, Any]
             try:
-                args_obj = json.loads(args_raw) if isinstance(args_raw, str) else dict(args_raw)
+                if args_raw is None or args_raw == "":
+                    # A tool that takes no arguments: servers send null or "".
+                    args_obj = {}
+                else:
+                    args_obj = json.loads(args_raw) if isinstance(args_raw, str) else dict(args_raw)
                 if not isinstance(args_obj, dict):
                     args_obj = {"_args": args_obj}
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, TypeError, ValueError):
                 args_obj = {"_raw_arguments": args_raw}
             blocks.append(_Block(
                 type="tool_use",

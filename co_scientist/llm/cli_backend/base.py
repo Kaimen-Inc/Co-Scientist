@@ -59,18 +59,30 @@ from ..types import (
 
 log = get_logger("llm.cli")
 
-# Environment variables that would make an agent CLI bill a metered API key
-# instead of the user's subscription. Stripped from every child process — the
-# whole point of this backend is that no API key is involved.
+# Environment variables that would make an agent CLI use a metered credential
+# or endpoint instead of the user's subscription login. Stripped from every
+# child process, because the whole point of these backends is that no API key
+# is involved.
+#
+# Two lists, because the installed CLIs honor more switches than a list of
+# names can keep up with: Claude Code alone has Bedrock, Vertex, Foundry,
+# Mantle and gateway modes, each with its own credentials and base URL.
+# Prefixes cover whole families, including members that do not exist yet. Exact
+# names cover credentials that share no prefix with their vendor.
+#
+# Deliberately in neither list: CLAUDE_CODE_OAUTH_TOKEN (the subscription
+# token) and the settings a login depends on (CODEX_HOME, proxies, PATH).
 BILLING_ENV_VARS = (
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "OPENAI_API_KEY",
-    "OPENAI_BASE_URL",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
 )
+BILLING_ENV_PREFIXES = (
+    "ANTHROPIC_",
+    "OPENAI_",
+    "CLAUDE_CODE_USE_",
+)
+
 
 @dataclass
 class CliInvocation:
@@ -169,30 +181,26 @@ class AgentCliProvider(ABC):
             outcome, invocation, capture = await self._run_with_retry(
                 spec, ctx, capture_root
             )
+            cost_usd = (
+                outcome.reported_cost_usd
+                if outcome.reported_cost_usd is not None
+                else estimate_cost_usd(
+                    model=spec.route.model,
+                    input_tokens=outcome.input_tokens,
+                    output_tokens=outcome.output_tokens,
+                    cache_read=outcome.cache_read,
+                    cache_write=outcome.cache_write,
+                )
+            )
         except BaseException:
             # Release the reservation; otherwise a failed call permanently
             # shrinks the agent's share of the budget.
-            await self._budget.settle(
-                ctx.agent,
-                est_tokens=est_in + est_out, est_usd=est_cost,
-                actual_input_tokens=0, actual_output_tokens=0, actual_usd=0.0,
-            )
+            await self._budget.release(ctx.agent, est_tokens=est_in + est_out, est_usd=est_cost)
             raise
         finally:
             shutil.rmtree(capture_root, ignore_errors=True)
 
         finished = datetime.now(UTC)
-        cost_usd = (
-            outcome.reported_cost_usd
-            if outcome.reported_cost_usd is not None
-            else estimate_cost_usd(
-                model=spec.route.model,
-                input_tokens=outcome.input_tokens,
-                output_tokens=outcome.output_tokens,
-                cache_read=outcome.cache_read,
-                cache_write=outcome.cache_write,
-            )
-        )
 
         await self._budget.settle(
             ctx.agent,
@@ -344,20 +352,22 @@ class AgentCliProvider(ABC):
                     cwd=inv.cwd,
                 )
                 try:
-                    if proc.stdin is not None:
-                        proc.stdin.write(inv.stdin.encode("utf-8"))
-                        await proc.stdin.drain()
-                        proc.stdin.close()
-                    await asyncio.wait_for(proc.wait(), timeout=timeout)
+                    # One deadline covers feeding the prompt and waiting for
+                    # exit. A CLI that never reads a large prompt would
+                    # otherwise block `drain()` with no timeout at all.
+                    async with asyncio.timeout(timeout):
+                        await _feed_stdin(proc, inv.stdin)
+                        await proc.wait()
                 except TimeoutError as e:
-                    await self._terminate(proc)
                     raise CliRetryableError(
                         f"{self.backend_name} timed out after {timeout:.0f}s"
                     ) from e
-                except (BrokenPipeError, ConnectionResetError):
-                    # CLI exited before consuming the prompt; its own output
-                    # (below) explains why far better than this exception.
-                    await asyncio.wait_for(proc.wait(), timeout=timeout)
+                finally:
+                    # Timed out, cancelled, or failed some other way: the child
+                    # must not outlive the call. A cancelled call would
+                    # otherwise leave the CLI running and spending quota.
+                    if proc.returncode is None:
+                        await self._terminate(proc)
 
                 out_f.seek(0)
                 err_f.seek(0)
@@ -431,11 +441,31 @@ class AgentCliProvider(ABC):
 # module-level helpers (kept out of the class so tests can use them directly)
 
 
+async def _feed_stdin(proc: asyncio.subprocess.Process, text: str) -> None:
+    """Write the prompt and close stdin.
+
+    A CLI that exits before consuming the prompt is not an error here: its own
+    output explains why far better than a broken pipe does.
+    """
+    if proc.stdin is None:
+        return
+    try:
+        proc.stdin.write(text.encode("utf-8"))
+        await proc.stdin.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    finally:
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            proc.stdin.close()
+
+
 def sanitized_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    """Parent environment minus anything that would trigger API-key billing."""
-    env = dict(os.environ)
-    for key in BILLING_ENV_VARS:
-        env.pop(key, None)
+    """Parent environment minus anything that would trigger metered billing."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in BILLING_ENV_VARS and not key.startswith(BILLING_ENV_PREFIXES)
+    }
     if extra:
         env.update(extra)
     return env

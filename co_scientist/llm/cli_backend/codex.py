@@ -23,26 +23,12 @@ from typing import Any
 
 from ...config import Config
 from ..retry import classify_failure
+from ..routing import effort_for_thinking_tokens
 from ..types import AgentCallSpec, CallContext
 from .base import AgentCliProvider, CliInvocation, CliOutcome
 
 LAST_MESSAGE_FILE = "last-message.txt"
 FORCED_RECORD_FILE = "_forced_record.txt"
-
-# Reasoning effort tiers, mirroring the Claude backend's mapping.
-_EFFORT_TIERS: tuple[tuple[int, str], ...] = (
-    (1, "low"),
-    (4_000, "medium"),
-    (8_000, "high"),
-    (16_000, "xhigh"),
-)
-
-
-def effort_for_thinking_tokens(thinking_tokens: int) -> str:
-    for ceiling, tier in _EFFORT_TIERS:
-        if thinking_tokens <= ceiling:
-            return tier
-    return "xhigh"
 
 
 class CodexCliProvider(AgentCliProvider):
@@ -70,7 +56,8 @@ class CodexCliProvider(AgentCliProvider):
             "-o", str(capture_dir / LAST_MESSAGE_FILE),
             "-c", _toml_kv(
                 "model_reasoning_effort",
-                effort_for_thinking_tokens(spec.route.thinking_tokens),
+                # Codex's effort scale stops at "xhigh".
+                effort_for_thinking_tokens(spec.route.thinking_tokens, top="xhigh"),
             ),
         ]
 
@@ -127,11 +114,15 @@ class CodexCliProvider(AgentCliProvider):
                 )
 
         usage = _find_usage(events)
+        # Codex counts cached tokens inside `input_tokens`, whereas the price
+        # model (and the Claude backend) take uncached input beside
+        # `cache_read`. Pass the difference, or the cached part is billed twice.
+        cached = usage.get("cached_input_tokens", 0)
         return CliOutcome(
             text=text,
-            input_tokens=usage.get("input_tokens", 0),
+            input_tokens=max(0, usage.get("input_tokens", 0) - cached),
             output_tokens=usage.get("output_tokens", 0),
-            cache_read=usage.get("cached_input_tokens", 0),
+            cache_read=cached,
             num_turns=max(1, sum(1 for e in events if e.get("type") == "turn.started")),
             reported_cost_usd=None,        # Codex reports tokens, not dollars
             raw={"events": events[-50:]},  # tail is enough to debug a failure
@@ -313,4 +304,4 @@ def _parse_json_object(text: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-__all__ = ["CodexCliProvider", "effort_for_thinking_tokens"]
+__all__ = ["CodexCliProvider"]

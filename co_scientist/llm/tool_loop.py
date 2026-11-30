@@ -392,16 +392,26 @@ async def _dispatch(
         run_id=run_id,
     )
     args = dict(tool_use.input) if isinstance(tool_use.input, dict) else {"args": tool_use.input}
+
+    def failed(message: str) -> dict[str, Any]:
+        return {
+            "is_error": True,
+            "content": {"error": message},
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+        }
+
     try:
         result = await asyncio.wait_for(
             registry.call(tool_use.name, args, tctx), timeout=timeout_s
         )
     except TimeoutError:
-        return {
-            "is_error": True,
-            "content": {"error": f"tool {tool_use.name!r} timed out"},
-            "duration_ms": int((time.monotonic() - t0) * 1000),
-        }
+        return failed(f"tool {tool_use.name!r} timed out")
+    except Exception as e:
+        # Models pass `null` for optional parameters, and a tool that trips on
+        # it raises. That must come back as an error the model can correct, not
+        # abort a call whose earlier turns are already paid for. The MCP server
+        # does the same for the CLI backends.
+        return failed(f"tool {tool_use.name!r} failed: {e!r}")
     return {
         "is_error": bool(result.is_error),
         "content": _tool_result_content(result),
@@ -445,7 +455,7 @@ def _content_to_dicts(content) -> list[dict[str, Any]]:
         if t == "text":
             out.append({"type": "text", "text": getattr(b, "text", "")})
         elif t == "tool_use":
-            d = {
+            tool_use: dict[str, Any] = {
                 "type": "tool_use",
                 "id": getattr(b, "id", ""),
                 "name": getattr(b, "name", ""),
@@ -453,14 +463,16 @@ def _content_to_dicts(content) -> list[dict[str, Any]]:
             }
             provider_fields = getattr(b, "provider_fields", None)
             if isinstance(provider_fields, dict) and provider_fields:
-                d["provider_fields"] = provider_fields
-            out.append(d)
+                tool_use["provider_fields"] = provider_fields
+            out.append(tool_use)
         elif t == "thinking":
-            d: dict[str, Any] = {"type": "thinking", "thinking": getattr(b, "thinking", "")}
+            thinking: dict[str, Any] = {
+                "type": "thinking", "thinking": getattr(b, "thinking", ""),
+            }
             sig = getattr(b, "signature", None)
             if sig:
-                d["signature"] = sig
-            out.append(d)
+                thinking["signature"] = sig
+            out.append(thinking)
         elif t == "redacted_thinking":
             data = getattr(b, "data", None)
             if data:

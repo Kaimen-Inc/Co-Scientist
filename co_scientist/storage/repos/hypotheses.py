@@ -130,11 +130,24 @@ async def set_state_if(
 async def init_tournament(
     conn: aiosqlite.Connection, hypothesis_id: str, initial_elo: float = 1200.0
 ) -> bool:
-    """Set Elo and state if not already in tournament; returns True if applied."""
+    """Give a hypothesis its starting Elo, once. Returns True if it was applied.
+
+    One that already has an Elo is left alone, so a repeated AddToTournament
+    changes nothing.
+    A draft or reviewed hypothesis also becomes `in_tournament`, the only state
+    that is matched.
+    A pinned one keeps its state: it is ranked and listed, but never matched.
+    One that a human rejected, safety quarantined or evolution retired gets
+    neither an Elo nor a new state, however late the task reaches it: the task
+    is queued when its review completes, and the decision can come while it waits.
+    """
     cur = await conn.execute(
         """UPDATE hypotheses
-              SET elo=?, state='in_tournament'
-            WHERE id=? AND elo IS NULL""",
+              SET elo=?,
+                  state=CASE WHEN state IN ('draft','reviewed')
+                             THEN 'in_tournament' ELSE state END
+            WHERE id=? AND elo IS NULL
+              AND state NOT IN ('rejected','quarantined','retired')""",
         (initial_elo, hypothesis_id),
     )
     changed = cur.rowcount > 0

@@ -103,6 +103,43 @@ async def test_loop_ends_normally_on_end_turn() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_tool_that_raises_is_reported_to_the_model_not_fatal() -> None:
+    """Models pass `null` for optional parameters and tools trip on it.
+
+    The raise used to escape the loop and abort an agent call whose earlier
+    turns were already paid for, with sibling tool calls left running.
+    """
+    client = MagicMock()
+    client.call = AsyncMock(side_effect=[
+        _fake_response(
+            stop_reason="tool_use",
+            blocks=[{
+                "type": "tool_use", "id": "call_search",
+                "name": "search", "input": {"q": "foo", "sort": None},
+            }],
+        ),
+        _fake_response(stop_reason="end_turn", blocks=[{"type": "text", "text": "done"}]),
+    ])
+    registry = MagicMock()
+    registry._cfg = SimpleNamespace()
+    registry.call = AsyncMock(side_effect=KeyError(None))
+
+    result = await run_tool_loop(
+        client, spec=_spec(), ctx=_ctx(), registry=registry,
+        max_iters=8, parallel_cap=4, tool_timeout_s=1.0,
+    )
+
+    assert result.iterations == 2
+    assert result.tool_calls[0]["is_error"] is True
+    # The model's next turn was shown the failure as an error tool_result.
+    next_spec = client.call.await_args_list[1].args[0]
+    tool_result = next_spec.extra_messages[-1]["content"][0]
+    assert tool_result["tool_use_id"] == "call_search"
+    assert tool_result["is_error"] is True
+    assert "KeyError" in tool_result["content"]
+
+
+@pytest.mark.asyncio
 async def test_loop_dispatches_non_terminal_tools_then_continues() -> None:
     """Search tool calls should still be dispatched and the loop continues."""
     from co_scientist.tools.base import ToolResult

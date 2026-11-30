@@ -56,6 +56,46 @@ def test_terminal_messages_are_not_retried(message: str) -> None:
     assert not isinstance(err, CliRetryableError)
 
 
+@pytest.mark.parametrize("message", [
+    # A status code is a whole number. These only contain one by accident, and
+    # none of them can succeed on a retry.
+    "claude error: prompt is too long: 215029 tokens > 200000 maximum",
+    "codex error: context length exceeded (1,502,331 tokens)",
+    "claude error: could not read /data/run_4290/plan.json",
+    "claude error: invalid model 'claude-x-5030'",
+    "claude error: no such session ses_429",
+    "claude error: version 1.5.29 is not supported",
+])
+def test_a_status_code_inside_a_longer_number_or_identifier_is_not_one(message: str) -> None:
+    assert not is_rate_limit(message)
+    assert not is_transient(message)
+    err = classify_failure(message)
+    assert not isinstance(err, CliRetryableError)
+
+
+@pytest.mark.parametrize("message", [
+    "API Error: 429 {\"type\":\"error\"}",
+    "stream error: exceeded retry limit, last status: 429 Too Many Requests",
+    "HTTP/1.1 503 Service Unavailable",
+    "request failed (502)",
+    "error:529",
+    "upstream returned 502.",
+])
+def test_a_standalone_status_code_still_counts(message: str) -> None:
+    assert is_transient(message)
+    assert isinstance(classify_failure(message), CliRetryableError)
+
+
+@pytest.mark.parametrize(("message", "rate_limited"), [
+    ("API Error: 429", True),
+    ("API Error: 529", True),
+    ("API Error: 502", False),
+    ("API Error: 503", False),
+])
+def test_only_429_and_529_back_off_like_a_rate_limit(message: str, rate_limited: bool) -> None:
+    assert is_rate_limit(message) is rate_limited
+
+
 def test_backoff_grows_exponentially() -> None:
     policy = CliRetryPolicy(max_attempts=5, base_ms=1_000, cap_ms=60_000)
     delays = [

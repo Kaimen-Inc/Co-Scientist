@@ -28,7 +28,7 @@ from ..models import Hypothesis, ResearchPlan, Session, Task
 from ..orchestrator.elo import update_elo
 from ..safety.quoting import quote_hypothesis
 from ..storage import db as db_mod
-from ..storage.artifacts import write_json
+from ..storage.artifacts import replace_lone_surrogates, write_json
 from ..storage.repos import hypotheses as hyp_repo
 from ..storage.repos import sessions as sess_repo
 from ..storage.repos import tasks as task_repo
@@ -109,7 +109,42 @@ class _CandidateState:
     output_tok: int = 0
     latencies_ms: list[int] = field(default_factory=list)
     gold_hits: dict[str, list[HitRecord]] = field(default_factory=dict)
+    n_errors: int = 0
     error: str | None = None
+    """The most recent failure. Generation loops carry on after one, so a
+    candidate can have produced hypotheses and still have an error."""
+
+
+# Bounds what a candidate keeps of an exception, which can carry a whole HTTP body.
+_ERROR_MAX_CHARS = 500
+
+
+def _record_failure(st: _CandidateState, err: object) -> None:
+    """Keep a failure on the candidate so it reaches the table, the DB and the report.
+
+    A generation loop must survive one bad call, but if the failure is only
+    logged, a candidate that failed every time is stored exactly like one that
+    was never asked: zero hypotheses and no error.
+    """
+    st.n_errors += 1
+    st.error = str(err)[:_ERROR_MAX_CHARS]
+
+
+@dataclass
+class _TournamentResult:
+    """What the cross-tournament did.
+
+    A judge call that raises is counted and its error kept, not just logged: a
+    judge that failed every call must not look like a tournament nobody played.
+    The same goes for a judge that answered every match without naming a winner.
+    """
+
+    n_matches: int = 0
+    """Matches the judge answered, valid or not: the rows added to `bench_matches`."""
+    n_invalid: int = 0
+    """Those answers that named no winner. They are stored, and move no Elo."""
+    n_failures: int = 0
+    last_error: str | None = None
 
 
 @dataclass
@@ -119,8 +154,28 @@ class BenchOutcome:
     bench_id: str
     candidates: list[dict[str, Any]]
     matches_played: int
+    """Matches the judge answered, valid or not: the rows in `bench_matches`."""
     total_cost_usd: float
     artifact_path: str
+    match_failures: int = 0
+    """Judge calls that raised."""
+    last_match_error: str | None = None
+    invalid_verdicts: int = 0
+    """Matches the judge answered without naming a winner. They are part of
+    `matches_played`, and they move no Elo."""
+    matches_requested: bool = False
+    """Whether a tournament was asked for (`matches_per_pair` above 0). `run_bench` sets it."""
+
+    @property
+    def compared_nothing(self) -> bool:
+        """A tournament was asked for and no match gave a valid verdict, so no Elo moved.
+
+        Either the judge was asked and gave nothing usable, or it was never asked,
+        because fewer than two candidates produced a hypothesis and no pair was left
+        to judge. False for a bench that only generates (`--matches 0`): it asked
+        for no comparison.
+        """
+        return self.matches_requested and self.matches_played == self.invalid_verdicts
 
 
 # --------------------------------------------------------------------------- #
@@ -148,6 +203,7 @@ async def run_bench(
     judge_model = judge_model or base_cfg.models.judge
 
     bench_id_ = ids.bench_id()
+    session_id = ids.session_id()
     bind(bench_id=bench_id_)
     log.info(
         "bench_started",
@@ -172,7 +228,7 @@ async def run_bench(
             preferences=([preferences_text] if preferences_text else []),
         )
         ses = Session(
-            id=ids.session_id(),
+            id=session_id,
             created_at=datetime.now(UTC), updated_at=datetime.now(UTC),
             status="running", research_goal=goal, research_plan=plan,
             config_snapshot={"bench_id": bench_id_},
@@ -191,7 +247,7 @@ async def run_bench(
         # 3. Cross-tournament — pair every candidate-pair `matches_per_pair`
         #    times, randomly drawing one hypothesis from each side. Judged
         #    by a single fixed model.
-        n_matches = 0
+        tournament = _TournamentResult()
         if matches_per_pair > 0:
             judge_cfg = _candidate_cfg(base_cfg, judge_provider, judge_model)
             # Judge work routes through agent="ranking"; route 100% of the
@@ -205,11 +261,12 @@ async def run_bench(
             )
             judge_llm = get_provider(judge_cfg, db=conn, budget=judge_budget)
 
-            n_matches = await _run_cross_tournament(
+            tournament = await _run_cross_tournament(
                 conn, bench_id_, ses, states,
                 judge_llm=judge_llm, judge_cfg=judge_cfg,
                 matches_per_pair=matches_per_pair,
             )
+        n_matches = tournament.n_matches
 
         # 4. Optional gold-set scoring: did the candidate surface any of the
         #    curated answer-key entities?
@@ -236,36 +293,53 @@ async def run_bench(
         summary = _build_summary(
             bench_id_, goal, states, judge_provider, judge_model, n_matches,
             goldset=goldset,
+            match_failures=tournament.n_failures, match_error=tournament.last_error,
+            invalid_verdicts=tournament.n_invalid,
         )
         artifact_path = await write_json(
             base_cfg, ses.id, "bench", bench_id_, summary
         )
-        await conn.execute(
-            "UPDATE bench_runs SET status='done', artifact_path=?, updated_at=? WHERE id=?",
-            (artifact_path, datetime.now(UTC).isoformat(), bench_id_),
-        )
-        await conn.commit()
-
-        log.info(
-            "bench_done",
-            bench_id=bench_id_, n_matches=n_matches,
-            total_cost_usd=round(total_cost, 4),
-        )
-
-        return BenchOutcome(
+        outcome = BenchOutcome(
             bench_id=bench_id_,
             candidates=summary["candidates"],
             matches_played=n_matches,
             total_cost_usd=total_cost,
             artifact_path=artifact_path,
+            match_failures=tournament.n_failures,
+            last_match_error=tournament.last_error,
+            invalid_verdicts=tournament.n_invalid,
+            matches_requested=matches_per_pair > 0,
         )
-    except Exception as e:
+        # A bench that compared nothing is not a success: no candidate produced a
+        # hypothesis, or fewer than two did and the judge was never asked, or it was
+        # asked and gave no valid verdict. The artifact is still written: it holds
+        # the errors.
+        produced = any(st.hypotheses for st in states)
+        status = "done" if produced and not outcome.compared_nothing else "failed"
         await conn.execute(
-            "UPDATE bench_runs SET status='failed', updated_at=? WHERE id=?",
-            (datetime.now(UTC).isoformat(), bench_id_),
+            "UPDATE bench_runs SET status=?, artifact_path=?, updated_at=? WHERE id=?",
+            (status, artifact_path, datetime.now(UTC).isoformat(), bench_id_),
         )
         await conn.commit()
+        await _retire_bench_session(conn, session_id, status)
+
+        log.info(
+            "bench_done",
+            bench_id=bench_id_, status=status, n_matches=n_matches,
+            total_cost_usd=round(total_cost, 4),
+        )
+
+        return outcome
+    except Exception as e:
+        await _close_out_bench(conn, bench_id_, session_id, "failed")
         log.exception("bench_failed", err=str(e))
+        raise
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        # Ctrl-C reaches a running bench as CancelledError, which is not an
+        # Exception. Not BaseException: awaiting while a coroutine is closed
+        # (GeneratorExit) is an error of its own.
+        await _close_out_bench(conn, bench_id_, session_id, "aborted")
+        log.warning("bench_aborted")
         raise
     finally:
         await conn.close()
@@ -302,7 +376,7 @@ async def _generate_for_all_candidates(
                 base_cfg, conn, ses, st, n_hyps_per_candidate, per_candidate_budget_usd
             )
         except Exception as e:
-            st.error = str(e)
+            _record_failure(st, e)
             log.exception("candidate_generation_failed",
                           candidate=st.spec.label, err=str(e))
 
@@ -369,6 +443,7 @@ async def _generate_for_candidate(
             )
             log.warning("bench_generation_failed",
                         candidate=st.spec.label, idx=i, err=str(e))
+            _record_failure(st, e)
             continue
         latency = int((time.monotonic() - t0) * 1000)
         st.latencies_ms.append(latency)
@@ -491,12 +566,15 @@ async def _generate_direct_for_candidate(
             )
             log.warning("bench_direct_failed",
                         candidate=st.spec.label, idx=i, err=str(e))
+            _record_failure(st, e)
             continue
 
         latency = int((time.monotonic() - t0) * 1000)
         st.latencies_ms.append(latency)
 
-        # Extract the record_hypothesis tool_use input.
+        # Extract the record_hypothesis tool_use input. A lone surrogate in it (a model's
+        # JSON escape for half of a UTF-16 pair) is replaced: the id hash and SQLite both
+        # refuse one, after the call was paid for, and the raise would end this candidate.
         record: dict[str, Any] | None = None
         for b in getattr(resp.raw, "content", None) or []:
             if (
@@ -505,7 +583,7 @@ async def _generate_direct_for_candidate(
             ):
                 inp = getattr(b, "input", None)
                 if isinstance(inp, dict):
-                    record = inp
+                    record = replace_lone_surrogates(inp)
                     break
         if record is None:
             stop = getattr(resp.raw, "stop_reason", None)
@@ -521,6 +599,7 @@ async def _generate_direct_for_candidate(
             )
             log.warning("bench_direct_no_record",
                         candidate=st.spec.label, idx=i, reason=reason)
+            _record_failure(st, reason)
             continue
 
         statement = record.get("statement") or record.get("title") or ""
@@ -531,6 +610,7 @@ async def _generate_direct_for_candidate(
             )
             log.warning("bench_direct_invalid_record",
                         candidate=st.spec.label, idx=i)
+            _record_failure(st, "record_hypothesis missing statement")
             continue
 
         origin = f"generation/direct/{st.candidate_id}"
@@ -631,11 +711,11 @@ async def _run_cross_tournament(
     judge_llm,
     judge_cfg: Config,
     matches_per_pair: int,
-) -> int:
+) -> _TournamentResult:
     """Pair every candidate-pair `matches_per_pair` times. Per match, pick
     one random hypothesis from each side and judge head-to-head."""
     pairs = list(itertools.combinations(states, 2))
-    n_matches = 0
+    result = _TournamentResult()
     for a_st, b_st in pairs:
         if not a_st.hypotheses or not b_st.hypotheses:
             continue
@@ -649,10 +729,13 @@ async def _run_cross_tournament(
             except Exception as e:
                 log.warning("bench_match_failed",
                             a=a_hyp.id, b=b_hyp.id, err=str(e))
+                result.n_failures += 1
+                result.last_error = str(e)[:_ERROR_MAX_CHARS]
                 continue
-            n_matches += 1
+            result.n_matches += 1
             if winner is None:
                 # invalid verdict — record but don't update Elo
+                result.n_invalid += 1
                 await _insert_match(
                     conn, bench_id_,
                     a_st, b_st, a_hyp, b_hyp,
@@ -685,7 +768,7 @@ async def _run_cross_tournament(
                 elo_a_after=upd.elo_a_after, elo_b_after=upd.elo_b_after,
                 rationale=rationale, judge_cost_usd=jcost, judge_latency_ms=jms,
             )
-    return n_matches
+    return result
 
 
 async def _judge_match(
@@ -747,6 +830,9 @@ async def _judge_match(
 
     # Look for the record_verdict tool call. Fall back to text parsing if
     # the provider didn't honor tool_choice (some smaller models won't).
+    # The rationale is stored after every judgement is paid for, outside the handling a
+    # failed one gets, so a lone surrogate in it (see above) is replaced here: left in, it
+    # failed the insert and ended the whole bench.
     verdict_input: dict | None = None
     for b in getattr(resp.raw, "content", None) or []:
         if (
@@ -755,7 +841,7 @@ async def _judge_match(
         ):
             inp = getattr(b, "input", None)
             if isinstance(inp, dict):
-                verdict_input = inp
+                verdict_input = replace_lone_surrogates(inp)
                 break
 
     if verdict_input is not None:
@@ -768,7 +854,7 @@ async def _judge_match(
         rationale = str(verdict_input.get("rationale", ""))
     else:
         # Fallback: hunt for `better idea: 1|2` in the assistant text.
-        rationale = _extract_text(resp.raw)
+        rationale = replace_lone_surrogates(_extract_text(resp.raw))
         choice = _parse_better_idea(rationale) or 0
 
     if choice not in (1, 2):
@@ -844,6 +930,35 @@ async def _insert_bench_row(
     await conn.commit()
 
 
+async def _close_out_bench(
+    conn: aiosqlite.Connection, bench_id_: str, session_id: str, status: str
+) -> None:
+    """Mark a bench that did not finish, and retire its private session the same way."""
+    await conn.execute(
+        "UPDATE bench_runs SET status=?, updated_at=? WHERE id=?",
+        (status, datetime.now(UTC).isoformat(), bench_id_),
+    )
+    await conn.commit()
+    await _retire_bench_session(conn, session_id, status)
+
+
+async def _retire_bench_session(
+    conn: aiosqlite.Connection, session_id: str, status: str
+) -> None:
+    """Make the bench's private session inert now that the bench is over.
+
+    The row has to stay: scripts/build_bench_report.py finds a bench's
+    hypotheses through it. But left `running`, with failed calls requeued as
+    `pending`, it is what `co-scientist list` shows as a live run and what a
+    worker would pick up. A no-op if the session row was never created.
+    Only a session that is still live is moved (`running`, as the bench left it, or
+    `paused`, which an older release let a command set): a status someone else set,
+    an `abort` that did not stop this bench, stands.
+    """
+    await task_repo.cancel_unfinished_for_session(conn, session_id)
+    await sess_repo.set_status(conn, session_id, status, allowed_from=("running", "paused"))
+
+
 async def _persist_candidate_stats(conn: aiosqlite.Connection, st: _CandidateState) -> None:
     elos = list(st.elos.values())
     mean_elo = sum(elos) / len(elos) if elos else None
@@ -879,8 +994,11 @@ def _build_summary(
     n_matches: int,
     *,
     goldset: GoldSet | None = None,
+    match_failures: int = 0,
+    match_error: str | None = None,
+    invalid_verdicts: int = 0,
 ) -> dict[str, Any]:
-    rows = []
+    rows: list[dict[str, Any]] = []
     goldset_size = len(goldset.entities) if goldset else 0
     for st in states:
         elos = list(st.elos.values())
@@ -912,6 +1030,7 @@ def _build_summary(
             "gold_recall": (len(hit_names) / goldset_size) if goldset_size else None,
             "gold_hit_names": hit_names,
             "gold_hit_detail": hit_detail,
+            "n_errors": st.n_errors,
             "error": st.error,
         })
     # Primary sort: gold recall (more hits = better) when a gold set was
@@ -929,6 +1048,9 @@ def _build_summary(
         "goal": goal,
         "judge": f"{judge_provider}:{judge_model}",
         "n_matches": n_matches,
+        "n_match_failures": match_failures,
+        "n_invalid_verdicts": invalid_verdicts,
+        "match_error": match_error,
         "goldset": {
             "label": goldset.label,
             "description": goldset.description,
