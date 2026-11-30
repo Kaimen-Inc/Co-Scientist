@@ -179,9 +179,21 @@ def assert_exit(result, code: int) -> None:
     )
 
 
+_STYLE_CODES = re.compile(r"\x1b\[[0-9;]*m")
+
+
 def flat(text: str) -> str:
-    """Drop Rich panel borders and line wrapping so a message can be matched as one line."""
-    return " ".join(re.sub(r"[│╭╮╰╯─┃┏┓┗┛━]", " ", text).split())
+    """Drop Rich styling, panel borders and line wrapping so a message can be matched as one line."""
+    return " ".join(re.sub(r"[│╭╮╰╯─┃┏┓┗┛━]", " ", _STYLE_CODES.sub("", text)).split())
+
+
+def test_flat_reads_through_the_styling_typer_forces_under_github_actions() -> None:
+    """Typer forces styled output when GITHUB_ACTIONS is set, which a laptop does not, and
+    styles `--host` as `-` and `-host` in turn, so the option's name was not in the text
+    and every test that looks for it failed in CI and passed here."""
+    styled = "Invalid value for '\x1b[1;36m-\x1b[0m\x1b[1;36m-host\x1b[0m': it must not be empty."
+
+    assert flat(styled) == "Invalid value for '--host': it must not be empty."
 
 
 # --------------------------------------------------------------------------- #
