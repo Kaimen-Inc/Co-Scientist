@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import json
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -97,9 +98,17 @@ def _utf8(text: str) -> bytes:
 
 def _atomic_write(p: Path, data: bytes) -> None:
     """Write `data` to `p` so that a reader sees all of it or none, and a failed write
-    leaves no temp file behind."""
+    leaves no temp file behind.
+
+    Each write has a temp file of its own, next to `p` so the rename stays on one filesystem.
+    Two writers of one path (a task retried while its first attempt still runs) used to share
+    `<name>.tmp`: one renamed the file the other was still writing, so a reader saw half a
+    file and the other writer failed at its rename, and a writer whose write failed removed
+    the other's file. Now the last rename wins and every one is a whole file.
+    The mode is the one a plain write gives (`mkstemp` would make every artifact owner-only).
+    """
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp = p.with_name(f"{p.name}.{uuid.uuid4().hex}.tmp")
     try:
         tmp.write_bytes(data)
         tmp.replace(p)  # atomic on POSIX

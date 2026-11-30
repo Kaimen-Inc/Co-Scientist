@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import os
+import stat
+import threading
 from pathlib import Path
 
 import pytest
@@ -170,6 +175,104 @@ async def test_a_write_that_fails_leaves_no_temp_file_behind(tmp_path: Path) -> 
 
     assert [f for f in _files(tmp_path) if f.endswith(".tmp")] == []
     assert _files(tmp_path) == ["artifacts/sess1/k/a.json/inside/f", "artifacts/sess1/k/b.md/inside/f"]
+
+
+# Two writers of one path: a task retried while its first attempt still runs, the final
+# overview written by two finalizers. They used to share `<name>.tmp`, so one renamed or
+# removed the file the other was still working on.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_fails", [False, True], ids=["second succeeds", "second fails"])
+async def test_a_writer_is_not_hurt_by_another_writer_of_the_same_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_fails: bool
+) -> None:
+    """The first writer waits at its rename while the second writes the same path, from
+    its own write to its rename (or its failure). Then the first goes on."""
+    cfg = _cfg(tmp_path)
+    target = tmp_path / "artifacts" / "sess1" / "k" / "same.json"
+    first_at_its_rename = threading.Event()
+    second_is_over = threading.Event()
+    real_replace = os.replace
+    renames = 0
+
+    def replace(src: os.PathLike[str], dst: os.PathLike[str]) -> None:
+        nonlocal renames
+        if Path(dst) != target:
+            return real_replace(src, dst)
+        renames += 1
+        if renames == 1:
+            first_at_its_rename.set()
+            assert second_is_over.wait(30), "the second writer never finished"
+        elif second_fails:
+            raise OSError("disk full")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    first = asyncio.create_task(artifacts.write_json(cfg, "sess1", "k", "same", {"who": "first"}))
+    assert await asyncio.to_thread(first_at_its_rename.wait, 30)
+
+    try:
+        if second_fails:
+            with pytest.raises(OSError, match="disk full"):
+                await artifacts.write_json(cfg, "sess1", "k", "same", {"who": "second"})
+        else:
+            await artifacts.write_json(cfg, "sess1", "k", "same", {"who": "second"})
+    finally:
+        second_is_over.set()
+    rel = await first
+
+    assert await artifacts.read_json(cfg, rel) == {"who": "first"}, "the last rename wins, whole"
+    assert _files(tmp_path) == [rel], "and nobody leaves a temp file"
+
+
+def test_writers_of_one_path_and_a_reader_never_fail_or_see_half_a_file(tmp_path: Path) -> None:
+    target = tmp_path / "k" / "same.json"
+    target.parent.mkdir()
+    problems: list[BaseException] = []
+    stop = threading.Event()
+
+    def writer(i: int) -> None:
+        for n in range(40):
+            try:
+                artifacts._write(target, {"writer": i, "pad": "x" * (10 + 40_000 * ((i + n) % 2))})
+            except BaseException as e:
+                problems.append(e)
+
+    def reader() -> None:
+        while not stop.is_set():
+            try:
+                json.loads(target.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                pass                                    # before the first rename
+            except BaseException as e:
+                problems.append(e)
+
+    watcher = threading.Thread(target=reader)
+    writers = [threading.Thread(target=writer, args=(i,)) for i in range(8)]
+    watcher.start()
+    for t in writers:
+        t.start()
+    for t in writers:
+        t.join()
+    stop.set()
+    watcher.join()
+
+    assert problems == []
+    assert [f.name for f in target.parent.iterdir()] == ["same.json"]
+
+
+def test_a_written_artifact_has_the_mode_a_plain_write_gives_it(tmp_path: Path) -> None:
+    """A temp file made by `mkstemp` is owner-only and would have changed every artifact."""
+    old = os.umask(0o022)
+    try:
+        artifacts._atomic_write(tmp_path / "written.json", b"{}")
+        (tmp_path / "plain.json").write_bytes(b"{}")
+    finally:
+        os.umask(old)
+
+    assert stat.S_IMODE((tmp_path / "written.json").stat().st_mode) == 0o644
+    assert stat.S_IMODE((tmp_path / "plain.json").stat().st_mode) == 0o644
 
 
 @pytest.mark.asyncio
