@@ -155,7 +155,7 @@ co-scientist serve            # FastAPI + htmx + SSE dashboard at localhost:7878
 co-scientist report <id>      # print the final overview
 co-scientist status <id>      # session metadata + counts
 co-scientist pause <id> | resume <id> | abort <id>
-co-scientist feedback <id> --kind directive --text "focus on metabolic pathways"
+co-scientist feedback <id> "focus on metabolic pathways" --kind directive
 co-scientist doctor           # verify backend readiness and the MCP server
 co-scientist estimate         # pre-flight equivalent-cost estimate
 co-scientist eval [agent]     # run the rubric eval bundle (offline mode optional)

@@ -30,7 +30,9 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
-tools_app = typer.Typer(help="Tool registry inspection and debug invocation.", no_args_is_help=True)
+tools_app = typer.Typer(
+    help="List the registered tools and which agents can call them.", no_args_is_help=True
+)
 app.add_typer(tools_app, name="tools")
 
 # Everything printed through `console` is Rich markup. Text that did not come from
@@ -609,18 +611,22 @@ def bench_cmd(
     ),
     preset: str | None = typer.Option(
         None, "--preset",
+        # Names are spelled out because importing the preset registry here would
+        # load the whole agent stack on every CLI start. A unit test checks this
+        # list against PRESETS.
         help=(
-            "Use a built-in candidate list. Available: "
-            "'paper' (Co-Scientist paper baselines + Haiku), "
-            "'paper-aml' (same candidates + AML drug-repurposing goal + "
-            "5-drug recall scoring against the paper's answer key). "
+            "Use a built-in candidate list: paper, paper-aml, paper-aml-vs-raw, "
+            "frontier-aml-vs-raw (OpenRouter models), claude-aml, claude-aml-vs-raw, "
+            "cross-backend-aml (subscription CLIs). The README says what each does. "
             "Mutually exclusive with --candidate."
         ),
     ),
     candidate: list[str] = typer.Option(
         None, "--candidate", "-c",
+        # The backslash before [@mode] stops Rich from reading it as a style tag
+        # and dropping it from the help.
         help=(
-            "Repeat: label=backend:model[@mode]. Mode is `pipeline` "
+            "Repeat: label=backend:model\\[@mode]. Mode is `pipeline` "
             "(default) or `direct` (single raw LM call, no tools). e.g. "
             "'opus=claude_cli:opus', "
             "'opus-raw=claude_cli:opus@direct'."
@@ -782,7 +788,7 @@ def bench_cmd(
     if has_gold:
         tbl.add_column("gold hits", justify="right")
     tbl.add_column("$ spent", justify="right")
-    tbl.add_column("p50_ms", justify="right")
+    tbl.add_column("mean_ms", justify="right")
     for i, row in enumerate(outcome.candidates, 1):
         row_cells = [
             str(i), escape(row["label"]),

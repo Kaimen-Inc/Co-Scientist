@@ -17,10 +17,11 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from typer.main import get_command
 from typer.testing import CliRunner
 
 from co_scientist import cli as cli_mod
-from co_scientist.bench import BenchOutcome
+from co_scientist.bench import PRESETS, BenchOutcome
 from co_scientist.config import Config, ConfigError, StorageCfg, load_config
 from co_scientist.llm.provider import BackendStatus
 from co_scientist.models import ResearchPlan, Session
@@ -242,6 +243,20 @@ def test_doctor_shows_cli_probe_output_verbatim(
         assert text in result.output
 
 
+def bench_outcome(candidates, **row_overrides) -> BenchOutcome:
+    """What `run_bench` returns, with one result row per candidate and no model calls."""
+    rows = [
+        {
+            "label": c.label, "model": c.model, "mode": c.mode, "n_hypotheses": 1,
+            "wins": 1, "losses": 0, "mean_elo": 1200.0, "cost_usd": 0.0,
+            "mean_latency_ms": 5, "gold_hits": 0, "gold_hit_names": [],
+            **row_overrides,
+        }
+        for c in candidates
+    ]
+    return BenchOutcome("bench_x", rows, 0, 0.0, "artifacts/bench_x.json")
+
+
 def test_bench_shows_bracketed_labels_verbatim(
     h: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -249,15 +264,7 @@ def test_bench_shows_bracketed_labels_verbatim(
 
     async def fake_run_bench(cfg, *, candidates, **kwargs) -> BenchOutcome:
         seen["candidates"] = candidates
-        rows = [
-            {
-                "label": c.label, "model": c.model, "mode": c.mode, "n_hypotheses": 1,
-                "wins": 1, "losses": 0, "mean_elo": 1200.0, "cost_usd": 0.0,
-                "mean_latency_ms": 5, "gold_hits": 0, "gold_hit_names": [],
-            }
-            for c in candidates
-        ]
-        return BenchOutcome("bench_x", rows, 0, 0.0, "artifacts/bench_x.json")
+        return bench_outcome(candidates)
 
     monkeypatch.setattr("co_scientist.bench.run_bench", fake_run_bench)
 
@@ -516,15 +523,7 @@ def test_bench_applies_pending_migrations_before_running(
             await conn.execute("SELECT mode FROM bench_candidates")
         finally:
             await conn.close()
-        rows = [
-            {
-                "label": c.label, "model": c.model, "mode": c.mode, "n_hypotheses": 1,
-                "wins": 1, "losses": 0, "mean_elo": 1200.0, "cost_usd": 0.0,
-                "mean_latency_ms": 5,
-            }
-            for c in candidates
-        ]
-        return BenchOutcome("bench_x", rows, 0, 0.0, "artifacts/bench_x.json")
+        return bench_outcome(candidates)
 
     monkeypatch.setattr("co_scientist.bench.run_bench", fake_run_bench)
 
@@ -600,3 +599,60 @@ def test_report_json_format_carries_the_overview_verbatim(h: Harness) -> None:
     payload = json.loads(result.output)
     assert payload["session_id"] == sid
     assert payload["content"] == overview
+
+
+# --------------------------------------------------------------------------- #
+# Help text and table headers say what is true.
+
+
+def _bench_option_help(name: str) -> str:
+    bench = get_command(cli_mod.app).commands["bench"]
+    return next(p.help for p in bench.params if p.name == name)
+
+
+def test_bench_preset_help_names_every_registered_preset() -> None:
+    """The help text hard-codes the names (importing the registry would load the whole
+    agent stack on every CLI start), so this fails when the two drift apart."""
+    help_text = _bench_option_help("preset")
+
+    for name in PRESETS:
+        assert re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", help_text), name
+
+
+def test_bench_candidate_help_keeps_the_mode_suffix(h: Harness) -> None:
+    result = h.invoke("bench", "--help")
+
+    assert_exit(result, 0)
+    assert "label=backend:model[@mode]" in flat(result.output)
+
+
+def test_bench_candidate_error_keeps_the_mode_suffix(h: Harness) -> None:
+    result = h.invoke("bench", "a goal", "-c", "nonsense")
+
+    assert_exit(result, 2)
+    assert "label=backend:model[@mode], got 'nonsense'" in flat(result.output)
+
+
+def test_tools_help_only_claims_what_exists(h: Harness) -> None:
+    result = h.invoke("tools", "--help")
+
+    assert_exit(result, 0)
+    output = flat(result.output)
+    assert "invocation" not in output
+    assert "list" in output
+
+
+def test_bench_table_labels_latency_as_the_mean(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fake_run_bench(cfg, *, candidates, **kwargs) -> BenchOutcome:
+        return bench_outcome(candidates, mean_latency_ms=1234)
+
+    monkeypatch.setattr("co_scientist.bench.run_bench", fake_run_bench)
+
+    result = h.invoke("bench", "a goal", "-c", "a=openrouter:m1", "-c", "b=openrouter:m2")
+
+    assert_exit(result, 0)
+    assert "mean_ms" in result.output
+    assert "p50" not in result.output
+    assert "1234" in result.output
