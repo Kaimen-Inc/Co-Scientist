@@ -291,12 +291,10 @@ def _check_cli_backend(cfg, name: str) -> BackendStatus:
     if name == "codex_cli":
         binary = cfg.llm.codex_cli.binary
         auth_cmd = [binary, "login", "status"]
-        auth_marker = "logged in"
     else:
         name = "claude_cli"
         binary = cfg.llm.claude_cli.binary
         auth_cmd = None
-        auth_marker = ""
 
     path = shutil.which(binary)
     if path is None:
@@ -306,12 +304,11 @@ def _check_cli_backend(cfg, name: str) -> BackendStatus:
             detail=f"{binary!r} not found on PATH — install it and sign in.",
         )
 
-    version = _probe(subprocess, [path, "--version"])
+    version = _probe(subprocess, [path, "--version"])[1] or None
 
     if auth_cmd is not None:
-        status_text = _probe(subprocess, [path, *auth_cmd[1:]]) or ""
-        authenticated = auth_marker in status_text.lower()
-        detail = status_text or "no auth status reported"
+        code, status_text = _probe(subprocess, [path, *auth_cmd[1:]])
+        authenticated, detail = _codex_login(code, status_text)
     else:
         authenticated = _claude_signed_in()
         detail = (
@@ -404,11 +401,31 @@ def _claude_signed_in() -> bool:
     return (Path.home() / ".claude" / ".credentials.json").exists()
 
 
-def _probe(subprocess_mod, argv: list[str]) -> str | None:
+def _codex_login(code: int | None, status_text: str) -> tuple[bool, str]:
+    """Judge `codex login status`: (signed in on a ChatGPT subscription, detail).
+
+    Signed out, the command prints "Not logged in" and exits 1, which a plain
+    substring test for "logged in" accepts. Every signed-in state prints
+    "Logged in using <credential>", including API keys, access tokens and
+    Bedrock logins that bill per token. codex_cli is the subscription backend
+    and must never run on those, so only a ChatGPT login passes.
+    """
+    text = status_text.lower()
+    signed_in = code == 0 and text.startswith("logged in")
+    if signed_in and not text.startswith("logged in using chatgpt"):
+        return False, (
+            f"{status_text}. codex_cli runs on a ChatGPT subscription, not metered "
+            "credentials: run `codex login` and sign in with ChatGPT."
+        )
+    return signed_in, status_text or "no auth status reported"
+
+
+def _probe(subprocess_mod, argv: list[str]) -> tuple[int | None, str]:
+    """Run a status command: (exit code, output), or (None, "") if it cannot run."""
     try:
         out = subprocess_mod.run(
             argv, capture_output=True, text=True, timeout=20, check=False,
         )
     except (OSError, ValueError, subprocess_mod.SubprocessError):
-        return None
-    return (out.stdout or out.stderr or "").strip() or None
+        return None, ""
+    return out.returncode, (out.stdout or out.stderr or "").strip()

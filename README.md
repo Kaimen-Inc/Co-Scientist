@@ -362,6 +362,10 @@ that server and lands in your transcripts.
   entitled to the model you name fails the run with
   `"model is not supported when using Codex with a ChatGPT account"`. Check
   with `co-scientist doctor` before a long run.
+- **`codex_cli` runs on a ChatGPT login only.**
+  `co-scientist doctor` reports a Codex signed in with an API key, an access token, or Amazon Bedrock credentials as not signed in, and `start` and `resume` refuse to run.
+  Those bill per token, which this backend must never do.
+  Run `codex login` and sign in with ChatGPT.
 
 ### Embeddings — independent of the backend
 

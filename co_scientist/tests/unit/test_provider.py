@@ -8,6 +8,7 @@ agent already depends on.
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -25,7 +26,7 @@ from co_scientist.llm.openai_client import (
     _provider_fields_from_tool_call,
     _translate_anthropic_message,
 )
-from co_scientist.llm.provider import KNOWN_PROVIDERS, get_provider
+from co_scientist.llm.provider import KNOWN_PROVIDERS, check_backend, get_provider
 from co_scientist.llm.routing import ModelRoute
 from co_scientist.llm.tool_loop import _content_to_dicts
 
@@ -667,3 +668,97 @@ async def test_openai_call_persists_transcript_and_charges_budget(tmp_cfg, conn)
         assert snap["_global"]["used_usd"] > 0
     finally:
         pass
+
+
+# ----------------------------- CLI preflight ----------------------------- #
+
+
+def _fake_codex(tmp_path: Path, *, login_text: str, login_exit: int = 0) -> Path:
+    """An executable that answers `codex --version` and `codex login status`.
+
+    Like the real CLI (checked against codex-cli 0.167.0), it reports the login
+    state on stderr and exits 1 when signed out.
+    """
+    script = tmp_path / "codex"
+    script.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo "codex-cli 0.167.0"; exit 0; fi\n'
+        'if [ "$1" = "login" ] && [ "$2" = "status" ]; then\n'
+        f"  printf '%s\\n' '{login_text}' >&2\n"
+        f"  exit {login_exit}\n"
+        "fi\n"
+        "exit 2\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def _codex_cfg(tmp_path: Path, login_text: str, login_exit: int = 0) -> Config:
+    cfg = Config()
+    cfg.llm.provider = "codex_cli"
+    cfg.llm.codex_cli.binary = str(
+        _fake_codex(tmp_path, login_text=login_text, login_exit=login_exit)
+    )
+    return cfg
+
+
+@pytest.mark.parametrize(
+    ("login_text", "login_exit", "ready"),
+    [
+        ("Logged in using ChatGPT", 0, True),
+        ("logged in using chatgpt", 0, True),
+        # Signed out. The text contains "logged in", so only the exit code and
+        # the start of the text tell it apart from a login.
+        ("Not logged in", 1, False),
+        ("Not logged in", 0, False),
+        # Signed in, but on credentials that bill per token. codex_cli is the
+        # subscription backend and must never run on these.
+        ("Logged in using an API key - sk-***abcd", 0, False),
+        ("Logged in using access token", 0, False),
+        ("Logged in using Amazon Bedrock API key", 0, False),
+        # A failing probe is not a login, whatever it printed.
+        ("Logged in using ChatGPT", 1, False),
+        ("Error checking login status: boom", 1, False),
+    ],
+)
+def test_codex_cli_is_ready_only_on_a_chatgpt_login(
+    tmp_path: Path, login_text: str, login_exit: int, ready: bool
+) -> None:
+    status = check_backend(_codex_cfg(tmp_path, login_text, login_exit))
+
+    assert status.authenticated is ready
+    assert status.ok is ready
+    assert status.version == "codex-cli 0.167.0"
+
+
+def test_codex_cli_says_why_a_metered_login_is_refused(tmp_path: Path) -> None:
+    """A bare "not ready: Logged in using an API key" would be baffling."""
+    status = check_backend(
+        _codex_cfg(tmp_path, "Logged in using an API key - sk-***abcd")
+    )
+
+    assert not status.authenticated
+    assert "ChatGPT" in status.detail
+    assert "codex login" in status.detail
+
+
+def test_claude_cli_readiness_still_follows_its_login_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`claude` has no status command; its probe is the login record, unchanged."""
+    fake = tmp_path / "claude"
+    fake.write_text('#!/bin/sh\necho "2.1.332 (Claude Code)"\n', encoding="utf-8")
+    fake.chmod(0o755)
+    cfg = Config()
+    cfg.llm.provider = "claude_cli"
+    cfg.llm.claude_cli.binary = str(fake)
+
+    monkeypatch.setattr("co_scientist.llm.provider._claude_signed_in", lambda: True)
+    signed_in = check_backend(cfg)
+    monkeypatch.setattr("co_scientist.llm.provider._claude_signed_in", lambda: False)
+    signed_out = check_backend(cfg)
+
+    assert signed_in.ok
+    assert signed_in.version == "2.1.332 (Claude Code)"
+    assert not signed_out.ok
