@@ -105,14 +105,13 @@ def _no_such_session(session_id: str) -> typer.Exit:
 
 
 def _embeddings_row(cfg) -> str:
-    from .config import has_embeddings_key
+    from .vectors.embedder import describe_embedder
 
-    if has_embeddings_key(cfg):
-        return cfg.embeddings.model
-    return (
-        "[yellow]hash fallback — set VOYAGE_API_KEY or OPENAI_API_KEY "
-        "for real dedup[/yellow]"
-    )
+    # describe_embedder shares make_embedder's decision, so this names the
+    # embedder that will actually run, not just the model the config mentions.
+    text = describe_embedder(cfg)
+    row = escape(text)
+    return f"[yellow]{row}[/yellow]" if text.startswith(("hash fallback", "unknown")) else row
 
 
 @app.command()
