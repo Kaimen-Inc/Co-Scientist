@@ -31,6 +31,7 @@ from .. import ids
 from ..config import Config, load_config
 from ..logging import get_logger
 from ..models import FeedbackKind, SystemFeedback, human_feedback_problem
+from ..models.session import BENCH_ABORT_NOTE
 from ..orchestrator.events import GLOBAL_BUS
 from ..storage import db as db_mod
 from ..storage.repos import events as events_repo
@@ -291,7 +292,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return EventSourceResponse(_stream())
 
     async def _control(
-        session_id: str, *, verb: str, to: str, allowed_from: tuple[str, ...], event: str
+        session_id: str, *, verb: str, to: str, allowed_from: tuple[str, ...], event: str,
+        bench_ok: bool = False,
     ) -> JSONResponse:
         """Move a session along its lifecycle, only from a status the move makes sense in.
 
@@ -299,14 +301,17 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         "resumed" (no worker would pick it up, it would sit in `running`) or
         aborted (that would rewrite its outcome). The status check is part of the
         UPDATE, so a run that finishes while the click is in flight keeps its result.
-        A bench's private session is refused whatever its status: nothing reads it.
+        A bench's private session is refused unless `bench_ok`: nothing reads its status,
+        so a pause would be answered with success and change nothing. An abort is allowed,
+        because it is how a row a killed bench left `running` is cleared; the answer then
+        says that a bench still running is not stopped.
         """
         conn = await db_mod.connect(cfg)
         try:
             session = await sess_repo.fetch(conn, session_id)
             if session is None:
                 raise HTTPException(status_code=404, detail="session not found")
-            if session.is_bench_session:
+            if session.is_bench_session and not bench_ok:
                 raise HTTPException(
                     status_code=409,
                     detail=f"cannot {verb} the private session of a bench, not a research run",
@@ -320,6 +325,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                     detail=f"cannot {verb} a session that is {current.status}",
                 )
             await GLOBAL_BUS.publish(session_id, event, {})
+            if session.is_bench_session:
+                return JSONResponse({"ok": True, "note": BENCH_ABORT_NOTE})
             return JSONResponse({"ok": True})
         finally:
             await conn.close()
@@ -342,7 +349,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     async def api_abort(session_id: str) -> JSONResponse:
         return await _control(
             session_id, verb="abort", to="aborted", allowed_from=("running", "paused"),
-            event="session_aborted",
+            event="session_aborted", bench_ok=True,
         )
 
     @app.post("/api/sessions/{session_id}/feedback")

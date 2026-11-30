@@ -813,8 +813,9 @@ async def test_finished_bench_leaves_its_session_done_and_no_runnable_tasks(
 
 @pytest.mark.asyncio
 async def test_a_bench_session_says_so_and_a_research_session_does_not(tmp_cfg, conn) -> None:
-    """The CLI and the dashboard refuse to pause, abort or resume the private session of a
-    bench, and know it by the snapshot the runner writes, so this runs the real runner."""
+    """The CLI and the dashboard refuse to pause or resume the private session of a bench
+    (and tell an abort that it does not stop one), and know it by the snapshot the runner
+    writes, so this runs the real runner."""
     from co_scientist.storage.repos import sessions as sess_repo
 
     outcome = await _run_bench(tmp_cfg, _insert_hypothesis)
@@ -827,11 +828,15 @@ async def test_a_bench_session_says_so_and_a_research_session_does_not(tmp_cfg, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("before", "after"), [("running", "done"), ("aborted", "aborted")])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [("running", "done"), ("paused", "done"), ("aborted", "aborted")],
+)
 async def test_a_bench_that_ends_does_not_overwrite_a_status_someone_else_set(
     conn, before: SessionStatus, after: SessionStatus
 ) -> None:
-    """The bench put its session in `running`, and only retires one that is still there."""
+    """The bench put its session in `running`, and retires one that is still live (`running`
+    or `paused`, a status an older release let a command set) and no other."""
     from co_scientist.bench.runner import _retire_bench_session
     from co_scientist.storage.repos import sessions as sess_repo
 
@@ -847,6 +852,33 @@ async def test_a_bench_that_ends_does_not_overwrite_a_status_someone_else_set(
     retired = await sess_repo.fetch(conn, "ses_bench")
     assert retired is not None
     assert retired.status == after
+
+
+@pytest.mark.asyncio
+async def test_an_abort_while_the_bench_runs_stands_when_the_bench_ends(tmp_cfg, conn) -> None:
+    """`co-scientist abort` on a bench's session does not stop the bench (nothing reads it),
+    so the bench runs on and ends: the status the user set stays, the bench is `done`."""
+    from co_scientist.storage.repos import sessions as sess_repo
+
+    started: list[str] = []
+    moves: list[bool] = []
+
+    async def execute_after_an_abort(self, task):
+        if not started:
+            started.append(task.id)     # before the first await: the bench runs its calls concurrently
+            moves.append(
+                await sess_repo.set_status(
+                    self.deps.db, task.session_id, "aborted", allowed_from=("running", "paused")
+                )
+            )
+        return await _insert_hypothesis(self, task)
+
+    outcome = await _run_bench(tmp_cfg, execute_after_an_abort)
+
+    assert moves == [True]
+    [(_, status)] = await _bench_session(conn, outcome.bench_id)
+    assert status == "aborted"
+    assert await _scalars(conn, f"SELECT status FROM bench_runs WHERE id = '{outcome.bench_id}'") == ["done"]
 
 
 @pytest.mark.asyncio

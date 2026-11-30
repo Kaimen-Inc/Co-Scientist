@@ -478,19 +478,56 @@ def test_abort_also_applies_to_a_paused_session(h: Harness) -> None:
     assert h.session_status(sid) == "aborted"
 
 
-@pytest.mark.parametrize("command", ["pause", "abort"])
-def test_pause_and_abort_refuse_a_benchs_private_session(h: Harness, command: str) -> None:
-    """Nothing reads the status of a bench's private session: `abort` said "Aborted" while
-    the bench ran on and spent its budget, and the status was overwritten when it ended.
-    `resume` already refuses these sessions."""
+def test_pause_refuses_a_benchs_private_session(h: Harness) -> None:
+    """Nothing reads the status of a bench's private session, so a pause would be reported
+    and change nothing. `resume` refuses these sessions too."""
     sid = h.add_session("ses_bench", status="running", bench_id="bench_x")
 
-    result = h.invoke(command, sid)
+    result = h.invoke("pause", sid)
 
     assert_exit(result, 1)
-    assert f"Cannot {command} session {sid}" in flat(result.output)
+    assert f"Cannot pause session {sid}" in flat(result.output)
     assert "bench" in flat(result.output)
     assert h.session_status(sid) == "running"
+
+
+@pytest.mark.parametrize("status", ["running", "paused"])
+def test_abort_clears_the_private_session_a_killed_bench_left_behind(
+    h: Harness, status: SessionStatus
+) -> None:
+    """A bench that was killed (SIGKILL, a power cut) never retires its session, so it stays
+    `running` in `co-scientist list` for good. `abort` is the way to clear it, and it must say
+    that a bench which is still alive is not stopped by it."""
+    sid = h.add_session("ses_bench", status=status, bench_id="bench_x")
+
+    result = h.invoke("abort", sid)
+
+    assert_exit(result, 0)
+    assert h.session_status(sid) == "aborted"
+    out = flat(result.output)
+    assert f"Aborted session={sid}" in out
+    assert "bench" in out
+    assert "not stopped" in out
+    assert "Ctrl-C" in out
+
+
+def test_abort_of_a_research_session_does_not_talk_about_benches(h: Harness) -> None:
+    sid = h.add_session(status="running")
+
+    result = h.invoke("abort", sid)
+
+    assert_exit(result, 0)
+    assert "bench" not in flat(result.output)
+
+
+def test_abort_still_refuses_a_finished_benchs_session(h: Harness) -> None:
+    sid = h.add_session("ses_bench", status="done", bench_id="bench_x")
+
+    result = h.invoke("abort", sid)
+
+    assert_exit(result, 1)
+    assert f"Cannot abort session {sid}: it is done" in flat(result.output)
+    assert h.session_status(sid) == "done"
 
 
 def test_feedback_rejects_an_unknown_session(h: Harness) -> None:
@@ -693,15 +730,12 @@ def test_web_status_endpoints_update_a_known_session(
     assert h.session_status(sid) == after
 
 
-@pytest.mark.parametrize(
-    ("action", "status"),
-    [("pause", "running"), ("abort", "running"), ("abort", "paused"), ("resume", "paused")],
-)
-def test_web_status_endpoints_refuse_a_benchs_private_session(
+@pytest.mark.parametrize("action, status", [("pause", "running"), ("resume", "paused")])
+def test_web_pause_and_resume_refuse_a_benchs_private_session(
     h: Harness, action: str, status: SessionStatus
 ) -> None:
-    """The dashboard lists these sessions with the same buttons, and a click that is
-    answered with success would change a status that nothing acts on."""
+    """Nothing acts on the status of a bench's private session, so an answer of success
+    would change a status for nothing."""
     sid = h.add_session("ses_bench", status=status, bench_id="bench_x")
 
     with TestClient(create_app(h.cfg), base_url=LOCAL_UI) as client:
@@ -710,6 +744,46 @@ def test_web_status_endpoints_refuse_a_benchs_private_session(
     assert response.status_code == 409
     assert "bench" in response.json()["detail"]
     assert h.session_status(sid) == status
+
+
+@pytest.mark.parametrize("status", ["running", "paused"])
+def test_web_abort_clears_the_private_session_a_killed_bench_left_behind(
+    h: Harness, status: SessionStatus
+) -> None:
+    """The same rule as `co-scientist abort`: it clears the row, and the answer says that a
+    bench which is still alive keeps going."""
+    sid = h.add_session("ses_bench", status=status, bench_id="bench_x")
+
+    with TestClient(create_app(h.cfg), base_url=LOCAL_UI) as client:
+        response = client.post(f"/api/sessions/{sid}/abort")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert "not stopped" in body["note"]
+    assert "Ctrl-C" in body["note"]
+    assert h.session_status(sid) == "aborted"
+
+
+def test_web_abort_of_a_research_session_has_no_bench_note(h: Harness) -> None:
+    sid = h.add_session(status="running")
+
+    with TestClient(create_app(h.cfg), base_url=LOCAL_UI) as client:
+        response = client.post(f"/api/sessions/{sid}/abort")
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+
+
+def test_web_abort_still_refuses_a_finished_benchs_session(h: Harness) -> None:
+    sid = h.add_session("ses_bench", status="done", bench_id="bench_x")
+
+    with TestClient(create_app(h.cfg), base_url=LOCAL_UI) as client:
+        response = client.post(f"/api/sessions/{sid}/abort")
+
+    assert response.status_code == 409
+    assert "done" in response.json()["detail"]
+    assert h.session_status(sid) == "done"
 
 
 # --------------------------------------------------------------------------- #
