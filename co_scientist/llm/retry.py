@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
@@ -201,8 +202,6 @@ RATE_LIMIT_MARKERS: tuple[str, ...] = (
     "quota exceeded",
     "too many requests",
     "overloaded",
-    "429",
-    "529",
 )
 
 TRANSIENT_MARKERS: tuple[str, ...] = (
@@ -214,9 +213,13 @@ TRANSIENT_MARKERS: tuple[str, ...] = (
     "fetch failed",
     "internal server error",
     "timed out",
-    "503",
-    "502",
 )
+
+# HTTP status codes only count as whole numbers. A bare substring test would read
+# "502" in "prompt is too long: 215029 tokens" or "run_4290" as a rate limit, and
+# then retry a call that can never succeed, with minutes of backoff each time.
+_RATE_LIMIT_STATUS = re.compile(r"(?<![\w.,])(?:429|529)(?!\w)")
+_TRANSIENT_STATUS = re.compile(r"(?<![\w.,])(?:502|503)(?!\w)")
 
 # Floor/ceiling applied to rate-limit backoff, overriding the ordinary knobs.
 RATE_LIMIT_BASE_MS = 30_000
@@ -253,11 +256,15 @@ class CliRetryPolicy:
 
 
 def is_rate_limit(message: str) -> bool:
-    return _matches(message, RATE_LIMIT_MARKERS)
+    return _matches(message, RATE_LIMIT_MARKERS) or bool(_RATE_LIMIT_STATUS.search(message))
 
 
 def is_transient(message: str) -> bool:
-    return _matches(message, RATE_LIMIT_MARKERS) or _matches(message, TRANSIENT_MARKERS)
+    return (
+        is_rate_limit(message)
+        or _matches(message, TRANSIENT_MARKERS)
+        or bool(_TRANSIENT_STATUS.search(message))
+    )
 
 
 def classify_failure(message: str) -> CliBackendError:
