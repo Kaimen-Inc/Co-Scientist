@@ -841,4 +841,7 @@ def test_claude_cli_readiness_still_follows_its_login_record(
 
     assert signed_in.ok
     assert signed_in.version == "2.1.332 (Claude Code)"
+    # The record is the same for a Console login, which bills per token, so the
+    # detail must not claim a subscription it did not check.
+    assert "subscription" not in signed_in.detail
     assert not signed_out.ok

@@ -320,7 +320,7 @@ def _check_cli_backend(cfg, name: str) -> BackendStatus:
     else:
         authenticated = _claude_signed_in()
         detail = (
-            "signed in with a Claude subscription"
+            "Claude Code login found (account type not checked; a Console login bills per token)"
             if authenticated
             else "not signed in — run `claude` once and complete the login."
         )
@@ -389,13 +389,16 @@ def check_models(cfg) -> list[str]:
 
 
 def _claude_signed_in() -> bool:
-    """Detect a Claude Code subscription session without spending quota.
+    """Detect a Claude Code login without spending quota.
 
     Claude Code has no `login status` subcommand, and where it keeps the OAuth
     token is platform-dependent: the macOS keychain, or a credentials file
     elsewhere. `~/.claude.json` carries an `oauthAccount` record on every
     platform once login completes, so that is the portable signal; the file
     check covers installs that store credentials on disk.
+
+    A login is all this verifies. It does not look at the kind of account, so a
+    Console login, which bills per token, passes like a subscription one.
     """
     import json
     from pathlib import Path
