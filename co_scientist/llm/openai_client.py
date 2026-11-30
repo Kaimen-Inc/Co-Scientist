@@ -132,7 +132,7 @@ class OpenAIClient:
         self,
         cfg: Config,
         *,
-        db: aiosqlite.Connection,
+        db: aiosqlite.Connection | None,
         budget: TokenBudget,
         retry_policy: RetryPolicy | None = None,
         compat_mode: bool = False,
@@ -275,6 +275,20 @@ class OpenAIClient:
             actual_output_tokens=out_tok,
             actual_usd=cost_usd,
         )
+
+        # One-off callers (the eval judge, the safety classifier) pass db=None:
+        # there is no session to attach a transcript to. Skip persistence, as the
+        # CLI backends do, rather than failing after the call is already paid for.
+        if self._db is None:
+            return AnthropicResponse(
+                raw=message,
+                transcript_id="",
+                cost_usd=cost_usd,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read=0,
+                cache_write=0,
+            )
 
         trn_id = transcript_id()
         artifact = {
