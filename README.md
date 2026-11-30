@@ -186,6 +186,8 @@ It takes the session back from a run that is gone, requeues the tasks that stop 
 The spend limits still apply to the whole session.
 Only one process runs a session at a time.
 If another process still has it, `resume` unpauses a paused session (that process carries on) and refuses any other.
+The fence is an `flock` on a file under `locks/` in the data directory.
+Where there is no `flock` (Windows, some network file systems) a run starts without it and logs `session_lock_unavailable`, so do not `resume` a session that may still be running.
 
 The dashboard has no login, so it only answers requests addressed to `localhost`, to an IP address, or to the host name it was started with (`--host`).
 It also refuses form posts that come from another site, and every response forbids being shown inside another site's frame.
