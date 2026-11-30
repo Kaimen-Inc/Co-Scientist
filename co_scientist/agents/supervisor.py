@@ -22,7 +22,7 @@ import json
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Final
 
 import aiosqlite
 
@@ -76,6 +76,9 @@ _MAX_IDLE_ATTEMPTS = 3
 _POLL_SECONDS = 2.0
 # How long cancelled tasks get to clean up (kill a CLI child, close a connection).
 _CANCEL_GRACE_SECONDS = 30.0
+
+# Run by `_finalize` itself, once per finalization, and never by the main loop.
+_FINAL_OVERVIEW: Final = "GenerateFinalResearchOverview"
 
 
 async def _require_session(conn: aiosqlite.Connection, session_id: str) -> Session:
@@ -260,6 +263,17 @@ class Supervisor:
                 f"session {session_id} is the private session of a bench, not a research run"
             )
         log.info("session_resumed", session_id=session.id, status=session.status)
+
+        # An overview the last run did not finish (Ctrl-C or a kill while it was being
+        # written) is not work to resume: this run writes a new one when it ends, and
+        # taken back with the rest the old task would be claimed first, at priority 1,
+        # as an ordinary task: a paid model call whose result is dropped.
+        abandoned = await task_repo.dead_letter_unfinished(
+            conn, session.id, _FINAL_OVERVIEW,
+            error="interrupted before it finished; the resumed run writes a new overview",
+        )
+        if abandoned:
+            log.info("final_overview_abandoned", n=abandoned)
 
         reclaimed = await task_repo.reclaim_expired_leases(
             conn, session.id, max_attempts=self.cfg.lease.max_attempts, expired_only=False,
@@ -696,7 +710,7 @@ class Supervisor:
         final_task = Task(
             id=final_task_id, session_id=session.id,
             created_at=datetime.now(UTC),
-            agent="metareview", action="GenerateFinalResearchOverview",
+            agent="metareview", action=_FINAL_OVERVIEW,
             target_id=None, payload={}, priority=1, status="pending",
             idempotency_key=f"{session.id}::metareview::final::{final_task_id}",
         )

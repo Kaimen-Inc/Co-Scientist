@@ -619,6 +619,60 @@ async def test_a_failed_final_overview_is_dead_lettered_not_requeued(
     assert "model unavailable" in row["last_error"]
 
 
+class _InterruptedMetaReview:
+    """Ctrl-C while the overview is written: the model call is cancelled."""
+
+    def __init__(self, deps: AgentDeps) -> None:
+        self.deps = deps
+
+    async def execute(self, task: Task) -> TaskResult:
+        raise asyncio.CancelledError
+
+
+class _SpyAgent:
+    """The agent the main loop runs tasks on; records the actions it is given."""
+
+    def __init__(self) -> None:
+        self.actions: list[str] = []
+
+    async def execute(self, task: Task) -> TaskResult:
+        self.actions.append(task.action)
+        return TaskResult(kind="noop")
+
+
+async def test_an_overview_interrupted_by_ctrl_c_is_not_run_again_by_the_next_resume(
+    tmp_cfg, conn, monkeypatch
+) -> None:
+    """`_finalize` settles the overview task when the call raises an Exception, but
+    Ctrl-C (CancelledError) or a kill leaves it `in_progress`. `resume` took it back
+    as a pending task at priority 1, so the new loop claimed it before any research:
+    a paid high-thinking call whose result is dropped, as the run writes its own
+    overview when it ends."""
+    monkeypatch.setattr(supervisor_mod, "_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(supervisor_mod, "get_provider", lambda *a, **k: MagicMock())
+    await _session(conn)
+    generated = await _task(conn, "generated")
+    await task_repo.complete(conn, generated)
+    session = await sess_repo.fetch(conn, SID)
+    assert session is not None
+    deps = AgentDeps(cfg=tmp_cfg, db=conn, llm=MagicMock(), tools=MagicMock())
+    monkeypatch.setattr(supervisor_mod, "MetaReviewAgent", _InterruptedMetaReview)
+    with pytest.raises(asyncio.CancelledError):
+        await Supervisor(tmp_cfg)._finalize(conn, deps, session, StopReason.ELO_STABLE)
+    assert await task_repo.count_by_status(conn, SID) == {"done": 1, "in_progress": 1}
+
+    spy = _SpyAgent()
+    _FakeMetaReview.runs = []
+    monkeypatch.setattr(supervisor_mod, "MetaReviewAgent", _FakeMetaReview)
+    monkeypatch.setattr(Supervisor, "_build_agents", lambda self, deps: {"metareview": spy})
+    await asyncio.wait_for(Supervisor(tmp_cfg).run_session("", resume_session_id=SID), timeout=10)
+
+    assert spy.actions == [], "the loop ran the overview task the interrupted run left"
+    assert len(_FakeMetaReview.runs) == 1, "one overview, written when the resumed run ends"
+    final = await sess_repo.fetch(conn, SID)
+    assert final is not None and final.status == "done" and final.final_overview
+
+
 class _AbortedWhileWriting(_FakeMetaReview):
     """`co-scientist abort`, another process, lands while the overview is written."""
 
