@@ -578,7 +578,7 @@ co_scientist/
                 # ranking, evolution, proximity, metareview)
   bench/        # cross-model bench runner (Elo tournament + gold-set scoring)
   llm/          # provider abstraction (anthropic / openai / openai_compatible),
-                # tool loop, token budgets, model routing, retry, batch, estimator
+                # tool loop, token budgets, model routing, retry, estimator
   storage/      # SQLite schema + migrations, db connection, 10 repos
   tools/        # tool registry; web_fetch, web_search, pubmed/arxiv/europe_pmc,
                 # science-skills bridge

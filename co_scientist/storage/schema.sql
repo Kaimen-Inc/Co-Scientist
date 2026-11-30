@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS tournament_matches (
     created_at      TEXT NOT NULL,
     hyp_a           TEXT NOT NULL REFERENCES hypotheses(id),
     hyp_b           TEXT NOT NULL REFERENCES hypotheses(id),
-    mode            TEXT NOT NULL,                     -- pairwise|debate|batch|invalid
+    mode            TEXT NOT NULL,                     -- pairwise|debate|invalid
     winner          TEXT,                              -- 'a'|'b'|NULL (invalid)
     elo_a_before    REAL NOT NULL,
     elo_b_before    REAL NOT NULL,
