@@ -59,18 +59,30 @@ from ..types import (
 
 log = get_logger("llm.cli")
 
-# Environment variables that would make an agent CLI bill a metered API key
-# instead of the user's subscription. Stripped from every child process — the
-# whole point of this backend is that no API key is involved.
+# Environment variables that would make an agent CLI use a metered credential
+# or endpoint instead of the user's subscription login. Stripped from every
+# child process, because the whole point of these backends is that no API key
+# is involved.
+#
+# Two lists, because the installed CLIs honor more switches than a list of
+# names can keep up with: Claude Code alone has Bedrock, Vertex, Foundry,
+# Mantle and gateway modes, each with its own credentials and base URL.
+# Prefixes cover whole families, including members that do not exist yet. Exact
+# names cover credentials that share no prefix with their vendor.
+#
+# Deliberately in neither list: CLAUDE_CODE_OAUTH_TOKEN (the subscription
+# token) and the settings a login depends on (CODEX_HOME, proxies, PATH).
 BILLING_ENV_VARS = (
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "OPENAI_API_KEY",
-    "OPENAI_BASE_URL",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
 )
+BILLING_ENV_PREFIXES = (
+    "ANTHROPIC_",
+    "OPENAI_",
+    "CLAUDE_CODE_USE_",
+)
+
 
 @dataclass
 class CliInvocation:
@@ -432,10 +444,12 @@ class AgentCliProvider(ABC):
 
 
 def sanitized_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    """Parent environment minus anything that would trigger API-key billing."""
-    env = dict(os.environ)
-    for key in BILLING_ENV_VARS:
-        env.pop(key, None)
+    """Parent environment minus anything that would trigger metered billing."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in BILLING_ENV_VARS and not key.startswith(BILLING_ENV_PREFIXES)
+    }
     if extra:
         env.update(extra)
     return env

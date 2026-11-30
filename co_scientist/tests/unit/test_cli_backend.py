@@ -131,21 +131,84 @@ def test_billing_env_vars_are_stripped() -> None:
             os.environ.pop(var, None)
 
 
+# Everything here makes an installed agent CLI use a metered credential or
+# endpoint instead of its subscription login. The names come from the
+# environment variables embedded in claude 2.1.332 and codex-cli 0.167.0.
+AMBIENT_CREDENTIALS = (
+    # Claude Code: API keys, endpoints, and the cloud-provider switches.
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    # Codex.
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    # Names no list has seen yet. The CLIs keep adding switches, so whole
+    # families are scrubbed rather than a fixed list of names.
+    "ANTHROPIC_SOME_FUTURE_SWITCH",
+    "CLAUDE_CODE_USE_SOME_FUTURE_PROVIDER",
+    "OPENAI_ORG_ID",
+)
+
+
+@pytest.mark.parametrize("var", AMBIENT_CREDENTIALS)
+def test_ambient_credentials_are_stripped(
+    var: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(var, "sentinel-should-not-reach-the-cli")
+
+    assert var not in sanitized_env()
+
+
+def test_the_subscription_token_and_the_rest_of_the_environment_survive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scrubbing too much would sign the user out or break the CLI's setup."""
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sentinel-subscription-token")
+    monkeypatch.setenv("CODEX_HOME", "/elsewhere/codex-home")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
+
+    env = sanitized_env()
+
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "sentinel-subscription-token"
+    assert env["CODEX_HOME"] == "/elsewhere/codex-home"
+    assert env["HTTPS_PROXY"] == "http://proxy.example:3128"
+    assert env["PATH"]
+
+
 async def test_api_keys_are_stripped_from_the_subprocess_environment(
     provider: ClaudeCliProvider, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The whole point of this backend: no call may be billed to an API key."""
+    """The whole point of this backend: no call may be billed to an API key.
+
+    Checked in the real child process, with every switch the installed CLIs
+    honor set at once, and with the subscription token alongside.
+    """
     dump = tmp_path / "dump.json"
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-should-not-reach-the-cli")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-should-not-reach-the-cli")
+    for var in AMBIENT_CREDENTIALS:
+        monkeypatch.setenv(var, "sentinel-should-not-reach-the-cli")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sentinel-subscription-token")
     monkeypatch.setenv("FAKE_CLI_DUMP", str(dump))
     _behave(monkeypatch, records=[["record_hypothesis", {"title": "T"}]])
 
     await provider.call(_spec(), _ctx())
 
     child_env = json.loads(dump.read_text())["env"]
-    assert "ANTHROPIC_API_KEY" not in child_env
-    assert "OPENAI_API_KEY" not in child_env
+    assert [v for v in AMBIENT_CREDENTIALS if v in child_env] == []
+    assert child_env["CLAUDE_CODE_OAUTH_TOKEN"] == "sentinel-subscription-token"
+    assert child_env["PATH"]
 
 
 # --------------------------------------------------------------------------- #

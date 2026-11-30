@@ -348,7 +348,7 @@ class Secrets(BaseSettings):
     Which of these matter depends on `[llm] provider`. Under an API provider
     the matching LLM key is required. Under `claude_cli` / `codex_cli` none of
     the LLM keys are used — reasoning runs on the CLI's subscription login, and
-    `cli_backend.BILLING_ENV_VARS` strips them from every subprocess so a call
+    `cli_backend.sanitized_env` strips them from every subprocess so a call
     cannot silently fall back to metered billing. The embedding and data-source
     keys apply either way.
     """
