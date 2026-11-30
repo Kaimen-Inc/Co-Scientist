@@ -522,8 +522,8 @@ def _exit_if_failed(cfg, session_id: str) -> None:
         f"[red]No hypotheses were produced.[/red] session={escape(session_id)} is marked failed."
     )
     console.print(
-        "[dim]The log lines above say why each task failed. "
-        "`co-scientist doctor` checks the backend.[/dim]"
+        "[dim]Task errors, if any, are in the log lines above, and `co-scientist doctor` "
+        "checks the backend. Then start a new run.[/dim]"
     )
     raise typer.Exit(1)
 

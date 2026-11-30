@@ -1243,6 +1243,7 @@ def test_run_exits_1_when_the_run_produced_no_hypothesis(
     output = flat(result.output)
     assert "No hypotheses were produced" in output
     assert "ses_fake" in output
+    assert "start a new run" in output, "a failed session has nothing to resume"
     assert "Done." not in output
     assert "View report" not in output
     assert h.session_status("ses_fake") == "failed"
