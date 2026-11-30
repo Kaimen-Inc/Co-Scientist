@@ -9,7 +9,8 @@ That's all unit-testable.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1019,3 +1020,93 @@ async def test_a_healthy_bench_reports_no_errors(tmp_cfg, conn) -> None:
     assert outcome.last_match_error is None
     assert await _scalars(conn, "SELECT status FROM bench_runs") == ["done"]
     assert await _scalars(conn, "SELECT error FROM bench_candidates") == [None, None]
+
+
+# ----------------------- a lone surrogate in a model's answer ----------------------- #
+#
+# A model's JSON escape for half of a UTF-16 pair ("\ud835") decodes to a lone surrogate,
+# which neither the id hash nor SQLite takes. The agents scrub it where they read a
+# tool call; the bench reads its own.
+
+
+def _bench_ses() -> Session:
+    now = datetime.now(UTC)
+    return Session(
+        id="ses_surrogate", created_at=now, updated_at=now, status="running",
+        research_goal="g", research_plan=ResearchPlan(objective="o"), config_snapshot={},
+        budget_tokens=1_000_000, budget_usd=10.0, wall_deadline=now + timedelta(hours=1),
+    )
+
+
+def _tool_answer(name: str, payload: dict):
+    """What an API backend returns for a forced tool call."""
+    block = SimpleNamespace(type="tool_use", name=name, input=payload)
+    return SimpleNamespace(
+        raw=SimpleNamespace(content=[block], stop_reason="tool_use"), cost_usd=0.0
+    )
+
+
+class _Answers:
+    """An LLM that answers each call with the next prepared response."""
+
+    def __init__(self, *responses) -> None:
+        self._responses = list(responses)
+
+    async def call(self, spec, ctx):
+        return self._responses.pop(0)
+
+
+@pytest.mark.asyncio
+async def test_a_direct_record_with_a_lone_surrogate_does_not_end_the_candidate(
+    tmp_cfg, conn
+) -> None:
+    """The id hash raised on it, outside the loop's own handling, so the candidate's other
+    hypotheses were never asked for and it was judged on fewer than the others."""
+    from co_scientist.bench.runner import _generate_direct_for_candidate
+    from co_scientist.llm.budgets import TokenBudget
+    from co_scientist.storage.repos import sessions as sess_repo
+
+    ses = _bench_ses()
+    await sess_repo.insert(conn, ses)
+    st = _CandidateState(
+        candidate_id="cand_direct",
+        spec=BenchCandidate(label="raw", provider="claude_cli", model="opus", mode="direct"),
+    )
+    llm = _Answers(
+        _tool_answer("record_hypothesis", {"title": "half", "statement": "a \ud835 b"}),
+        _tool_answer("record_hypothesis", {"title": "whole", "statement": "a second one"}),
+    )
+    budget = TokenBudget(cfg=tmp_cfg, budget_tokens=tmp_cfg.run.budget_tokens, budget_usd=5.0)
+
+    await _generate_direct_for_candidate(tmp_cfg, tmp_cfg, conn, ses, st, 2, llm, budget)
+
+    assert len(st.hypotheses) == 2
+    assert st.n_errors == 0
+    for h in st.hypotheses:
+        h.full_text.encode("utf-8")
+        h.summary.encode("utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["the tool call", "free text"])
+async def test_a_judge_rationale_with_a_lone_surrogate_is_text_the_database_takes(
+    tmp_cfg, answer: str
+) -> None:
+    """`_insert_match` stores the rationale after the judgement is paid for, outside the
+    handling a failed judgement gets, so one lone surrogate ended the whole bench."""
+    from co_scientist.bench.runner import _judge_match
+
+    if answer == "the tool call":
+        reply = _tool_answer("record_verdict", {"winner": "1", "rationale": "half \ud835 pair"})
+    else:
+        text = SimpleNamespace(type="text", text="half \ud835 pair\nbetter idea: 1")
+        reply = SimpleNamespace(
+            raw=SimpleNamespace(content=[text], stop_reason="end_turn"), cost_usd=0.0
+        )
+
+    winner, rationale, _cost, _ms = await _judge_match(
+        _Answers(reply), tmp_cfg, _bench_ses(), _make_hyp("hyp_a"), _make_hyp("hyp_b")
+    )
+
+    assert winner in ("a", "b")
+    rationale.encode("utf-8")

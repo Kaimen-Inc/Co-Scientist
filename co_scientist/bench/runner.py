@@ -28,7 +28,7 @@ from ..models import Hypothesis, ResearchPlan, Session, Task
 from ..orchestrator.elo import update_elo
 from ..safety.quoting import quote_hypothesis
 from ..storage import db as db_mod
-from ..storage.artifacts import write_json
+from ..storage.artifacts import replace_lone_surrogates, write_json
 from ..storage.repos import hypotheses as hyp_repo
 from ..storage.repos import sessions as sess_repo
 from ..storage.repos import tasks as task_repo
@@ -572,7 +572,9 @@ async def _generate_direct_for_candidate(
         latency = int((time.monotonic() - t0) * 1000)
         st.latencies_ms.append(latency)
 
-        # Extract the record_hypothesis tool_use input.
+        # Extract the record_hypothesis tool_use input. A lone surrogate in it (a model's
+        # JSON escape for half of a UTF-16 pair) is replaced: the id hash and SQLite both
+        # refuse one, after the call was paid for, and the raise would end this candidate.
         record: dict[str, Any] | None = None
         for b in getattr(resp.raw, "content", None) or []:
             if (
@@ -581,7 +583,7 @@ async def _generate_direct_for_candidate(
             ):
                 inp = getattr(b, "input", None)
                 if isinstance(inp, dict):
-                    record = inp
+                    record = replace_lone_surrogates(inp)
                     break
         if record is None:
             stop = getattr(resp.raw, "stop_reason", None)
@@ -828,6 +830,9 @@ async def _judge_match(
 
     # Look for the record_verdict tool call. Fall back to text parsing if
     # the provider didn't honor tool_choice (some smaller models won't).
+    # The rationale is stored after every judgement is paid for, outside the handling a
+    # failed one gets, so a lone surrogate in it (see above) is replaced here: left in, it
+    # failed the insert and ended the whole bench.
     verdict_input: dict | None = None
     for b in getattr(resp.raw, "content", None) or []:
         if (
@@ -836,7 +841,7 @@ async def _judge_match(
         ):
             inp = getattr(b, "input", None)
             if isinstance(inp, dict):
-                verdict_input = inp
+                verdict_input = replace_lone_surrogates(inp)
                 break
 
     if verdict_input is not None:
@@ -849,7 +854,7 @@ async def _judge_match(
         rationale = str(verdict_input.get("rationale", ""))
     else:
         # Fallback: hunt for `better idea: 1|2` in the assistant text.
-        rationale = _extract_text(resp.raw)
+        rationale = replace_lone_surrogates(_extract_text(resp.raw))
         choice = _parse_better_idea(rationale) or 0
 
     if choice not in (1, 2):
