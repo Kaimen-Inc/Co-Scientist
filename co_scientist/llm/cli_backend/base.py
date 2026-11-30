@@ -415,25 +415,33 @@ class AgentCliProvider(ABC):
         agent: str,
         ctx: CallContext,
     ) -> dict[str, Any]:
-        """MCP server definition handed to the CLI."""
+        """MCP server definition handed to the CLI.
+
+        No `cwd`: Claude Code ignores it (measured on 2.1.332: the server starts in the
+        call's own directory, which is empty). The server is told where `co-scientist`
+        was started and goes there itself, so the `.env` and `co-scientist.toml` that the
+        rest of the run reads are the ones its tools read. `web_search` exists only when
+        a key is found.
+        """
         import sys
 
+        env = {
+            "COSCI_CAPTURE_DIR": str(capture_dir),
+            "COSCI_RECORD_TOOLS": ",".join(record_tools),
+            "COSCI_AGENT": agent,
+            "COSCI_SESSION_ID": ctx.session_id,
+            "COSCI_TASK_ID": ctx.task_id or "",
+            "COSCI_TOOL_TIMEOUT": str(self._cfg.tool_loop.tool_timeout_seconds),
+        }
+        launch_dir = _launch_dir()
+        if launch_dir:
+            env["COSCI_LAUNCH_DIR"] = launch_dir
         return {
             "mcpServers": {
                 self.server_label: {
                     "command": sys.executable,
                     "args": ["-m", "co_scientist.mcp.server"],
-                    "cwd": str(_package_root()),
-                    "env": {
-                        "COSCI_CAPTURE_DIR": str(capture_dir),
-                        "COSCI_RECORD_TOOLS": ",".join(record_tools),
-                        "COSCI_AGENT": agent,
-                        "COSCI_SESSION_ID": ctx.session_id,
-                        "COSCI_TASK_ID": ctx.task_id or "",
-                        "COSCI_TOOL_TIMEOUT": str(
-                            self._cfg.tool_loop.tool_timeout_seconds
-                        ),
-                    },
+                    "env": env,
                 }
             }
         }
@@ -535,6 +543,9 @@ def build_message(
     )
 
 
-def _package_root() -> Path:
-    """Directory containing the `co_scientist` package (the MCP server's cwd)."""
-    return Path(__file__).resolve().parents[3]
+def _launch_dir() -> str:
+    """The directory `co-scientist` was started from, or '' if it no longer exists."""
+    try:
+        return os.getcwd()
+    except OSError:
+        return ""

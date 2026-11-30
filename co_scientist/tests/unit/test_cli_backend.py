@@ -254,6 +254,10 @@ def test_mcp_config_wires_the_capture_dir_and_allowlists_only_our_tools(
     assert server["env"]["COSCI_CAPTURE_DIR"] == str(tmp_path)
     assert server["env"]["COSCI_RECORD_TOOLS"] == "record_hypothesis"
     assert server["env"]["COSCI_AGENT"] == "generation"
+    # Claude Code ignores a `cwd` here and starts the server in the call's empty directory,
+    # so the server is told where `co-scientist` was started and goes there itself.
+    assert server["env"]["COSCI_LAUNCH_DIR"] == str(Path.cwd())
+    assert "cwd" not in server
 
     allowed = inv.argv[inv.argv.index("--allowedTools") + 1].split(",")
     assert set(allowed) == {"mcp__cosci__record_hypothesis", "mcp__cosci__pubmed_search"}

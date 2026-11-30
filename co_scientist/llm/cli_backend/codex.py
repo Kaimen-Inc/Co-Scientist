@@ -140,8 +140,6 @@ def _mcp_overrides(label: str, server: dict[str, Any]) -> list[str]:
         "-c", _toml_kv(f"{prefix}.command", server["command"]),
         "-c", f'{prefix}.args={_toml_value(server["args"])}',
     ]
-    if server.get("cwd"):
-        argv += ["-c", _toml_kv(f"{prefix}.cwd", server["cwd"])]
     if server.get("env"):
         argv += ["-c", f'{prefix}.env={_toml_value(server["env"])}']
     return argv

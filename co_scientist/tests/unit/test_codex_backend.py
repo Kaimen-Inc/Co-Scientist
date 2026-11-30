@@ -57,6 +57,25 @@ def _provider(cfg: Config, budget: TokenBudget | None = None) -> CodexCliProvide
     return CodexCliProvider(cfg, db=None, budget=budget)
 
 
+def test_the_codex_mcp_server_is_told_where_the_run_started(
+    codex_cfg: Config, tmp_path: Path
+) -> None:
+    """Codex honors a `cwd` and Claude Code does not, so both servers are told through the
+    environment: the same `.env` and `co-scientist.toml` as the rest of the run."""
+    record = {"name": "record_hypothesis", "description": "r", "input_schema": {"type": "object"}}
+    spec = AgentCallSpec(
+        route=ModelRoute(agent="generation", mode="literature", model=MODEL),
+        user_blocks=[CachedBlock("go")], tools=[record],
+    )
+    ctx = CallContext(session_id="ses_x", task_id=None, agent="generation", action="Create")
+
+    inv = _provider(codex_cfg).build_invocation(spec, ctx, tmp_path)
+
+    flags = " ".join(inv.argv)
+    assert f'"COSCI_LAUNCH_DIR" = {json.dumps(str(Path.cwd()))}' in flags
+    assert "mcp_servers.cosci.cwd" not in flags
+
+
 async def test_cached_input_is_priced_once_not_twice(codex_cfg: Config) -> None:
     budget = TokenBudget(cfg=codex_cfg, budget_tokens=10**9, budget_usd=1e9)
     spec = AgentCallSpec(

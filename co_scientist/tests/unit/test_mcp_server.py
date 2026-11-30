@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import co_scientist
 from co_scientist.mcp.protocol import (
     INTERNAL_ERROR,
     METHOD_NOT_FOUND,
@@ -43,6 +46,58 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> CoScientistMcpSer
 
 def _text(result: dict[str, Any]) -> str:
     return result["content"][0]["text"]
+
+
+def _tools_listed_when_started_in(
+    tmp_path: Path, cwd: Path, extra_env: dict[str, str]
+) -> list[str]:
+    """The tool names the real server lists when a CLI starts it in `cwd`."""
+    frames = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2025-06-18", "capabilities": {}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    ]
+    capture = tmp_path / "capture"
+    capture.mkdir(exist_ok=True)
+    env = {
+        "HOME": str(tmp_path / "home"),
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": str(Path(co_scientist.__file__).resolve().parent.parent),
+        "COSCI_CAPTURE_DIR": str(capture),
+        "COSCI_RECORD_TOOLS": "record_hypothesis",
+        "COSCI_AGENT": "generation",
+        **extra_env,
+    }
+    done = subprocess.run(
+        [sys.executable, "-m", "co_scientist.mcp.server"],
+        input="".join(json.dumps(f) + "\n" for f in frames),
+        cwd=cwd, env=env, capture_output=True, text=True, timeout=120,
+    )
+    for line in done.stdout.splitlines():
+        try:
+            listed = (json.loads(line).get("result") or {}).get("tools")
+        except json.JSONDecodeError:
+            continue
+        if isinstance(listed, list):
+            return [t["name"] for t in listed]
+    raise AssertionError(f"no tools/list reply; stderr: {done.stderr[-500:]}")
+
+
+def test_the_server_runs_where_co_scientist_was_started(tmp_path: Path) -> None:
+    """Claude Code ignores the `cwd` of an MCP server and a call runs in an empty directory, so
+    a server left where it started never read the person's `.env`. `web_search` is offered only
+    when a key is found, so it was missing from every research call."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".env").write_text("TAVILY_API_KEY=dummy-not-a-secret\n", encoding="utf-8")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    told = _tools_listed_when_started_in(tmp_path, empty, {"COSCI_LAUNCH_DIR": str(project)})
+    untold = _tools_listed_when_started_in(tmp_path, empty, {})
+
+    assert "web_search" in told
+    assert "web_search" not in untold, "the key is only in the project's .env"
 
 
 # --------------------------------------------------------------------------- #

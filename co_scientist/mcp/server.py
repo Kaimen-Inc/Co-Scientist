@@ -13,6 +13,7 @@ identical across calls (and so nothing sensitive lands in a process listing):
     COSCI_SESSION_ID    session id, threaded into ToolCtx
     COSCI_TASK_ID       task id, threaded into ToolCtx
     COSCI_TOOL_TIMEOUT  per-tool timeout in seconds (default 30)
+    COSCI_LAUNCH_DIR    optional — where co-scientist was started; the server runs there
 
 Two families of tools are served:
 
@@ -411,7 +412,22 @@ def _write_json(path: Path, payload: Any) -> None:
         raise
 
 
+def _enter_launch_dir() -> None:
+    """Run where the person's `co-scientist` was started.
+
+    The CLI that launched this process may start it anywhere: Claude Code ignores the `cwd` of
+    an MCP server, and the call itself runs in an empty directory. The tools read a `.env` and
+    a `co-scientist.toml` by relative path, as the rest of the run does, and `web_search` is
+    registered only when a key is found.
+    """
+    launch_dir = os.environ.get("COSCI_LAUNCH_DIR")
+    if launch_dir:
+        with contextlib.suppress(OSError):
+            os.chdir(launch_dir)
+
+
 async def _amain() -> None:
+    _enter_launch_dir()
     server = CoScientistMcpServer()
     log(
         f"[mcp] serving records={sorted(server.record_tools)} "
