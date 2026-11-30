@@ -347,7 +347,11 @@ def test_web_status_endpoints_return_404_for_an_unknown_session(h: Harness, acti
 
 @pytest.mark.parametrize(
     ("action", "before", "after"),
-    [("pause", "running", "paused"), ("resume", "paused", "running"), ("abort", "running", "aborted")],
+    [
+        ("pause", "running", "paused"),
+        ("resume", "paused", "running"),
+        ("abort", "running", "aborted"),
+    ],
 )
 def test_web_status_endpoints_update_a_known_session(
     h: Harness, action: str, before: str, after: str
@@ -425,8 +429,9 @@ def test_malformed_implicit_config_names_that_file(h: Harness) -> None:
     assert "co-scientist.toml:" in output
 
 
-def test_load_config_names_the_malformed_file(tmp_path: Path) -> None:
-    bad = tmp_path / "bad.toml"
+def test_load_config_names_the_malformed_file(h: Harness) -> None:
+    # `h` points HOME and the cwd at empty dirs, so no real config layer is read first.
+    bad = Path("bad.toml")
     bad.write_text("[storage\n", encoding="utf-8")
 
     with pytest.raises(ConfigError, match=r"bad\.toml: "):
@@ -619,7 +624,12 @@ def test_bench_preset_help_names_every_registered_preset() -> None:
         assert re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", help_text), name
 
 
-def test_bench_candidate_help_keeps_the_mode_suffix(h: Harness) -> None:
+def test_bench_candidate_help_keeps_the_mode_suffix(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Typer renders help on its own console; keep it wide so no word is folded.
+    monkeypatch.setattr("typer.rich_utils.MAX_WIDTH", 200)
+
     result = h.invoke("bench", "--help")
 
     assert_exit(result, 0)
