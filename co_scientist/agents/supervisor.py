@@ -675,40 +675,32 @@ class Supervisor:
         if n_cancel:
             log.info("unfinished_tasks_cancelled", n=n_cancel)
 
-        # Try to run the proper final overview via metareview if the agent exists.
-        # Fall back to the stub if metareview is not yet wired in (older builds).
+        agent = MetaReviewAgent(deps)
+        # A session can be finalized more than once (resume after done or
+        # abort), so each run needs its own task. With a fixed key the second
+        # enqueue was ignored, the model call wrote a transcript for a task
+        # row that did not exist, the foreign key failed, and the paid-for
+        # overview was thrown away.
+        final_task_id = ids.task_id()
+        final_task = Task(
+            id=final_task_id, session_id=session.id,
+            created_at=datetime.now(UTC),
+            agent="metareview", action="GenerateFinalResearchOverview",
+            target_id=None, payload={}, priority=1, status="pending",
+            idempotency_key=f"{session.id}::metareview::final::{final_task_id}",
+        )
+        await task_repo.enqueue(conn, final_task)
+        await task_repo.mark_in_progress(conn, final_task.id)
         try:
-            from .metareview import MetaReviewAgent
-
-            agent = MetaReviewAgent(deps)
-            # A session can be finalized more than once (resume after done or
-            # abort), so each run needs its own task. With a fixed key the second
-            # enqueue was ignored, the model call wrote a transcript for a task
-            # row that did not exist, the foreign key failed, and the paid-for
-            # overview was thrown away.
-            final_task_id = ids.task_id()
-            final_task = Task(
-                id=final_task_id, session_id=session.id,
-                created_at=datetime.now(UTC),
-                agent="metareview", action="GenerateFinalResearchOverview",
-                target_id=None, payload={}, priority=1, status="pending",
-                idempotency_key=f"{session.id}::metareview::final::{final_task_id}",
-            )
-            await task_repo.enqueue(conn, final_task)
-            await task_repo.mark_in_progress(conn, final_task.id)
-            try:
-                result = await agent.execute(final_task)
-                overview_path = result.extra.get("overview_path")
-                if overview_path:
-                    await sess_repo.set_final_overview(conn, session.id, overview_path)
-                await task_repo.complete(conn, final_task.id)
-            except Exception as e:
-                log.exception("final_overview_failed", err=str(e))
-                await task_repo.fail(conn, final_task.id, error=str(e),
-                                      max_attempts=self.cfg.lease.max_attempts)
-                overview_path = await self._write_simple_overview(conn, session)
+            result = await agent.execute(final_task)
+            overview_path = result.extra.get("overview_path")
+            if overview_path:
                 await sess_repo.set_final_overview(conn, session.id, overview_path)
-        except ImportError:
+            await task_repo.complete(conn, final_task.id)
+        except Exception as e:
+            log.exception("final_overview_failed", err=str(e))
+            await task_repo.fail(conn, final_task.id, error=str(e),
+                                  max_attempts=self.cfg.lease.max_attempts)
             overview_path = await self._write_simple_overview(conn, session)
             await sess_repo.set_final_overview(conn, session.id, overview_path)
 

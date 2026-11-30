@@ -309,7 +309,7 @@ async def test_a_session_aborted_early_runs_its_tasks_when_resumed(
     with every task cancelled, and the resumed one has to run them."""
     monkeypatch.setattr(supervisor_mod, "_POLL_SECONDS", 0.05)
     monkeypatch.setattr(supervisor_mod, "get_provider", lambda *a, **k: MagicMock())
-    monkeypatch.setattr("co_scientist.agents.metareview.MetaReviewAgent", _FakeMetaReview)
+    monkeypatch.setattr(supervisor_mod, "MetaReviewAgent", _FakeMetaReview)
     _FakeMetaReview.runs = []
     await _session(conn)
     for i in range(3):
@@ -547,7 +547,7 @@ class _FakeMetaReview:
 def finalizer(tmp_cfg, conn, monkeypatch):
     """`finalize(stop_reason)` against the fake overview agent."""
     _FakeMetaReview.runs = []
-    monkeypatch.setattr("co_scientist.agents.metareview.MetaReviewAgent", _FakeMetaReview)
+    monkeypatch.setattr(supervisor_mod, "MetaReviewAgent", _FakeMetaReview)
     deps = AgentDeps(cfg=tmp_cfg, db=conn, llm=MagicMock(), tools=MagicMock())
 
     async def finalize(reason: StopReason) -> Session:
