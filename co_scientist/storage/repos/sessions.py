@@ -65,6 +65,10 @@ async def set_status(
     overwritten from a stale read. False then means no such session or a status
     outside `allowed_from`; a caller that must tell the two apart looks the row up.
     """
+    if isinstance(allowed_from, str):
+        # A str is a Collection[str] too, and `tuple("aborted")` is eight statuses of one
+        # letter: nothing would match, and the False would read as "not in that status".
+        raise TypeError(f"allowed_from takes a collection of statuses: pass ({allowed_from!r},)")
     sql = "UPDATE sessions SET status=?, updated_at=? WHERE id=?"
     params: list[str] = [status, _now(), session_id]
     if allowed_from is not None:

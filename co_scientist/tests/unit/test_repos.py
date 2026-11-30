@@ -85,6 +85,23 @@ async def test_mark_done_ends_a_session_but_never_undoes_an_abort(
 
 
 @pytest.mark.asyncio
+async def test_set_status_takes_a_collection_of_statuses_not_a_bare_string(conn) -> None:
+    """`tuple("aborted")` is eight one-letter statuses, so a bare string matched nothing
+    and the call returned False, as if the session were in another status or absent."""
+    s = await _make_session(conn)
+    await sess_repo.set_status(conn, s.id, "aborted")
+
+    with pytest.raises(TypeError, match="allowed_from"):
+        await sess_repo.set_status(conn, s.id, "paused", allowed_from="aborted")
+
+    assert await sess_repo.set_status(conn, s.id, "paused", allowed_from=("aborted",)) is True
+    assert await sess_repo.set_status(conn, s.id, "done", allowed_from=["running"]) is False
+    assert await sess_repo.set_status(conn, s.id, "done", allowed_from=()) is False
+    session = await sess_repo.fetch(conn, s.id)
+    assert session is not None and session.status == "paused"
+
+
+@pytest.mark.asyncio
 async def test_hypothesis_insert_or_ignore_dedupes_on_deterministic_id(conn) -> None:
     s = await _make_session(conn)
     statement = "Hypothesis: X causes Y via Z."
