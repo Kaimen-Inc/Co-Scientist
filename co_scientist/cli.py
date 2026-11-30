@@ -10,11 +10,11 @@ import asyncio
 import contextlib
 import json
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast, get_args
 
-import click
 import typer
 from rich.console import Console
 from rich.markup import escape
@@ -30,6 +30,10 @@ VERSION = "0.1.0"
 
 # Resolved once so the `eval` help and its check cannot disagree about what exists.
 _EVAL_AGENTS = agents_with_fixtures()
+
+# The values an option accepts, shared by its check and its help text.
+_FEEDBACK_KINDS = get_args(FeedbackKind)
+_REPORT_FORMATS = ("md", "json")
 
 app = typer.Typer(
     help="AI Co-Scientist — multi-agent hypothesis generation, ranking, and synthesis.",
@@ -115,6 +119,24 @@ def _no_such_session(session_id: str) -> typer.Exit:
     """Report an unknown session id; the caller raises the returned exit."""
     console.print(f"[red]No session {escape(session_id)}[/red]")
     return typer.Exit(1)
+
+
+def _one_of(*allowed: str) -> Callable[[str], str]:
+    """An option callback that accepts only `allowed`, the way `click.Choice` does.
+
+    `typer.Option(click_type=click.Choice(...))` is the short way to say this, but
+    newer typer releases dropped that argument and the CLI then fails at import.
+    A callback behaves the same on every release.
+    """
+
+    def check(value: str) -> str:
+        if value not in allowed:
+            raise typer.BadParameter(
+                f"{value!r} is not one of {', '.join(repr(a) for a in allowed)}."
+            )
+        return value
+
+    return check
 
 
 def _embeddings_row(cfg) -> str:
@@ -488,8 +510,8 @@ def feedback(
     session_id: str = typer.Argument(...),
     text: str = typer.Argument(..., help="Free-text feedback to inject."),
     kind: str = typer.Option(
-        "directive", "--kind", click_type=click.Choice(get_args(FeedbackKind)),
-        help="What the feedback is.",
+        "directive", "--kind", callback=_one_of(*_FEEDBACK_KINDS),
+        help=f"What the feedback is: {', '.join(_FEEDBACK_KINDS)}.",
     ),
     target: str | None = typer.Option(
         None, "--target", help="Hypothesis ID this feedback is about (optional)."
@@ -514,7 +536,7 @@ def feedback(
             fb = SystemFeedback(
                 id=_ids.feedback_id(), session_id=session_id,
                 created_at=datetime.now(UTC),
-                source="human", kind=cast(FeedbackKind, kind),  # click.Choice vetted it
+                source="human", kind=cast(FeedbackKind, kind),  # `_one_of` vetted it
                 target_id=target, text=text, active=True,
             )
             await fb_repo.insert(conn, fb)
@@ -537,8 +559,8 @@ def report(
     ctx: typer.Context,
     session_id: str = typer.Argument(...),
     format: str = typer.Option(
-        "md", "--format", "-f", click_type=click.Choice(["md", "json"]),
-        help="Output format.",
+        "md", "--format", "-f", callback=_one_of(*_REPORT_FORMATS),
+        help=f"Output format: {', '.join(_REPORT_FORMATS)}.",
     ),
 ) -> None:
     """Print the final research overview for a session (when available)."""

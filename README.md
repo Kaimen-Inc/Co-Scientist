@@ -43,6 +43,7 @@ This is an independent re-implementation in Python on top of pluggable LLM provi
 - [Configuration](#configuration)
 - [Bench: compare models head-to-head](#bench-compare-models-head-to-head)
 - [Repository layout](#repository-layout)
+- [Development](#development)
 
 ## Architecture
 
@@ -555,17 +556,41 @@ co_scientist/
   web/          # FastAPI + htmx + SSE UI + sanitized markdown renderer
   evals/        # per-agent + e2e + regression evals
   tests/        # unit tests + fixtures + smoke
-config/
-  default.toml
-  prompts/      # 14 Jinja2 templates (one per agent.mode), derived from
+  resources/    # ships inside the wheel:
+    default.toml
+    prompts/    # 14 Jinja2 templates (one per agent.mode), derived from
                 # the paper's supplementary prompts
 docs/
   BENCH_RESULTS.md   # every bench ever run (auto-generated)
 scripts/
   build_bench_report.py
+  smoke_installed_package.py   # checks a built wheel from a clean environment
 reference/      # gitignored; paper source materials (pseudocode, prompts, diagrams)
 data/           # gitignored; runtime artifacts (SQLite, FAISS, transcripts)
 vendor/         # gitignored; pinned clone of google-deepmind/science-skills
+```
+
+## Development
+
+Install the dev tools, then run the checks CI runs:
+
+```bash
+pip install -e ".[dev]"
+pytest co_scientist/tests/unit -q   # no network and no API keys needed
+ruff check .
+mypy co_scientist
+```
+
+The unit tests run against a checkout, where the default config and the prompt templates sit beside the code.
+They cannot tell whether those files reach an installed copy, or whether a new release of a dependency breaks the CLI at import.
+CI covers that by building the wheel, installing it into a clean environment, and running it from outside the checkout.
+To do the same locally:
+
+```bash
+pip wheel . --no-deps --wheel-dir /tmp/dist
+python -m venv /tmp/venv
+/tmp/venv/bin/pip install /tmp/dist/*.whl
+cd /tmp && /tmp/venv/bin/python <path-to-checkout>/scripts/smoke_installed_package.py
 ```
 
 ## License
