@@ -15,7 +15,7 @@ import os
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast, get_args
+from typing import NoReturn, cast, get_args
 
 import typer
 from rich.console import Console
@@ -490,10 +490,14 @@ def run(
     from .agents.supervisor import Supervisor
 
     sup = Supervisor(cfg)
-    session_id = asyncio.run(
-        sup.run_session(goal, preferences_text=prefs, n_initial=n_initial,
-                        wall_clock_seconds=wall_clock)
-    )
+    try:
+        session_id = asyncio.run(
+            sup.run_session(goal, preferences_text=prefs, n_initial=n_initial,
+                            wall_clock_seconds=wall_clock)
+        )
+    except Exception as e:
+        _run_stopped(ctx, e)
+    _exit_if_failed(cfg, session_id)
     console.print(f"[green]Done.[/green] session={session_id}")
     console.print(f"View report:  co-scientist report {session_id}")
 
@@ -508,6 +512,39 @@ async def _session_status(cfg, session_id: str) -> str | None:
     finally:
         await conn.close()
     return session.status if session else None
+
+
+def _exit_if_failed(cfg, session_id: str) -> None:
+    """A run that found nothing ends its session `failed`: say so and exit 1, not `Done.`"""
+    if asyncio.run(_session_status(cfg, session_id)) != "failed":
+        return
+    console.print(
+        f"[red]No hypotheses were produced.[/red] session={escape(session_id)} is marked failed."
+    )
+    console.print(
+        "[dim]The log lines above say why each task failed. "
+        "`co-scientist doctor` checks the backend.[/dim]"
+    )
+    raise typer.Exit(1)
+
+
+def _run_stopped(ctx: typer.Context, error: Exception) -> NoReturn:
+    """A run that raised: one line and exit 1, not a screen of traceback.
+
+    The traceback goes to the log, and `-v` prints it as well. The session, if one was
+    started, is already marked `failed`.
+    """
+    if ctx.find_root().params.get("verbose"):
+        raise error
+    log.error("run_failed", exc_info=error)
+    console.print(
+        f"[red]The run stopped:[/red] {escape(type(error).__name__)}: {escape(str(error))}"
+    )
+    console.print(
+        "[dim]The session, if one was started, is marked failed: `co-scientist list` shows it. "
+        "`co-scientist doctor` checks the backend, and -v prints the traceback.[/dim]"
+    )
+    raise typer.Exit(1) from error
 
 
 @app.command()
@@ -564,6 +601,9 @@ def resume(
             "the run in another process carries on."
         )
         return
+    except Exception as e:
+        _run_stopped(ctx, e)
+    _exit_if_failed(cfg, sid)
     console.print(f"[green]Done.[/green] session={sid}")
 
 

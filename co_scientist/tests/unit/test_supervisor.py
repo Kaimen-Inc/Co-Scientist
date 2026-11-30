@@ -344,6 +344,7 @@ async def test_a_session_resumed_out_of_budget_makes_no_paid_overview_call(
     the final overview was admitted against an empty ledger and paid for, over the limit.
     It ends as it does in a run that hits its budget: the plain overview stands in."""
     await _session(conn)
+    await _hypotheses(conn, 1)
     await _task(conn, "k1")
     await _spent(conn, "generation", 100.0)
     llms: list[_AdmittingLLM] = []
@@ -489,6 +490,7 @@ async def test_a_session_aborted_early_runs_its_tasks_when_resumed(
     monkeypatch.setattr(supervisor_mod, "MetaReviewAgent", _FakeMetaReview)
     _FakeMetaReview.runs = []
     await _session(conn)
+    await _hypotheses(conn, 1)
     for i in range(3):
         await _task(conn, f"k{i}")
     agents: dict[str, Any] = {"generation": _SlowAgent()}
@@ -823,6 +825,7 @@ async def test_a_failed_final_overview_is_dead_lettered_not_requeued(
     finished session, so the next `resume` claimed it and ran it again, as an
     ordinary task in the middle of the run."""
     await _session(conn)
+    await _hypotheses(conn, 1)
     monkeypatch.setattr(supervisor_mod, "MetaReviewAgent", _BrokenMetaReview)
 
     final = await finalizer(StopReason.ELO_STABLE)
@@ -844,6 +847,7 @@ async def test_a_failed_final_overview_does_not_replace_the_one_the_session_has(
     get a new one (its budget, a provider error) had the plain list written over the
     overview it already had, at the same path, and the text that was paid for was gone."""
     await _session(conn)
+    await _hypotheses(conn, 1)
     real = await write_text(
         tmp_cfg, SID, "final", "overview", ".md", "# The real overview\n\nA story."
     )
@@ -930,6 +934,7 @@ async def test_an_overview_interrupted_by_ctrl_c_is_not_run_again_by_the_next_re
     monkeypatch.setattr(supervisor_mod, "_POLL_SECONDS", 0.05)
     monkeypatch.setattr(supervisor_mod, "get_provider", lambda *a, **k: MagicMock())
     await _session(conn)
+    await _hypotheses(conn, 1)
     generated = await _task(conn, "generated")
     await task_repo.complete(conn, generated)
     session = await sess_repo.fetch(conn, SID)
@@ -981,11 +986,39 @@ async def test_an_abort_that_arrives_while_the_overview_is_written_is_kept(
 
 async def test_any_other_stop_ends_done(conn, finalizer) -> None:
     await _session(conn)
+    await _hypotheses(conn, 1)
 
     final = await finalizer(StopReason.ELO_STABLE)
 
     assert final.status == "done"
     assert final.final_overview == "final/overview-1.md"
+
+
+@pytest.mark.parametrize(
+    "reason", [StopReason.IDLE, StopReason.BUDGET, StopReason.WALL_CLOCK, StopReason.ELO_STABLE]
+)
+async def test_a_session_that_produced_no_hypothesis_ends_failed(
+    conn, finalizer, reason: StopReason
+) -> None:
+    """Every generation call can fail and the loop still ends, idle or on a cap. The session
+    ended `done`, and the CLI said "Done." and exited 0 for a run that found nothing."""
+    await _session(conn)
+    await _task(conn, "generation")
+
+    final = await finalizer(reason)
+
+    assert final.status == "failed"
+
+
+async def test_a_failed_session_that_then_finds_something_ends_done(conn, finalizer) -> None:
+    """`failed` is what a finalize that found nothing leaves, not a verdict on the session:
+    a resumed run that produced a hypothesis ends `done` like any other."""
+    await _session(conn)
+    assert (await finalizer(StopReason.IDLE)).status == "failed"
+
+    await _hypotheses(conn, 1)
+
+    assert (await finalizer(StopReason.IDLE)).status == "done"
 
 
 async def test_a_session_finalized_twice_keeps_the_second_overview(conn, finalizer) -> None:
