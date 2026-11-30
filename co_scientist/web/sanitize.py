@@ -1,15 +1,19 @@
 """HTML sanitizer for rendered markdown.
 
 The UI accepts model-authored prose (hypotheses, reviews, final overview),
-renders it via python-markdown, and injects the result with `| safe`. Without
-sanitization a hostile excerpt — for example a prompt-injection payload pulled
-from a PubMed abstract — could ship `<script>` or `<iframe>` straight to the
+renders it via markdown-it-py, and injects the result with `| safe`. Without
+sanitization a hostile excerpt (for example a prompt-injection payload pulled
+from a PubMed abstract) could ship `<script>` or `<iframe>` straight to the
 browser.
 
 This module renders markdown then runs the HTML through a strict tag-allowlist
 parser built on stdlib `html.parser`. It is intentionally narrow: no <img>
 (would let a hostile excerpt phone home), no <a target=_blank> (tabnabbing
 unless we also add rel=noopener), no <style>/<script>/<iframe>/<object>.
+
+The output is always balanced: a start tag the text never closes is closed at the
+end, and an end tag with nothing to close is dropped. The result is injected into
+a page, and an unclosed <table> or <a> would swallow what comes after it.
 """
 
 from __future__ import annotations
@@ -17,8 +21,13 @@ from __future__ import annotations
 import re
 from html import escape as html_escape
 from html.parser import HTMLParser
+from typing import Any
 
-import markdown as _md
+from markdown_it import MarkdownIt
+
+from ..logging import get_logger
+
+log = get_logger("web.sanitize")
 
 # Conservative allowlist. Markdown-rendered output rarely needs more than this.
 _ALLOWED_TAGS: dict[str, frozenset[str]] = {
@@ -40,7 +49,7 @@ _ALLOWED_TAGS: dict[str, frozenset[str]] = {
     "pre": frozenset(),
     "blockquote": frozenset(),
     "ul": frozenset(),
-    "ol": frozenset(),
+    "ol": frozenset({"start"}),
     "li": frozenset(),
     "table": frozenset(),
     "thead": frozenset(),
@@ -65,6 +74,13 @@ _URL_NOISE = str.maketrans("", "", "\t\r\n")
 _C0_AND_SPACE = "".join(map(chr, range(0x21)))
 _SCHEME_RE = re.compile(r"([a-z][a-z0-9+.\-]*):", re.IGNORECASE)
 
+# The only style we let through, and only as the `align` attribute it stands for.
+_TEXT_ALIGN = re.compile(r"text-align:\s*(left|right|center);?")
+
+# The number a list continues from, which markdown-it writes as `<ol start="2">` for a
+# list that resumes after a paragraph. ASCII digits only: that is all a browser reads.
+_LIST_START = re.compile(r"[0-9]{1,9}")
+
 
 def _safe_href(value: str) -> str | None:
     """Return the URL as a browser will read it if it is http(s), mailto, or has
@@ -84,32 +100,65 @@ def _safe_href(value: str) -> str | None:
     return None
 
 
-class _Sanitizer(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=False)
-        self._out: list[str] = []
-        # When we drop a tag (e.g. <script>), we also drop its contents until
-        # the matching end-tag. _drop_depth counts nesting.
-        self._drop_tag: str | None = None
-        self._drop_depth = 0
+# Elements whose content is code, not prose: it goes with the tag. Any other tag the
+# allowlist does not name loses only the tag and keeps its text, so a stray <iframe> or
+# <meta> costs the reader nothing.
+_RAW_TEXT_TAGS = frozenset({"script", "style"})
 
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if self._drop_depth and tag == self._drop_tag:
-            self._drop_depth += 1
-            return
-        if tag in ("script", "style", "iframe", "object", "embed", "form", "link", "meta"):
-            self._drop_tag = tag
-            self._drop_depth = 1
-            return
+
+class _Sanitizer(HTMLParser):
+    def __init__(self, *, raw_text: bool = True) -> None:
+        super().__init__(convert_charrefs=False)
+        # Whether <script> and <style> hold code, which goes with the tag (True), or are
+        # ordinary unknown tags that lose only the tag (False). See `sanitize_html`.
+        self._raw_text = raw_text
+        # Set by `close()`: a <script> or <style> was opened and never closed.
+        self.unterminated = False
+        self._out: list[str] = []
+        # Allowed tags written and not yet closed, innermost last, and how many of each
+        # (so an end tag with nothing to close is found in constant time).
+        self._open: list[str] = []
+        self._open_count: dict[str, int] = {}
+        # Inside <script> or <style>: everything is dropped up to its end tag.
+        self._skipping: str | None = None
+
+    def set_cdata_mode(self, elem: str, *args: Any, **kwargs: Any) -> None:
+        # The parser calls this after a start tag to read the element's content as raw
+        # text up to its end tag. Newer patch releases of Python do so for iframe, xmp,
+        # noembed, noframes, plaintext, textarea and title as well as script and style,
+        # and a stray one has no end tag: everything after it was read as text and
+        # shown, escaped, with its markup. Only script and style are raw text here, as
+        # on the older releases. The signature differs between releases, so pass on
+        # whatever came.
+        if self._raw_text and elem.lower() in _RAW_TEXT_TAGS:
+            super().set_cdata_mode(elem, *args, **kwargs)
+
+    def parse_marked_section(self, i: int, report: bool = True) -> int:
+        # `<![` followed by a keyword the parser does not know, or by nothing. Older patch
+        # releases of Python raise AssertionError for it, which made the page that rendered
+        # the text answer 500; newer ones read it as a bogus comment, up to the next `>`,
+        # and so does this. The sections they do know (CDATA, `<![if ...]>`) are left to them.
+        try:
+            return super().parse_marked_section(i, report)
+        except AssertionError:
+            return self.parse_bogus_comment(i, report)
+
+    def _write_start(self, tag: str, attrs: list[tuple[str, str | None]]) -> bool:
+        """Write `tag` if the allowlist permits it. True if an element was opened that
+        needs closing."""
         if tag not in _ALLOWED_TAGS:
-            return  # silently drop unknown tags but keep children
+            return False  # dropped; what is inside it is kept
         out_attrs: list[str] = []
         allowed_attrs = _ALLOWED_TAGS[tag]
         for k, v in attrs:
             kl = k.lower()
             if kl.startswith("on"):  # event handlers
                 continue
+            if kl == "style" and tag in ("th", "td") and (m := _TEXT_ALIGN.fullmatch(v or "")):
+                kl, v = "align", m[1]  # markdown-it writes a column's alignment as a style
             if kl not in allowed_attrs:
+                continue
+            if kl == "start" and (v is None or not _LIST_START.fullmatch(v)):
                 continue
             if kl == "href":
                 if v is None:
@@ -127,39 +176,63 @@ class _Sanitizer(HTMLParser):
         attr_str = (" " + " ".join(out_attrs)) if out_attrs else ""
         if tag in _VOID_TAGS:
             self._out.append(f"<{tag}{attr_str} />")
-        else:
-            self._out.append(f"<{tag}{attr_str}>")
+            return False
+        self._out.append(f"<{tag}{attr_str}>")
+        return True
 
-    def handle_endtag(self, tag: str) -> None:
-        if self._drop_depth:
-            if tag == self._drop_tag:
-                self._drop_depth -= 1
-                if self._drop_depth == 0:
-                    self._drop_tag = None
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._skipping:
             return
-        if tag in _ALLOWED_TAGS and tag not in _VOID_TAGS:
-            self._out.append(f"</{tag}>")
+        if self._raw_text and tag in _RAW_TEXT_TAGS:
+            self._skipping = tag
+        elif self._write_start(tag, attrs):
+            self._open.append(tag)
+            self._open_count[tag] = self._open_count.get(tag, 0) + 1
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        # e.g. <br /> or <hr />
-        self.handle_starttag(tag, attrs)
-        if tag not in _VOID_TAGS and tag in _ALLOWED_TAGS:
+        # <br /> or <hr />; on any other tag the slash makes an empty element
+        if self._skipping:
+            return
+        if self._raw_text and tag in _RAW_TEXT_TAGS:
+            self._skipping = tag
+        elif self._write_start(tag, attrs):
             self._out.append(f"</{tag}>")
 
+    def handle_endtag(self, tag: str) -> None:
+        if self._skipping:
+            if tag == self._skipping:
+                self._skipping = None
+            return
+        if not self._open_count.get(tag):
+            return  # nothing open to close (also every end tag of a void or dropped tag)
+        # Close what was left open inside it first, so the output nests.
+        while (top := self._open.pop()) != tag:
+            self._open_count[top] -= 1
+            self._out.append(f"</{top}>")
+        self._open_count[tag] -= 1
+        self._out.append(f"</{tag}>")
+
     def handle_data(self, data: str) -> None:
-        if self._drop_depth:
+        if self._skipping:
             return
         self._out.append(html_escape(data, quote=False))
 
     def handle_entityref(self, name: str) -> None:
-        if self._drop_depth:
+        if self._skipping:
             return
         self._out.append(f"&{name};")
 
     def handle_charref(self, name: str) -> None:
-        if self._drop_depth:
+        if self._skipping:
             return
         self._out.append(f"&#{name};")
+
+    def close(self) -> None:
+        super().close()
+        self.unterminated = self._skipping is not None
+        while self._open:  # whatever the text left open
+            self._out.append(f"</{self._open.pop()}>")
+        self._open_count.clear()
 
     def get_html(self) -> str:
         return "".join(self._out)
@@ -167,59 +240,64 @@ class _Sanitizer(HTMLParser):
 
 def sanitize_html(html: str) -> str:
     """Run a tag/attribute/scheme allowlist over `html`. Safe to inject as
-    `| safe` in a Jinja2 template."""
+    `| safe` in a Jinja2 template.
+
+    A <script> or <style> that nothing closes would, as in a browser, take the rest of
+    the text with it, and the reader would see none of it (a prompt-injected text could
+    use that to hide its own remainder). So the text is read once more with both as
+    ordinary unknown tags, dropped and the text around them kept. The second reading has
+    no raw-text element, so it cannot end unterminated, and no tag of either kind is
+    written by either."""
     s = _Sanitizer()
     s.feed(html)
     s.close()
+    if s.unterminated:
+        s = _Sanitizer(raw_text=False)
+        s.feed(html)
+        s.close()
     return s.get_html()
 
 
-# python-markdown has no complexity limit, and the text rendered here is
-# model-authored, so a hostile page can steer it. The UI shares one event loop
-# with the Supervisor, so input that could be expensive is shown as escaped plain
-# text instead of being parsed. Measured on python-markdown 3.10: the cost is
-# quadratic in the size of a blank-line-separated block (up to ~15 ns per
-# character squared), tens of times worse per unmatched "[" or "`", cubic in a
-# run of backticks, cubic or worse in the depth of a chain of list or quote
-# markers on one line ("- - - - a"), and roughly size x markers^2 when "_" and
-# "*" markers cannot be paired (the emphasis patterns scan to the end of the
-# block from every candidate: 1200 characters of "__\__\__\" take 1.5 s, 1600
-# take 9 s). The work estimate below mirrors that. The patterns run in C and hold
-# the GIL, so a worker thread bounds the blast radius but cannot interrupt them.
-# Real model output is far below these limits: an 8k-token answer is ~35k
-# characters, in paragraphs of ~1k, with a link every ~100.
+# Rendering time is linear in the text: the cost of a character is about the same from
+# 25,000 to 200,000 characters. The worst construct measured, a chain of "![" openers, costs
+# 10 to 25 microseconds a character depending on the machine and its load (2.4 s for 100,000
+# characters on a busy laptop), with the event loop stalled for about 20 ms at a time.
+# python-markdown, which this replaced, held the interpreter for 13 s on 2,000 backticks (the
+# loop the UI shares with the Supervisor stood still) and spent 35 s of CPU on 20,000 "[".
+# The one bound kept is on size: a longer text is shown as escaped plain text, readable but
+# not rendered, and the page does not say why.
+# 40,000 is far above anything seen: the longest of 570 outputs from local runs is 7,507
+# characters. It is not a limit the models are held to, though. The final overview is asked
+# for at 8,192 output tokens (about 35,000 characters), but an adaptive-thinking Anthropic
+# model is given more room (`_enable_thinking` raises max_tokens to as much as 21,000 to
+# pay for the thinking), and the CLI backends use the figure only to estimate cost. So a
+# longer overview is possible, and would show as source text. Raising the limit is this one
+# constant, at the per-character cost above.
 MAX_RENDER_CHARS = 40_000
-MAX_RENDER_WORK = 50_000_000          # about one second of parsing at worst
-MAX_BACKTICK_RUN = 32
-# Nine list or quote markers in a row at the start of a line (real text has ~3).
-_MARKER = r"(?:(?:[-+*]|\d{1,9}[.)])[ \t]+|>[ \t]*)"
-_MARKER_CHAIN = re.compile(rf"^[ \t]*{_MARKER}{{9}}", re.MULTILINE)
 
-# Extensions kept conservative: tables for evidence tables, fenced_code so
-# tool excerpts render readably, sane_lists so bullets don't collapse.
-_MD_EXTENSIONS = ["tables", "fenced_code", "sane_lists"]
-
-# Regex to strip the markdown library's "[TOC]" inline HTML blocks. We don't
-# enable the toc extension, but cheap belt-and-suspenders against an
-# attacker-controlled raw-HTML inline block being interpreted before we
-# sanitize.
-_RAW_HTML_BLOCK = re.compile(r"</?\s*(script|style|iframe|object|embed)[^>]*>", re.IGNORECASE)
+# Parsing recurses once per nesting level and the library stops at this depth, so the
+# stack a render needs is bounded: about 160 frames at the worst construct (nested
+# links). The preset's 20 is too low, it stops at nine list levels and drops the text
+# after them (a list level costs two). 50 allows 24 and costs little more stack.
+MAX_NESTING = 50
 
 
-def _too_costly(text: str) -> bool:
-    """True if python-markdown could take noticeable time (or stack) on `text`."""
-    if (
-        len(text) > MAX_RENDER_CHARS
-        or "`" * MAX_BACKTICK_RUN in text
-        or _MARKER_CHAIN.search(text)
-    ):
-        return True
-    work = len(text) * text.count("`")        # an unclosed code fence rescans the rest
-    for block in re.split(r"\n\s*\n", text):
-        n = len(block)
-        emphasis = block.count("_") + block.count("*")
-        work += n * (n + 30 * (block.count("[") + block.count("`"))) + emphasis * emphasis * n // 8
-    return work > MAX_RENDER_WORK
+def _renderer() -> MarkdownIt:
+    """CommonMark plus tables, which the evidence tables need.
+
+    Raw HTML stays on so a model's <br> or <sup> works; the allowlist above is what
+    makes the output safe. `html_block` is off: CommonMark starts an HTML block at a
+    line that opens a comment, `<?`, `<![CDATA[`, a declaration, `<script` or `<style`
+    and ends it only at the matching closer, so one unclosed opener swallowed the rest
+    of the document. A tag on its own line is now just an inline tag in a paragraph.
+
+    A new renderer for every call: markdown-it builds its rule tables on a renderer's
+    first use, and that is not thread-safe. A shared one could misrender or raise
+    (seen: wrong text, an IndexError in the emphasis rule) when two threads made its
+    first renders. A renderer costs about 0.25 ms to build.
+    """
+    md = MarkdownIt("commonmark", {"html": True, "maxNesting": MAX_NESTING}).enable("table")
+    return md.disable("html_block")
 
 
 def _as_plain_text(text: str) -> str:
@@ -229,21 +307,19 @@ def _as_plain_text(text: str) -> str:
 def render_markdown(text: str) -> str:
     """Render `text` as markdown, then sanitize the HTML output.
 
-    Always returns a string safe to render via `| safe` in templates. Input too
-    costly to parse, or nested deeper than the interpreter can recurse, is shown
-    as escaped plain text instead. This is CPU-bound: async callers should run it
-    in a worker thread.
+    Always returns a string safe to render via `| safe` in templates. Text longer
+    than `MAX_RENDER_CHARS` is shown as escaped plain text instead. This is
+    CPU-bound: async callers should run it in a worker thread.
     """
     if not text:
         return ""
-    if _too_costly(text):
+    if len(text) > MAX_RENDER_CHARS:
         return _as_plain_text(text)
-    # Strip the most dangerous raw-HTML blocks pre-render. The sanitizer would
-    # catch them anyway, but pre-stripping avoids weird markdown parsing
-    # interactions (e.g. <script> in a code fence vs. raw).
-    cleaned = _RAW_HTML_BLOCK.sub("", text)
     try:
-        rendered = _md.markdown(cleaned, extensions=_MD_EXTENSIONS, output_format="html")
-    except RecursionError:
+        return sanitize_html(_renderer().render(text))
+    except Exception as e:
+        # A release of Python's parser that raises on some input (3.12.8 and 3.13.3 did, on
+        # a `<![` it could not read) must not turn the page into a 500: show the text as it
+        # was written. The kind of failure is logged, never the text.
+        log.warning("markdown_render_failed", error=type(e).__name__)
         return _as_plain_text(text)
-    return sanitize_html(rendered)
