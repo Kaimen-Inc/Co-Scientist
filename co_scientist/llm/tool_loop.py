@@ -392,16 +392,26 @@ async def _dispatch(
         run_id=run_id,
     )
     args = dict(tool_use.input) if isinstance(tool_use.input, dict) else {"args": tool_use.input}
+
+    def failed(message: str) -> dict[str, Any]:
+        return {
+            "is_error": True,
+            "content": {"error": message},
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+        }
+
     try:
         result = await asyncio.wait_for(
             registry.call(tool_use.name, args, tctx), timeout=timeout_s
         )
     except TimeoutError:
-        return {
-            "is_error": True,
-            "content": {"error": f"tool {tool_use.name!r} timed out"},
-            "duration_ms": int((time.monotonic() - t0) * 1000),
-        }
+        return failed(f"tool {tool_use.name!r} timed out")
+    except Exception as e:
+        # Models pass `null` for optional parameters, and a tool that trips on
+        # it raises. That must come back as an error the model can correct, not
+        # abort a call whose earlier turns are already paid for. The MCP server
+        # does the same for the CLI backends.
+        return failed(f"tool {tool_use.name!r} failed: {e!r}")
     return {
         "is_error": bool(result.is_error),
         "content": _tool_result_content(result),
