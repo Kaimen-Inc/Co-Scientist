@@ -32,14 +32,27 @@ from ..logging import get_logger
 log = get_logger("web.guard")
 
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-# Strict on purpose: no userinfo, no path, no stray colons, an optional port.
-_HOST_RE = re.compile(r"(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::\d{1,5})?", re.IGNORECASE)
+# Strict on purpose: no userinfo, no path, no stray colons, an optional port, no
+# IPv6 zone id. A name may contain underscores, which DNS does not allow but
+# Docker and compose service names do, so `serve --host my_box` has to work.
+_HOST_RE = re.compile(
+    r"(?:\[(?P<ip6>[0-9a-f:.]+)\]|(?P<name>[a-z0-9_.-]+))(?::\d{1,5})?", re.IGNORECASE
+)
 
 
 def _hostname(header: str) -> str | None:
-    """Host part of a Host header: "Localhost:7878" -> "localhost", "[::1]:80" -> "::1"."""
+    """Host part of a Host header: "Localhost:7878" -> "localhost", "[::1]:80" -> "::1".
+
+    One trailing dot, the root of a fully qualified name, is dropped, so
+    "localhost." names the same host as "localhost". Only one is dropped:
+    "localhost.." and a bare "." match nothing.
+    """
     m = _HOST_RE.fullmatch(header)
-    return m[1].strip("[]").lower() if m else None
+    if m is None:
+        return None
+    if m["ip6"] is not None:
+        return m["ip6"].lower()
+    return m["name"].lower().removesuffix(".")
 
 
 def _is_ip(hostname: str) -> bool:
@@ -61,7 +74,8 @@ class HostAndOriginGuard:
 
     def __init__(self, app: ASGIApp, *, allowed_hosts: list[str] | tuple[str, ...] = ()) -> None:
         self.app = app
-        self.allowed = {"localhost", *(h.strip("[]").lower() for h in allowed_hosts if h)}
+        configured = (h.strip("[]").lower().removesuffix(".") for h in allowed_hosts if h)
+        self.allowed = {"localhost", *(h for h in configured if h)}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":

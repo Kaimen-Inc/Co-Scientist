@@ -228,6 +228,49 @@ def test_wildcard_bind_allows_ip_literals_but_still_not_foreign_names(tmp_cfg: C
         assert c.get("/healthz", headers={"Host": "attacker.example"}).status_code == 403
 
 
+def test_a_serve_host_with_an_underscore_is_served(tmp_cfg: Config) -> None:
+    """Docker and compose service names have underscores; `serve --host my_box` was a wall of 403s."""
+    tmp_cfg.web_ui.host = "my_box"
+    with TestClient(create_app(tmp_cfg), base_url="http://my_box:7878") as c:
+        assert c.get("/healthz").status_code == 200
+        assert c.get("/healthz", headers={"Host": "attacker.example"}).status_code == 403
+        assert c.get("/healthz", headers={"Host": "my_box.attacker.example"}).status_code == 403
+        assert c.get("/healthz", headers={"Host": "my-box"}).status_code == 403     # not a wildcard
+
+
+def test_a_serve_host_written_with_a_trailing_dot_is_served(tmp_cfg: Config) -> None:
+    tmp_cfg.web_ui.host = "my_box."
+    with TestClient(create_app(tmp_cfg), base_url="http://my_box:7878") as c:
+        assert c.get("/healthz").status_code == 200
+        assert c.get("/healthz", headers={"Host": "my_box.:7878"}).status_code == 200
+
+
+@pytest.mark.parametrize("host", ["localhost.", "localhost.:7878", "LOCALHOST.:7878"])
+def test_a_trailing_dot_names_the_same_host(client: TestClient, host: str) -> None:
+    assert client.get("/healthz", headers={"Host": host}).status_code == 200
+
+
+@pytest.mark.parametrize("host", ["localhost..", "attacker.example.", "attacker.example.:7878", "."])
+def test_a_trailing_dot_does_not_make_a_foreign_host_local(client: TestClient, host: str) -> None:
+    assert client.get("/healthz", headers={"Host": host}).status_code == 403
+
+
+def test_the_root_dot_is_not_dropped_inside_an_ip_literal(client: TestClient) -> None:
+    assert client.get("/healthz", headers={"Host": "[::1]:7878"}).status_code == 200
+    assert client.get("/healthz", headers={"Host": "[::1.]:7878"}).status_code == 403
+
+
+@pytest.mark.parametrize("configured", [".", "[]"])
+def test_a_serve_host_that_is_nothing_but_punctuation_admits_no_host(
+    tmp_cfg: Config, configured: str
+) -> None:
+    tmp_cfg.web_ui.host = configured
+    with TestClient(create_app(tmp_cfg), base_url=LOCAL_UI) as c:
+        assert c.get("/healthz").status_code == 200
+        assert c.get("/healthz", headers={"Host": "."}).status_code == 403
+        assert c.get("/healthz", headers={"Host": "[]"}).status_code == 403
+
+
 # --------------------------------------------------------------------------- #
 # server-side bounds on the new-session form
 
