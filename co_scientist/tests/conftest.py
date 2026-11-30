@@ -21,11 +21,15 @@ _ENDPOINT_ENV_VARS = ("OPENAI_BASE_URL",)
 # the real one.
 _AGENT_CLIS = ("claude", "codex")
 
-# The provider keys the `keyless` fixture clears.
-_LLM_KEY_ENV_VARS = (
-    "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY",
-    "GROQ_API_KEY", "TOGETHER_API_KEY", "MISTRAL_API_KEY", "OLLAMA_API_KEY",
+# Secrets that no LLM backend reads: the embedding and data-source keys.
+_NON_LLM_SECRETS = (
+    "VOYAGE_API_KEY", "TAVILY_API_KEY", "BRAVE_API_KEY", "NCBI_API_KEY", "OPENALEX_API_KEY",
 )
+
+# The provider keys the `keyless` fixture clears: every other secret, so a provider
+# added later is covered without touching this file (a hand-written list had
+# already lost ATLASCLOUD_API_KEY).
+_LLM_KEY_ENV_VARS = tuple(name for name in Secrets.model_fields if name not in _NON_LLM_SECRETS)
 
 
 @pytest.fixture(autouse=True)

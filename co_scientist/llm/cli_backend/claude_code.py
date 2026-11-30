@@ -80,6 +80,9 @@ class ClaudeCliProvider(AgentCliProvider):
                 "--mcp-config", json.dumps(mcp),
                 "--allowedTools", ",".join(allowed),
             ]
+        # `xhigh` needs no downgrade for a model without it, unlike the API client's
+        # `_supports_xhigh`: Claude Code runs the highest level the model supports at
+        # or below the one given (`xhigh` runs as `high` on Opus 4.6).
         effort = effort_for_thinking_tokens(spec.route.thinking_tokens)
         argv += ["--effort", effort]
 

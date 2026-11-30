@@ -307,7 +307,7 @@ Cost is estimated via `co_scientist/llm/routing.py`'s `PRICE_TABLE`; unknown mod
 | Feature                     | `anthropic` | everything else (OpenAI + all OpenAI-compatible providers) |
 | --------------------------- | ----------- | ---------------------------------------------------------- |
 | Tool / function call *(required)* | ✅    | ✅ native OpenAI; on other endpoints it must be supported or the run fails |
-| Extended reasoning          | ✅ via numeric `[thinking]` budgets | ✅ OpenAI reasoning models use `reasoning_effort`; Gemini uses optional `[llm.gemini]` semantic levels |
+| Extended reasoning          | ✅ `[thinking]` budgets: a token budget on models before 4.6, an effort tier on newer ones | ✅ OpenAI reasoning models use `reasoning_effort`; Gemini uses optional `[llm.gemini]` semantic levels |
 | Prompt-cache breakpoints    | ✅          | ❌ (stripped before sending)                               |
 | Batch API (50%-off ranking) | ❌ not wired: the client in `llm/batch.py` is Anthropic-only and never called | ❌ |
 
@@ -441,8 +441,13 @@ A relative `storage.data_dir` (default `./data`) is rooted at the repository whe
 In a pip-installed copy it is rooted at `~/.co-scientist`, so an upgrade never deletes your sessions.
 Set an absolute path, or one starting with `~`, to put the data anywhere else.
 
-A setting that no section declares, a value of the wrong type, and an unknown `[llm] provider` are errors that name the file and the key.
+A setting that no section declares, a value of the wrong type or out of range, and an unknown `[llm] provider`, `[web_search] provider` or `[embeddings] provider` are errors that name the file and the key.
 A misspelled `budjet_usd` therefore stops the run instead of leaving you on the default budget.
+So does a `budget_usd` that is `nan` or not above 0, and a `concurrency` of 0.
+
+`[run] budget_tokens` counts the output plus the input that was not served from a cache.
+`anthropic`, `claude_cli` and `codex_cli` report cache reads and writes beside the plain input, so those are left out of the count and priced into `budget_usd` instead.
+The OpenAI-compatible providers are counted by `prompt_tokens`, which includes any cached part, so there the whole prompt counts.
 
 ## Bench: compare models head-to-head
 

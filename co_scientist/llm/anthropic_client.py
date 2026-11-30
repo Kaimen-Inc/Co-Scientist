@@ -11,12 +11,12 @@ The normalized request/response types this client speaks live in `types.py`,
 shared with every other backend (OpenAI-compatible and CLI-driven alike). They
 are re-exported below because a great deal of code — and most of the test
 suite — has imported them from here since before there was anywhere else.
+`claude_version` lives in `routing.py`, with the price table that also keys on it.
 """
 
 from __future__ import annotations
 
 import os
-import re
 import time
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -33,7 +33,7 @@ from ..storage.repos import sessions as sessions_repo
 from ..storage.repos import transcripts as transcripts_repo
 from .budgets import TokenBudget
 from .retry import RetryPolicy, with_retry
-from .routing import effort_for_thinking_tokens, estimate_cost_usd
+from .routing import claude_version, effort_for_thinking_tokens, estimate_cost_usd
 from .types import (
     AgentCallSpec,
     AnthropicResponse,
@@ -92,9 +92,11 @@ class AnthropicClient:
         """Issue one messages.create with cache breakpoints, retries, accounting."""
         request = build_request(spec)
 
-        # Estimate cost upfront and admit
+        # Estimate cost upfront and admit. The worst case is what the request may
+        # spend: adaptive thinking is paid out of max_tokens, which build_request
+        # raises above the answer length the agent asked for.
         est_in = est_input_tokens or _rough_token_count(spec)
-        est_out = spec.max_output_tokens
+        est_out = request["max_tokens"]
         est_cost = estimate_cost_usd(
             model=spec.route.model, input_tokens=est_in, output_tokens=est_out
         )
@@ -204,35 +206,12 @@ class AnthropicClient:
 # take a manual thinking budget is closed (everything before 4.6); the set that
 # does not keeps growing, and an id we cannot parse is treated as a new one.
 
-_CLAUDE_ID = re.compile(
-    r"claude-(?:"
-    r"(?P<family>opus|sonnet|haiku|fable|mythos)-(?P<major>\d+)(?:[-.](?P<minor>\d{1,2})(?!\d))?"
-    r"|(?P<old_major>\d+)(?:[-.](?P<old_minor>\d{1,2})(?!\d))?-(?P<old_family>opus|sonnet|haiku)"
-    r")"
-)
-
 # A manual thinking budget must be at least this, and the answer needs room too.
 _MIN_THINKING_BUDGET = 1024
 
 # The SDK refuses non-streaming requests whose max_tokens implies more than ten
 # minutes of generation (21,333 tokens). Headroom for thinking stops short of it.
 _MAX_NONSTREAMING_TOKENS = 21_000
-
-
-def claude_version(model: str) -> tuple[str, int, int] | None:
-    """`(family, major, minor)` of a Claude model id, or None if it is not one.
-
-    A vendor prefix ("anthropic/") is ignored and a dated suffix
-    ("-20250514") is not mistaken for a minor version. Both the current
-    spelling ("claude-opus-4-7") and the old one ("claude-3-7-sonnet-...")
-    are understood.
-    """
-    m = _CLAUDE_ID.search(model.lower())
-    if m is None:
-        return None
-    if m["family"]:
-        return m["family"], int(m["major"]), int(m["minor"] or 0)
-    return m["old_family"], int(m["old_major"]), int(m["old_minor"] or 0)
 
 
 def _uses_manual_thinking(model: str) -> bool:
@@ -294,9 +273,11 @@ def build_request(spec: AgentCallSpec) -> dict[str, Any]:
         and _rejects_forced_tool_choice(model)
     ):
         # The newest models only accept `auto`. Steer from the prompt instead,
-        # which also lets thinking stay on.
+        # which also lets thinking stay on. Only the type changes, and the tool's
+        # name goes: `disable_parallel_tool_use` and any other option stay.
         system.append({"type": "text", "text": _forced_tool_instruction(tool_choice)})
-        tool_choice = {"type": "auto"}
+        tool_choice = {k: v for k, v in tool_choice.items() if k != "name"}
+        tool_choice["type"] = "auto"
 
     request: dict[str, Any] = {
         "model": model,

@@ -24,7 +24,7 @@ from co_scientist.llm.anthropic_client import AnthropicClient
 from co_scientist.llm.budgets import TokenBudget
 from co_scientist.llm.cli_backend.claude_code import ClaudeCliProvider
 from co_scientist.llm.openai_client import OpenAIClient, _adapt_response
-from co_scientist.llm.routing import ModelRoute
+from co_scientist.llm.routing import ModelRoute, estimate_cost_usd
 from co_scientist.llm.types import AgentCallSpec, CachedBlock, CallContext
 from co_scientist.models import ResearchPlan, Session
 from co_scientist.storage.repos import sessions as sess_repo
@@ -71,14 +71,14 @@ def _openai_client(cfg: Config, budget: TokenBudget, handler, db=None) -> OpenAI
     return client
 
 
-def _completion(tool_arguments) -> dict:
+def _completion(tool_arguments, usage: dict | None = None) -> dict:
     return {
         "id": "x", "object": "chat.completion", "model": "m", "created": 0,
         "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
             "role": "assistant", "content": None,
             "tool_calls": [{"id": "c1", "type": "function", "function": {
                 "name": "web_search", "arguments": tool_arguments}}]}}],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        "usage": usage or {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
     }
 
 
@@ -170,6 +170,99 @@ async def test_anthropic_client_releases_when_the_usage_cannot_be_priced(
         await client.call(_spec(), _ctx())
 
     assert _reserved(budget) == (0.0, 0)
+
+
+@pytest.mark.parametrize(
+    ("model", "thinking_tokens", "sent_max_tokens"),
+    [
+        # Adaptive thinking (4.6 and later) is paid out of max_tokens, which
+        # build_request raises above what the agent asked for.
+        ("claude-opus-4-7", 16_000, 21_000),
+        # A manual budget (before 4.6) sits inside max_tokens: nothing is added.
+        ("claude-opus-4-5", 4_000, 8_192),
+    ],
+)
+async def test_anthropic_admission_reserves_the_max_tokens_the_request_sends(
+    tmp_cfg, monkeypatch, model, thinking_tokens, sent_max_tokens
+) -> None:
+    """Admission checked `spec.max_output_tokens`, so a call whose request carried
+    more could overshoot the budget it was admitted under."""
+    tmp_cfg.secrets.ANTHROPIC_API_KEY = "fake"
+    budget = _budget(tmp_cfg)
+    admitted: list[tuple[int, float]] = []
+    real_admit = budget.admit
+
+    async def spy(agent, *, est_tokens, est_usd):
+        admitted.append((est_tokens, est_usd))
+        await real_admit(agent, est_tokens=est_tokens, est_usd=est_usd)
+
+    monkeypatch.setattr(budget, "admit", spy)
+    sent: dict[str, Any] = {}
+
+    async def create(**kwargs):
+        sent.update(kwargs)
+        return SimpleNamespace(usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+                               content=[], stop_reason="end_turn")
+
+    client = AnthropicClient(tmp_cfg, db=None, budget=budget)
+    client._client = cast(Any, SimpleNamespace(messages=SimpleNamespace(create=create)))
+    spec = AgentCallSpec(
+        route=ModelRoute(agent="metareview", mode="metareview.final", model=model,
+                         thinking_tokens=thinking_tokens),
+        user_blocks=[CachedBlock("hello")], max_output_tokens=8_192,
+    )
+
+    await client.call(spec, _ctx(), est_input_tokens=100)
+
+    assert sent["max_tokens"] == sent_max_tokens
+    assert admitted == [(
+        100 + sent_max_tokens,
+        estimate_cost_usd(model=model, input_tokens=100, output_tokens=sent_max_tokens),
+    )]
+
+
+async def test_the_anthropic_token_budget_leaves_the_cache_out(tmp_cfg) -> None:
+    """`[run] budget_tokens` counts uncached input plus output. The API reports cache
+    reads and writes beside `input_tokens`, and `budget_usd` prices them instead."""
+    tmp_cfg.secrets.ANTHROPIC_API_KEY = "fake"
+    budget = _budget(tmp_cfg)
+
+    async def create(**kwargs):
+        return SimpleNamespace(
+            usage=SimpleNamespace(
+                input_tokens=10, output_tokens=5,
+                cache_read_input_tokens=1_000, cache_creation_input_tokens=2_000,
+            ),
+            content=[], stop_reason="end_turn",
+        )
+
+    client = AnthropicClient(tmp_cfg, db=None, budget=budget)
+    client._client = cast(Any, SimpleNamespace(messages=SimpleNamespace(create=create)))
+
+    await client.call(_spec(), _ctx())
+
+    snapshot = budget.snapshot()["_global"]
+    assert snapshot["used_tokens"] == 15
+    assert snapshot["used_usd"] == pytest.approx(estimate_cost_usd(
+        model="anthropic/claude-opus-4-7", input_tokens=10, output_tokens=5,
+        cache_read=1_000, cache_write=2_000,
+    ))
+
+
+async def test_an_openai_compatible_token_budget_counts_the_whole_prompt(tmp_cfg) -> None:
+    """Those APIs report cached tokens inside `prompt_tokens`, so unlike the three
+    backends above, the cached part counts against `budget_tokens` here."""
+    budget = _budget(tmp_cfg)
+    usage = {
+        "prompt_tokens": 1_000, "completion_tokens": 5, "total_tokens": 1_005,
+        "prompt_tokens_details": {"cached_tokens": 900},
+    }
+    client = _openai_client(tmp_cfg, budget, lambda request: http.Response(
+        200, json=_completion(json.dumps({"q": "x"}), usage)))
+
+    await client.call(_spec(), _ctx())
+
+    assert budget.snapshot()["_global"]["used_tokens"] == 1_005
 
 
 async def test_cli_provider_releases_when_the_outcome_cannot_be_priced(

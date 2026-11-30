@@ -19,7 +19,8 @@ from co_scientist.vectors.embedder import describe_embedder
 
 def _cfg(provider: str, *, voyage: str = "", openai: str = "") -> Config:
     cfg = Config()
-    cfg.embeddings.provider = provider
+    # Assigning skips validation, so the tests can name a provider that does not exist.
+    cfg.embeddings.provider = provider  # type: ignore[assignment]
     cfg.secrets.VOYAGE_API_KEY = voyage
     cfg.secrets.OPENAI_API_KEY = openai
     return cfg

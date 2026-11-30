@@ -465,6 +465,25 @@ async def test_call_roundtrip_records_a_transcript_and_returns_the_record(
     assert rows[0]["model"] == "opus"
 
 
+async def test_the_token_budget_counts_uncached_input_plus_output_only(
+    provider: ClaudeCliProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`claude` reports cache reads and writes beside `input_tokens`; `budget_usd` prices
+    them, but they do not use up `[run] budget_tokens`."""
+    _behave(
+        monkeypatch,
+        text="ok",
+        usage={
+            "input_tokens": 12, "output_tokens": 7,
+            "cache_creation_input_tokens": 19_000, "cache_read_input_tokens": 24_000,
+        },
+    )
+
+    await provider.call(_spec(), _ctx())
+
+    assert provider._budget.snapshot()["_global"]["used_tokens"] == 12 + 7
+
+
 async def test_failed_call_releases_its_budget_reservation(
     provider: ClaudeCliProvider, monkeypatch: pytest.MonkeyPatch
 ) -> None:

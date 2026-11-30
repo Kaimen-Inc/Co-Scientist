@@ -24,10 +24,12 @@ reads their captured tool use rather than driving turns.
 Provider-specific features:
 - cache_control: honored only on Anthropic. Stripped before sending elsewhere;
   advisory under the CLI backends, whose harness manages its own cache.
-- thinking / extended reasoning: Anthropic uses numeric `[thinking]` budgets;
-  OpenAI reasoning models get `reasoning_effort`; the named Gemini provider
-  accepts optional semantic levels under `[llm.gemini]`; the CLI backends map
-  the budget onto `--effort` tiers.
+- thinking / extended reasoning: the `[thinking]` budgets are token counts.
+  Anthropic models older than 4.6 take one as `budget_tokens`; newer ones get
+  adaptive thinking at the effort tier the budget maps to, and `max_tokens` is
+  raised to make room. OpenAI reasoning models get `reasoning_effort`; the named
+  Gemini provider accepts optional semantic levels under `[llm.gemini]`; the CLI
+  backends map the budget onto `--effort` tiers.
 - provider-owned tool-call fields: retained as opaque metadata by the
   OpenAI-compatible adapter; only provider-documented request fields are
   replayed (currently Gemini's thought-signature envelope).
@@ -320,7 +322,7 @@ def _check_cli_backend(cfg, name: str) -> BackendStatus:
     else:
         authenticated = _claude_signed_in()
         detail = (
-            "signed in with a Claude subscription"
+            "Claude Code login found (account type not checked; a Console login bills per token)"
             if authenticated
             else "not signed in — run `claude` once and complete the login."
         )
@@ -389,13 +391,16 @@ def check_models(cfg) -> list[str]:
 
 
 def _claude_signed_in() -> bool:
-    """Detect a Claude Code subscription session without spending quota.
+    """Detect a Claude Code login without spending quota.
 
     Claude Code has no `login status` subcommand, and where it keeps the OAuth
     token is platform-dependent: the macOS keychain, or a credentials file
     elsewhere. `~/.claude.json` carries an `oauthAccount` record on every
     platform once login completes, so that is the portable signal; the file
     check covers installs that store credentials on disk.
+
+    A login is all this verifies. It does not look at the kind of account, so a
+    Console login, which bills per token, passes like a subscription one.
     """
     import json
     from pathlib import Path
