@@ -137,13 +137,15 @@ class Supervisor:
                 session_id = session.id
                 lock = self._lock(session.id)
                 bind(session_id=session.id)
+                # What the run starts: `_enqueue_initial_tasks` cuts the rest at `max_ideas`.
+                started = min(n_initial, self.cfg.run.max_ideas)
                 log.info(
                     "session_started",
                     goal=goal[:120], session_id=session.id,
-                    budget_usd=session.budget_usd, n_initial=n_initial,
+                    budget_usd=session.budget_usd, n_initial=started,
                 )
                 await self._emit(conn, session.id, "session_started", {
-                    "goal": goal[:200], "n_initial": n_initial,
+                    "goal": goal[:200], "n_initial": started,
                     "budget_usd": session.budget_usd,
                 })
                 budget = TokenBudget(

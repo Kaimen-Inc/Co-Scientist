@@ -34,6 +34,7 @@ from co_scientist.models.session import SessionStatus
 from co_scientist.orchestrator.termination import StabilityTracker, StopReason
 from co_scientist.storage import db as db_mod
 from co_scientist.storage.artifacts import write_text
+from co_scientist.storage.repos import events as events_repo
 from co_scientist.storage.repos import feedback as fb_repo
 from co_scientist.storage.repos import hypotheses as hyp_repo
 from co_scientist.storage.repos import sessions as sess_repo
@@ -586,6 +587,18 @@ async def test_the_initial_tasks_are_cut_to_max_ideas(tmp_cfg, conn) -> None:
 
     assert await task_repo.count_by_status(conn, SID) == {"pending": 2}
     assert [e["requested"] for e in logs if e["event"] == "initial_tasks_capped"] == [5]
+
+
+async def test_the_session_started_event_names_the_ideas_that_will_start(
+    tmp_cfg, conn, monkeypatch
+) -> None:
+    """`--n 100` against `max_ideas = 60` starts 60: the event the dashboard shows says so."""
+    tmp_cfg.run.max_ideas = 2
+
+    sid, _ = await _start_with_preferences(tmp_cfg, monkeypatch, None)   # asks for 3
+
+    started = [e for e in await events_repo.recent(conn, sid) if e["event"] == "session_started"]
+    assert [e["payload"]["n_initial"] for e in started] == [2]
 
 
 async def test_as_many_initial_tasks_as_max_ideas_are_not_cut(tmp_cfg, conn) -> None:
