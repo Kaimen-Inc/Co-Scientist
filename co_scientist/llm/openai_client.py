@@ -54,6 +54,11 @@ from .budgets import TokenBudget
 from .retry import RetryPolicy, with_retry
 from .routing import estimate_cost_usd
 
+# Providers that may legitimately need no API key: a local Ollama, or whatever
+# server the user pointed `openai_compatible` at. Every other OpenAI-compatible
+# provider is a hosted API.
+_KEYLESS_PROVIDERS = frozenset({"ollama", "openai_compatible"})
+
 _CANONICAL_TOOL_CALL_FIELDS = frozenset({"id", "type", "function"})
 _NO_TOOL_CALL_REPLAY_FIELDS: frozenset[str] = frozenset()
 
@@ -188,8 +193,10 @@ class OpenAIClient:
                 or ""
             )
         # Local OpenAI-compat servers (Ollama, vLLM, LM Studio) often don't
-        # need a real key but the SDK rejects an empty string.
-        if not api_key and self._compat_mode:
+        # need a real key but the SDK rejects an empty string. A hosted preset
+        # gets no placeholder: it must fail here, with the message below, not
+        # as a 401 on its first call.
+        if not api_key and self._provider_name in _KEYLESS_PROVIDERS:
             api_key = "compat-no-key"
         if not api_key:
             raise RuntimeError(

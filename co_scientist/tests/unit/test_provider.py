@@ -239,6 +239,55 @@ def test_ollama_works_without_any_key() -> None:
     assert kwargs["api_key"]  # placeholder, non-empty
 
 
+_LLM_KEY_ENV_VARS = (
+    "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY",
+    "GROQ_API_KEY", "TOGETHER_API_KEY", "MISTRAL_API_KEY", "OLLAMA_API_KEY",
+)
+
+
+def _keyless_cfg(monkeypatch: pytest.MonkeyPatch, provider: str) -> Config:
+    """A config for `provider` in which no LLM key resolves from anywhere."""
+    cfg = Config()
+    cfg.llm.provider = provider
+    for name in _LLM_KEY_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+        setattr(cfg.secrets, name, "")
+    return cfg
+
+
+@pytest.mark.parametrize(
+    ("provider", "env_var"),
+    [
+        ("openrouter", "OPENROUTER_API_KEY"),
+        ("gemini", "GEMINI_API_KEY"),
+        ("google", "GEMINI_API_KEY"),
+        ("groq", "GROQ_API_KEY"),
+        ("together", "TOGETHER_API_KEY"),
+        ("mistral", "MISTRAL_API_KEY"),
+    ],
+)
+def test_hosted_preset_without_a_key_fails_at_construction(
+    monkeypatch: pytest.MonkeyPatch, provider: str, env_var: str
+) -> None:
+    """A placeholder key only moves the failure to the first call, as a 401."""
+    cfg = _keyless_cfg(monkeypatch, provider)
+    with (
+        patch("openai.AsyncOpenAI") as mock_sdk,
+        pytest.raises(RuntimeError, match=rf"no API key set \({env_var}\)"),
+    ):
+        get_provider(cfg, db=MagicMock(), budget=MagicMock())
+    mock_sdk.assert_not_called()
+
+
+def test_openai_compatible_works_without_any_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """It points at whatever server the user chose, which may need no key."""
+    cfg = _keyless_cfg(monkeypatch, "openai_compatible")
+    cfg.llm.openai.base_url = "http://localhost:8000/v1"
+    with patch("openai.AsyncOpenAI") as mock_sdk:
+        get_provider(cfg, db=MagicMock(), budget=MagicMock())
+    assert mock_sdk.call_args.kwargs["api_key"]  # placeholder, non-empty
+
+
 # ----------------------------- request translation ----------------------------- #
 
 
