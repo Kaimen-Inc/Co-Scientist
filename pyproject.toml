@@ -99,7 +99,10 @@ asyncio_default_fixture_loop_scope = "function"
 testpaths = ["co_scientist/tests"]
 
 [tool.mypy]
-python_version = "3.11"
+# Not 3.11, which `requires-python` allows: numpy's type stubs use 3.12 syntax
+# (`type X = ...`), which mypy refuses to parse when asked to check as 3.11.
+# The 3.11 job in the CI test matrix is what covers that Python.
+python_version = "3.12"
 strict = false
 warn_unused_ignores = true
 

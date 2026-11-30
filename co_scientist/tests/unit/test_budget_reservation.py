@@ -14,7 +14,6 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 
-import httpx
 import openai
 import pytest
 
@@ -28,6 +27,9 @@ from co_scientist.llm.routing import ModelRoute
 from co_scientist.llm.types import AgentCallSpec, CachedBlock, CallContext
 from co_scientist.models import ResearchPlan, Session
 from co_scientist.storage.repos import sessions as sess_repo
+from co_scientist.tests.fakes.sdk_http import sdk_http
+
+http = sdk_http(openai)  # the HTTP library the installed openai SDK is built on
 
 TOOLS = [{"name": "web_search", "description": "", "input_schema": {"type": "object"}}]
 
@@ -63,7 +65,7 @@ def _openai_client(cfg: Config, budget: TokenBudget, handler, db=None) -> OpenAI
     )
     client._client = openai.AsyncOpenAI(
         api_key="x", base_url="http://test/v1", max_retries=0,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        http_client=http.AsyncClient(transport=http.MockTransport(handler)),
     )
     return client
 
@@ -82,7 +84,7 @@ def _completion(tool_arguments) -> dict:
 async def test_a_200_that_is_not_a_chat_completion_fails_clearly_and_releases(tmp_cfg) -> None:
     """A login page or a wrong base_url answers 200 with HTML."""
     budget = _budget(tmp_cfg)
-    client = _openai_client(tmp_cfg, budget, lambda request: httpx.Response(
+    client = _openai_client(tmp_cfg, budget, lambda request: http.Response(
         200, headers={"content-type": "text/html"}, text="<html>login required</html>"))
 
     with pytest.raises(ValueError, match="not a chat completion"):
@@ -95,7 +97,7 @@ async def test_a_failure_reading_the_response_releases_the_reservation(
     tmp_cfg, monkeypatch
 ) -> None:
     budget = _budget(tmp_cfg)
-    client = _openai_client(tmp_cfg, budget, lambda request: httpx.Response(
+    client = _openai_client(tmp_cfg, budget, lambda request: http.Response(
         200, json=_completion("{}")))
 
     def broken(raw, model):
@@ -132,7 +134,7 @@ async def test_a_successful_call_still_settles_to_the_real_usage(tmp_cfg, conn) 
         budget_tokens=1000, budget_usd=1.0,
     ))
     budget = _budget(tmp_cfg)
-    client = _openai_client(tmp_cfg, budget, lambda request: httpx.Response(
+    client = _openai_client(tmp_cfg, budget, lambda request: http.Response(
         200, json=_completion(json.dumps({"q": "x"}))), db=conn)
 
     response = await client.call(_spec(), _ctx())

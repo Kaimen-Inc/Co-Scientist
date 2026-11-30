@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-import httpx
+import anthropic
 import pytest
 from anthropic import AsyncAnthropic
 
@@ -22,6 +22,7 @@ from co_scientist.llm.anthropic_client import (
     claude_version,
 )
 from co_scientist.llm.routing import ModelRoute, effort_for_thinking_tokens
+from co_scientist.tests.fakes.sdk_http import sdk_http
 
 RECORD = {"name": "record_hypothesis", "description": "d", "input_schema": {"type": "object"}}
 
@@ -275,10 +276,11 @@ async def test_the_sdk_puts_adaptive_thinking_and_effort_on_the_wire() -> None:
     """The kwargs must survive `messages.create`: an older or stricter SDK would
     raise on an unknown argument, and the API wants `output_config` top-level."""
     seen: dict[str, Any] = {}
+    http = sdk_http(anthropic)
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: Any) -> Any:
         seen["body"] = json.loads(request.content)
-        return httpx.Response(
+        return http.Response(
             200,
             json={
                 "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-4-7",
@@ -289,7 +291,7 @@ async def test_the_sdk_puts_adaptive_thinking_and_effort_on_the_wire() -> None:
 
     client = AsyncAnthropic(
         api_key="test-key",
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        http_client=http.AsyncClient(transport=http.MockTransport(handler)),
     )
     spec = _spec("claude-opus-4-7", thinking=8000, tool_choice={"type": "auto"}, max_out=4096)
 

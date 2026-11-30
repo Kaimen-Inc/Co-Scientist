@@ -14,9 +14,8 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
-import click
 import pytest
 from fastapi.testclient import TestClient
 from typer.main import get_command
@@ -628,9 +627,10 @@ def test_report_json_format_carries_the_overview_verbatim(h: Harness) -> None:
 
 
 def _bench_option_help(name: str) -> str:
-    bench = cast(click.Group, get_command(cli_mod.app)).commands["bench"]
-    option = next(p for p in bench.params if isinstance(p, click.Option) and p.name == name)
-    return option.help or ""
+    # Duck-typed: recent typer builds its own command classes, not click's.
+    bench = cast(Any, get_command(cli_mod.app)).commands["bench"]
+    option = next(p for p in bench.params if p.name == name)
+    return str(option.help or "")
 
 
 def test_bench_preset_help_names_every_registered_preset() -> None:
