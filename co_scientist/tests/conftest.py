@@ -16,8 +16,10 @@ _ENDPOINT_ENV_VARS = ("OPENAI_BASE_URL",)
 
 
 @pytest.fixture(autouse=True)
-def _hermetic_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the developer's keys and `.env` out of every test.
+def _hermetic_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Keep the developer's keys, `.env` and config files out of every test.
 
     The code resolves keys from `cfg.secrets` and then from `os.environ`, and
     `Secrets()` also reads `./.env`. Left alone, a contributor who has
@@ -30,6 +32,11 @@ def _hermetic_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in (*Secrets.model_fields, *_ENDPOINT_ENV_VARS):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setitem(Secrets.model_config, "env_file", None)
+    # `load_config()` layers `~/.co-scientist/config.toml` and `./co-scientist.toml`
+    # over the defaults. Run from a checkout whose root holds a local override,
+    # any test that loads the config would see that developer's models and budget.
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
 
 
 @pytest_asyncio.fixture
