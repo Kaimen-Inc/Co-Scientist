@@ -1,6 +1,7 @@
 """Durable task queue repository.
 
-Uses SQLite RETURNING (3.35+) for atomic claim. Lease TTL is set by the caller.
+Claiming is one UPDATE with a sub-select, so two workers can never take the same
+task. Lease TTL is set by the caller.
 """
 
 from __future__ import annotations
@@ -54,22 +55,34 @@ async def enqueue(conn: aiosqlite.Connection, task: Task) -> bool:
 async def claim_one(
     conn: aiosqlite.Connection, session_id: str, worker_id: str, lease_seconds: int
 ) -> Task | None:
-    """Atomically claim the highest-priority pending task for a session."""
+    """Atomically claim the highest-priority pending task for a session.
+
+    Not `UPDATE ... RETURNING`: that statement stays open until its cursor is
+    closed, and a commit from any coroutine sharing the connection in that
+    window raises "cannot commit transaction - SQL statements in progress".
+    """
     expires_at = _epoch_ms() + lease_seconds * 1000
     started_at = _now()
-    async with conn.execute(
+    cur = await conn.execute(
         """UPDATE tasks
               SET status='leased', lease_owner=?, lease_expires_at=?, started_at=?
             WHERE id = (
                 SELECT id FROM tasks
                  WHERE session_id=? AND status='pending'
                  ORDER BY priority ASC, created_at ASC
-                 LIMIT 1)
-        RETURNING *""",
+                 LIMIT 1)""",
         (worker_id, expires_at, started_at, session_id),
-    ) as cur:
-        row = await cur.fetchone()
+    )
+    claimed = cur.rowcount > 0
     await conn.commit()
+    if not claimed:
+        return None
+    async with conn.execute(
+        """SELECT * FROM tasks
+            WHERE session_id=? AND status='leased' AND lease_owner=? AND started_at=?""",
+        (session_id, worker_id, started_at),
+    ) as found:
+        row = await found.fetchone()
     return _row_to_task(row) if row else None
 
 

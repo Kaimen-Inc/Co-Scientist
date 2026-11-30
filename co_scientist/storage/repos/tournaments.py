@@ -49,6 +49,12 @@ async def apply_elo_update(
 ) -> bool:
     """Apply an Elo update atomically and idempotently.
 
+    The ratings change by the match's delta, not to its "after" values. A
+    debate takes seconds and several matches run at once, so two matches that
+    share a hypothesis both read it before either finished. Writing absolute
+    values let the second overwrite the first and ratings stopped being
+    zero-sum; adding each delta keeps every match's effect.
+
     Returns True if the update was newly applied; False if the journal already
     has this match_id (re-run; we skip).
     """
@@ -65,15 +71,15 @@ async def apply_elo_update(
         )
         await conn.execute(
             """UPDATE hypotheses
-                  SET elo=?, matches_played=matches_played+1
+                  SET elo=COALESCE(elo, ?) + ?, matches_played=matches_played+1
                 WHERE id=?""",
-            (elo_a_after, hyp_a),
+            (elo_a_before, elo_a_after - elo_a_before, hyp_a),
         )
         await conn.execute(
             """UPDATE hypotheses
-                  SET elo=?, matches_played=matches_played+1
+                  SET elo=COALESCE(elo, ?) + ?, matches_played=matches_played+1
                 WHERE id=?""",
-            (elo_b_after, hyp_b),
+            (elo_b_before, elo_b_after - elo_b_before, hyp_b),
         )
         # also reflect the after-Elo back into tournament_matches row if it exists
         await conn.execute(

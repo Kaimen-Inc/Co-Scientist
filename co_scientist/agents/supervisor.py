@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import json
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -300,54 +301,61 @@ class Supervisor:
         session: Session,
         tracker: StabilityTracker,
     ) -> StopReason | None:
-        agents = self._build_agents(deps)
         sem = asyncio.Semaphore(self.cfg.run.concurrency)
         inflight: set[asyncio.Task] = set()
         worker_seq = 0
         last_decide_at = 0.0
         last_snapshot_match_count = -1
 
-        async def _execute(t: Task) -> None:
-            bind(session_id=session.id, task_id=t.id, agent=t.agent)
-            async with sem:
-                await task_repo.mark_in_progress(conn, t.id)
-                await self._emit(conn, session.id, "task_started",
-                                 {"task_id": t.id, "agent": t.agent, "action": t.action,
-                                  "target": t.target_id})
-                agent = agents.get(t.agent)
-                if agent is None:
-                    await task_repo.fail(conn, t.id, error=f"no agent: {t.agent}",
-                                          max_attempts=self.cfg.lease.max_attempts)
-                    return
-                try:
-                    result = await agent.execute(t)
-                except Exception as e:
-                    await task_repo.fail(conn, t.id, error=str(e),
-                                          max_attempts=self.cfg.lease.max_attempts)
-                    log.exception("task_failed", err=str(e), task_id=t.id, action=t.action)
-                    await self._emit(conn, session.id, "task_failed",
-                                     {"task_id": t.id, "err": str(e)[:300]})
-                    return
+        async def _execute(task_conn: aiosqlite.Connection, t: Task) -> None:
+            await task_repo.mark_in_progress(task_conn, t.id)
+            await self._emit(task_conn, session.id, "task_started",
+                             {"task_id": t.id, "agent": t.agent, "action": t.action,
+                              "target": t.target_id})
+            agent = self._build_agents(replace(deps, db=task_conn)).get(t.agent)
+            if agent is None:
+                await task_repo.fail(task_conn, t.id, error=f"no agent: {t.agent}",
+                                      max_attempts=self.cfg.lease.max_attempts)
+                return
+            try:
+                result = await agent.execute(t)
+            except Exception as e:
+                await task_repo.fail(task_conn, t.id, error=str(e),
+                                      max_attempts=self.cfg.lease.max_attempts)
+                log.exception("task_failed", err=str(e), task_id=t.id, action=t.action)
+                await self._emit(task_conn, session.id, "task_failed",
+                                 {"task_id": t.id, "err": str(e)[:300]})
+                return
 
-                await self._apply_follow_ups(conn, session, t, result)
-                await task_repo.complete(conn, t.id)
-                await self._emit(conn, session.id, "task_completed",
-                                 {"task_id": t.id, "kind": result.kind,
-                                  "follow_hypothesis_ids": result.hypothesis_ids[:5]})
+            await self._apply_follow_ups(task_conn, session, t, result)
+            await task_repo.complete(task_conn, t.id)
+            await self._emit(task_conn, session.id, "task_completed",
+                             {"task_id": t.id, "kind": result.kind,
+                              "follow_hypothesis_ids": result.hypothesis_ids[:5]})
 
         async def _run_task(t: Task) -> None:
-            try:
-                await _execute(t)
-            except Exception as e:
-                # The bookkeeping around the agent failed (a busy database, say).
-                # Left alone this ends the asyncio task, strands the row as
-                # `in_progress`, and nobody ever sees the error.
-                log.exception("task_bookkeeping_failed", err=str(e), task_id=t.id)
-                with contextlib.suppress(Exception):
-                    await task_repo.fail(
-                        conn, t.id, error=f"bookkeeping failed: {e}",
-                        max_attempts=self.cfg.lease.max_attempts,
-                    )
+            bind(session_id=session.id, task_id=t.id, agent=t.agent)
+            async with sem:
+                # One connection per running task. Transactions on a connection
+                # shared by concurrent tasks interleave: one task's commit lands
+                # inside another's multi-statement write, and BEGIN IMMEDIATE
+                # fails with "cannot start a transaction within a transaction".
+                # Separate connections queue on SQLite's write lock instead.
+                task_conn = await db_mod.connect(self.cfg)
+                try:
+                    await _execute(task_conn, t)
+                except Exception as e:
+                    # The bookkeeping around the agent failed (a busy database,
+                    # say). Left alone this ends the asyncio task, strands the
+                    # row as `in_progress`, and nobody ever sees the error.
+                    log.exception("task_bookkeeping_failed", err=str(e), task_id=t.id)
+                    with contextlib.suppress(Exception):
+                        await task_repo.fail(
+                            task_conn, t.id, error=f"bookkeeping failed: {e}",
+                            max_attempts=self.cfg.lease.max_attempts,
+                        )
+                finally:
+                    await task_conn.close()
 
         try:
             while True:

@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from co_scientist import ids
+from co_scientist.agents.base import AgentDeps
 from co_scientist.agents.supervisor import Supervisor
 from co_scientist.models import (
     Hypothesis,
@@ -225,7 +226,8 @@ async def test_a_bookkeeping_failure_does_not_strand_the_task(
     monkeypatch.setattr(Supervisor, "_apply_follow_ups", broken_follow_ups)
 
     tracker = StabilityTracker(k=5, n=3, eps=0.0, min_ideas=1, min_matches=1)
-    reason = await sup._main_loop(conn, MagicMock(), session, tracker)
+    deps = AgentDeps(cfg=tmp_cfg, db=conn, llm=MagicMock(), tools=MagicMock())
+    reason = await sup._main_loop(conn, deps, session, tracker)
 
     assert reason == StopReason.IDLE
     async with conn.execute("SELECT status, attempts FROM tasks") as cur:
