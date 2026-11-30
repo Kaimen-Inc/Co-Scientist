@@ -53,18 +53,19 @@ class _Stdout:
     `sys.stdout` was temporary, as under click's `CliRunner`, which closes its
     stream afterwards, kept writing to a dead file, and every later log call
     raised from inside whatever it was logging about. A real run gets the same
-    when the reader of its stdout pipe exits.
+    when the reader of its stdout pipe exits, or when it was started with no
+    stdout at all (`cmd >&-`), where `sys.stdout` is None.
     A line that cannot be written is dropped instead: nothing depends on it.
     """
 
     def write(self, text: str) -> int:
         try:
             return sys.stdout.write(text)
-        except (OSError, ValueError):  # broken pipe, closed file
+        except (AttributeError, OSError, ValueError):  # no stdout, broken pipe, closed file
             return 0
 
     def flush(self) -> None:
-        with contextlib.suppress(OSError, ValueError):
+        with contextlib.suppress(AttributeError, OSError, ValueError):
             sys.stdout.flush()
 
 

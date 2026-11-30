@@ -256,12 +256,13 @@ async def test_cross_tournament_runs_n_matches_per_pair(conn) -> None:
         return winner, "mock rationale", 0.0001, 50
 
     with patch("co_scientist.bench.runner._judge_match", side_effect=fake_judge):
-        n = await _run_cross_tournament(
+        result = await _run_cross_tournament(
             conn, "bnc_t", ses, states,
             judge_llm=MagicMock(), judge_cfg=cfg, matches_per_pair=2,
         )
 
-    assert n == 6
+    assert result.n_matches == 6
+    assert result.n_failures == 0
     # Each candidate played 2 (vs each other candidate) * 2 = 4 matches
     for st in states:
         assert st.wins + st.losses == 4
@@ -309,12 +310,13 @@ async def test_cross_tournament_handles_empty_candidate(conn) -> None:
     await conn.commit()
 
     with patch("co_scientist.bench.runner._judge_match", new=AsyncMock(return_value=("a", "ok", 0.0, 10))):
-        n = await _run_cross_tournament(
+        result = await _run_cross_tournament(
             conn, "bnc_t2", ses, [good, bad],
             judge_llm=MagicMock(), judge_cfg=cfg, matches_per_pair=2,
         )
     # No matches possible because `bad` has no hypotheses.
-    assert n == 0
+    assert result.n_matches == 0
+    assert result.n_failures == 0
 
 
 # ----------------------------- run_bench: end-to-end ----------------------------- #
@@ -398,7 +400,7 @@ def _iteration(task) -> int:
     return int(task.idempotency_key.rsplit("::", 1)[1])
 
 
-async def _run_bench(cfg, execute, *, n_hyps: int = 2, llm=None):
+async def _run_bench(cfg, execute, *, n_hyps: int = 2, llm=None, judge=None):
     """run_bench over two candidates, with only generation and the judge stubbed."""
     from co_scientist.bench import run_bench
 
@@ -407,7 +409,7 @@ async def _run_bench(cfg, execute, *, n_hyps: int = 2, llm=None):
 
     with (
         patch("co_scientist.bench.runner.GenerationAgent.execute", new=execute),
-        patch("co_scientist.bench.runner._judge_match", side_effect=fake_judge),
+        patch("co_scientist.bench.runner._judge_match", side_effect=judge or fake_judge),
         patch("co_scientist.bench.runner.get_provider", return_value=llm or MagicMock()),
     ):
         return await run_bench(
@@ -502,6 +504,255 @@ async def test_direct_mode_failures_are_recorded_too(tmp_cfg, conn) -> None:
     assert await _scalars(conn, "SELECT status FROM bench_runs") == ["failed"]
 
 
+# ----------------------------- run_bench: judge failures ----------------------------- #
+#
+# `_run_cross_tournament` has to survive one bad judge call, but a failure that is
+# only logged leaves a judge that failed every call looking like a tournament that
+# was never played: a table of untouched Elo ratings, a bench marked `done`, exit 0.
+
+
+@pytest.mark.asyncio
+async def test_bench_where_the_judge_fails_every_match_is_recorded_as_failed(
+    tmp_cfg, conn
+) -> None:
+    async def always_401(judge_llm, judge_cfg, ses, a, b):
+        raise RuntimeError("401 Unauthorized: invalid judge key")
+
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis, judge=always_401)
+
+    assert outcome.matches_played == 0
+    assert outcome.match_failures == 2                      # one pair, two matches
+    assert outcome.last_match_error is not None
+    assert "401 Unauthorized" in outcome.last_match_error
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["failed"]
+    [(_, status)] = await _bench_session(conn, outcome.bench_id)
+    assert status == "failed"
+    # The evidence is in the artifact too, next to the candidates' own errors.
+    from co_scientist.storage.artifacts import read_json
+
+    summary = await read_json(tmp_cfg, outcome.artifact_path)
+    assert summary["n_match_failures"] == 2
+    assert "401 Unauthorized" in summary["match_error"]
+
+
+@pytest.mark.asyncio
+async def test_bench_where_the_judge_fails_some_matches_records_them_but_is_done(
+    tmp_cfg, conn
+) -> None:
+    calls = 0
+
+    async def first_call_fails(judge_llm, judge_cfg, ses, a, b):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("429 rate limited")
+        return "a", "fake", 0.0, 5
+
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis, judge=first_call_fails)
+
+    assert outcome.matches_played == 1
+    assert outcome.match_failures == 1
+    assert outcome.last_match_error is not None
+    assert "429 rate limited" in outcome.last_match_error
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["done"]
+
+
+@pytest.mark.asyncio
+async def test_judge_error_text_is_bounded(tmp_cfg) -> None:
+    from co_scientist.bench.runner import _ERROR_MAX_CHARS
+
+    async def failing(judge_llm, judge_cfg, ses, a, b):
+        raise RuntimeError("x" * 10_000)
+
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis, judge=failing)
+
+    assert outcome.last_match_error is not None
+    assert len(outcome.last_match_error) == _ERROR_MAX_CHARS
+
+
+@pytest.mark.asyncio
+async def test_bench_that_never_reaches_the_tournament_is_not_failed_for_want_of_a_judge(
+    tmp_cfg, conn
+) -> None:
+    """One productive candidate means no pair to judge, so the judge was never asked."""
+
+    async def only_opus_answers(self, task):
+        if self.deps.cfg.models.generation == "sonnet":
+            raise RuntimeError("sonnet is down")
+        return await _insert_hypothesis(self, task)
+
+    outcome = await _run_bench(tmp_cfg, only_opus_answers)
+
+    assert outcome.matches_played == 0
+    assert outcome.match_failures == 0
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["done"]
+
+
+# ----------------------------- run_bench: invalid verdicts ----------------------------- #
+#
+# A judge that answers without naming a winner (no `record_verdict` call, or a
+# `winner` that is neither "1" nor "2") gives a match that is stored but moves no
+# Elo. A judge that did only that compared nothing, exactly as one that raised on
+# every call did: a table of untouched ratings must not be a `done` bench.
+
+
+async def _no_winner(judge_llm, judge_cfg, ses, a, b):
+    return None, "I cannot decide between these.", 0.0, 5
+
+
+@pytest.mark.asyncio
+async def test_bench_where_the_judge_names_no_winner_on_any_match_is_recorded_as_failed(
+    tmp_cfg, conn
+) -> None:
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis, judge=_no_winner)
+
+    assert outcome.invalid_verdicts == 2                    # one pair, two matches
+    assert outcome.match_failures == 0
+    assert outcome.compared_nothing
+    assert [row["mean_elo"] for row in outcome.candidates] == [1200.0, 1200.0]
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["failed"]
+    [(_, status)] = await _bench_session(conn, outcome.bench_id)
+    assert status == "failed"
+    # The evidence is in the artifact too, next to the judge's failed calls.
+    from co_scientist.storage.artifacts import read_json
+
+    summary = await read_json(tmp_cfg, outcome.artifact_path)
+    assert summary["n_invalid_verdicts"] == 2
+    assert summary["n_match_failures"] == 0
+
+
+@pytest.mark.asyncio
+async def test_bench_with_some_invalid_verdicts_records_them_but_is_done(tmp_cfg, conn) -> None:
+    calls = 0
+
+    async def first_names_no_winner(judge_llm, judge_cfg, ses, a, b):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return await _no_winner(judge_llm, judge_cfg, ses, a, b)
+        return "a", "fake", 0.0, 5
+
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis, judge=first_names_no_winner)
+
+    assert outcome.invalid_verdicts == 1
+    assert not outcome.compared_nothing                     # one valid verdict is a comparison
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["done"]
+    [(_, status)] = await _bench_session(conn, outcome.bench_id)
+    assert status == "done"
+
+
+@pytest.mark.asyncio
+async def test_matches_played_still_counts_every_match_the_judge_answered(
+    tmp_cfg, conn
+) -> None:
+    """Valid or not, it is the number of rows in `bench_matches`, which the report script
+    and the stored artifacts have always counted, so invalid verdicts are a subset of it."""
+    calls = 0
+
+    async def first_names_no_winner(judge_llm, judge_cfg, ses, a, b):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return await _no_winner(judge_llm, judge_cfg, ses, a, b)
+        return "a", "fake", 0.0, 5
+
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis, judge=first_names_no_winner)
+
+    assert outcome.matches_played == 2
+    assert await _scalars(conn, "SELECT COUNT(*) FROM bench_matches") == [2]
+    assert await _scalars(conn, "SELECT COUNT(*) FROM bench_matches WHERE winner IS NULL") == [1]
+    from co_scientist.storage.artifacts import read_json
+
+    assert (await read_json(tmp_cfg, outcome.artifact_path))["n_matches"] == 2
+
+
+@pytest.mark.asyncio
+async def test_bench_where_every_call_raised_or_named_no_winner_is_recorded_as_failed(
+    tmp_cfg, conn
+) -> None:
+    calls = 0
+
+    async def raises_then_names_no_winner(judge_llm, judge_cfg, ses, a, b):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("503 overloaded")
+        return await _no_winner(judge_llm, judge_cfg, ses, a, b)
+
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis, judge=raises_then_names_no_winner)
+
+    assert (outcome.match_failures, outcome.invalid_verdicts) == (1, 1)
+    assert outcome.compared_nothing
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["failed"]
+
+
+@pytest.mark.parametrize(
+    ("played", "invalid", "failed", "compared_nothing"),
+    [
+        (0, 0, 0, False),   # the judge was never asked: fewer than two candidates had anything
+        (4, 0, 0, False),
+        (0, 0, 2, True),    # every call raised
+        (2, 2, 0, True),    # every answer named no winner
+        (2, 2, 1, True),    # a mix of the two, and nothing valid
+        (3, 2, 0, False),   # one valid verdict is a comparison
+        (3, 2, 5, False),
+    ],
+)
+def test_a_bench_compared_nothing_when_the_judge_was_asked_and_gave_no_valid_verdict(
+    played: int, invalid: int, failed: int, compared_nothing: bool
+) -> None:
+    from co_scientist.bench import BenchOutcome
+
+    outcome = BenchOutcome(
+        bench_id="bnc", candidates=[], matches_played=played, total_cost_usd=0.0,
+        artifact_path="x", match_failures=failed, invalid_verdicts=invalid,
+    )
+
+    assert outcome.compared_nothing is compared_nothing
+
+
+@pytest.mark.asyncio
+async def test_cross_tournament_counts_an_invalid_verdict_and_moves_no_elo(conn) -> None:
+    cfg = Config()
+    plan = ResearchPlan(objective="g", preferences=[])
+    ses = Session(
+        id="ses_inv", created_at=datetime.now(UTC), updated_at=datetime.now(UTC),
+        status="running", research_goal="g", research_plan=plan,
+        config_snapshot={}, budget_tokens=10_000, budget_usd=1.0,
+    )
+    states = []
+    await conn.execute(
+        """INSERT INTO bench_runs(id, created_at, updated_at, status, research_goal,
+                                  judge_provider, judge_model, config_snapshot)
+           VALUES ('bnc_inv', ?, ?, 'running', 'g', 'mock', 'mock', '{}')""",
+        (datetime.now(UTC).isoformat(), datetime.now(UTC).isoformat()),
+    )
+    for lbl in ["A", "B"]:
+        st = _CandidateState(candidate_id=f"bcd_inv_{lbl}",
+                             spec=BenchCandidate(lbl, "openrouter", f"model-{lbl}"))
+        h = _make_hyp(f"hyp_inv_{lbl}")
+        st.hypotheses = [h]
+        st.elos = {h.id: 1200.0}
+        st.matches_played = {h.id: 0}
+        states.append(st)
+        await conn.execute(
+            "INSERT INTO bench_candidates(id, bench_id, label, provider, model) VALUES (?, 'bnc_inv', ?, 'p', 'm')",
+            (st.candidate_id, lbl),
+        )
+    await conn.commit()
+
+    with patch("co_scientist.bench.runner._judge_match", side_effect=_no_winner):
+        result = await _run_cross_tournament(
+            conn, "bnc_inv", ses, states,
+            judge_llm=MagicMock(), judge_cfg=cfg, matches_per_pair=3,
+        )
+
+    assert (result.n_matches, result.n_invalid, result.n_failures) == (3, 3, 0)
+    for st in states:
+        assert st.elos == {f"hyp_inv_{st.spec.label}": 1200.0}
+        assert st.wins + st.losses == 0
+
+
 # ----------------------------- run_bench: the private session ----------------------------- #
 #
 # The Generation agent needs a real session row and task rows (transcripts have
@@ -566,6 +817,45 @@ async def test_crashed_bench_leaves_its_session_failed(tmp_cfg, conn) -> None:
 
 
 @pytest.mark.asyncio
+async def test_cancelled_bench_leaves_nothing_that_looks_live(tmp_cfg, conn) -> None:
+    """Ctrl-C reaches run_bench as CancelledError, which is not an Exception.
+
+    The handler for failures never ran, so the bench row and its private session
+    stayed `running` with their tasks unfinished: `co-scientist list` showed a
+    live run forever and `resume` would have picked it up.
+    """
+    import asyncio
+
+    async def interrupted(self, task):
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_bench(tmp_cfg, interrupted)
+
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["aborted"]
+    assert await _scalars(conn, "SELECT status FROM sessions") == ["aborted"]
+    runnable = "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'leased', 'in_progress')"
+    assert await _scalars(conn, runnable) == [0]
+
+
+@pytest.mark.asyncio
+async def test_bench_cancelled_during_the_tournament_is_aborted_too(tmp_cfg, conn) -> None:
+    import asyncio
+
+    with (
+        patch(
+            "co_scientist.bench.runner._run_cross_tournament",
+            side_effect=asyncio.CancelledError,
+        ),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await _run_bench(tmp_cfg, _insert_hypothesis)
+
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["aborted"]
+    assert await _scalars(conn, "SELECT status FROM sessions") == ["aborted"]
+
+
+@pytest.mark.asyncio
 async def test_crash_before_the_session_exists_surfaces_as_itself(tmp_cfg, conn) -> None:
     with (
         patch(
@@ -594,11 +884,40 @@ async def test_list_shows_no_running_session_after_a_bench(tmp_cfg, cli) -> None
 
 
 @pytest.mark.asyncio
+async def test_web_index_lists_a_finished_bench_session(tmp_cfg, conn) -> None:
+    """The README says so: a bench is not hidden from the session list."""
+    import asyncio
+
+    from fastapi.testclient import TestClient
+
+    from co_scientist.tests.fakes.net import LOCAL_UI
+    from co_scientist.web.app import create_app
+
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis)
+    [(session_id, _)] = await _bench_session(conn, outcome.bench_id)
+
+    def fetch_index() -> str:
+        # The app runs its own event loop, so it needs a thread of its own here.
+        with TestClient(create_app(tmp_cfg), base_url=LOCAL_UI) as client:
+            response = client.get("/")
+        assert response.status_code == 200
+        return response.text
+
+    page = await asyncio.to_thread(fetch_index)
+
+    assert session_id[-12:] in page
+    assert "status-done" in page
+
+
+@pytest.mark.asyncio
 async def test_a_healthy_bench_reports_no_errors(tmp_cfg, conn) -> None:
     outcome = await _run_bench(tmp_cfg, _insert_hypothesis)
 
     for row in outcome.candidates:
         assert row["error"] is None
         assert row["n_errors"] == 0
+    assert outcome.match_failures == 0
+    assert outcome.invalid_verdicts == 0
+    assert outcome.last_match_error is None
     assert await _scalars(conn, "SELECT status FROM bench_runs") == ["done"]
     assert await _scalars(conn, "SELECT error FROM bench_candidates") == [None, None]

@@ -25,10 +25,11 @@ from co_scientist import cli as cli_mod
 from co_scientist.bench import PRESETS, BenchOutcome
 from co_scientist.config import Config, ConfigError, StorageCfg, load_config
 from co_scientist.llm.provider import BackendStatus
-from co_scientist.models import ResearchPlan, Session
+from co_scientist.models import Hypothesis, ResearchPlan, Session
 from co_scientist.models.session import SessionStatus
 from co_scientist.storage import db as db_mod
 from co_scientist.storage.repos import feedback as fb_repo
+from co_scientist.storage.repos import hypotheses as hyp_repo
 from co_scientist.storage.repos import sessions as sess_repo
 from co_scientist.storage.session_lock import SessionLock
 from co_scientist.tests.fakes.net import LOCAL_UI
@@ -103,6 +104,31 @@ class Harness:
         session = self.query(lambda conn: sess_repo.fetch(conn, session_id))
         assert session is not None, f"no session {session_id}"
         return session.status
+
+    def add_hypothesis(self, session_id: str, hypothesis_id: str) -> str:
+        hyp = Hypothesis(
+            id=hypothesis_id, session_id=session_id, created_at=datetime.now(UTC),
+            created_by="generation", strategy="literature", title="t", summary="s",
+            full_text="f", artifact_path=f"artifacts/{session_id}/hypotheses/{hypothesis_id}.json",
+            state="draft",
+        )
+        self.query(lambda conn: hyp_repo.insert(conn, hyp))
+        return hypothesis_id
+
+    def hypothesis_state(self, hypothesis_id: str) -> str:
+        hyp = self.query(lambda conn: hyp_repo.fetch(conn, hypothesis_id))
+        assert hyp is not None, f"no hypothesis {hypothesis_id}"
+        return hyp.state
+
+    def feedback_for(self, session_id: str) -> list:
+        # Targeted feedback is only returned when asked for by target, so list all of it.
+        async def _all(conn):
+            async with conn.execute(
+                "SELECT kind, target_id FROM system_feedback WHERE session_id=?", (session_id,)
+            ) as cur:
+                return [tuple(r) for r in await cur.fetchall()]
+
+        return self.query(_all)
 
 
 @pytest.fixture
@@ -226,6 +252,47 @@ def test_backend_problem_text_is_shown_verbatim(
     assert detail in result.output
 
 
+def test_init_shows_its_paths_verbatim_and_whole(
+    h: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The paths were interpolated as markup, and a long one was cut with an ellipsis."""
+    data_dir = tmp_path / "data[gene]" / "array[/old]" / ("nested" * 6)
+    h.overlay.write_text(f'[storage]\ndata_dir = "{data_dir}"\n', encoding="utf-8")
+    monkeypatch.setattr(cli_mod.console, "_width", 60)
+
+    result = h.invoke("init")
+
+    assert_exit(result, 0)
+    # Folded across lines, so compare with the whitespace taken out.
+    squashed = "".join(result.output.split())
+    assert str(data_dir) in squashed
+    assert str(data_dir / "co_scientist.db") in squashed
+
+
+def test_init_shows_the_cli_binary_and_skills_path_verbatim(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "co_scientist.llm.provider.check_backend",
+        lambda cfg: BackendStatus(
+            backend="claude_cli", binary="/opt/[x]/claude", binary_path=None, version=None,
+            authenticated=True, detail="ok",
+        ),
+    )
+    skills = h.cfg.data_dir.parent / "skills[gene]"
+    h.overlay.write_text(
+        h.overlay.read_text(encoding="utf-8")
+        + f'[science_skills]\npath = "{skills}"\n',
+        encoding="utf-8",
+    )
+
+    result = h.invoke("init")
+
+    assert_exit(result, 0)
+    assert "claude_cli (/opt/[x]/claude)" in flat(result.output)
+    assert f"{skills}" in "".join(result.output.split())
+
+
 def test_doctor_shows_cli_probe_output_verbatim(
     h: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -244,6 +311,48 @@ def test_doctor_shows_cli_probe_output_verbatim(
     assert_exit(result, 1)
     for text in ("/opt/[x]/claude", "1.0 [beta]", stderr):
         assert text in result.output
+
+
+@pytest.mark.parametrize("model", ["anthropic/opus[/x]", "anthropic/opus[gene]"])
+def test_doctor_shows_the_model_name_verbatim(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    """`[/x]` raised MarkupError out of the models row, and `[gene]` was dropped from it."""
+    h.overlay.write_text(
+        h.overlay.read_text(encoding="utf-8") + f'[models]\ngeneration = "{model}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "co_scientist.llm.provider.check_backend",
+        lambda cfg: BackendStatus(
+            backend="openrouter", binary="", binary_path=None, version=None,
+            authenticated=True, detail="key found",
+        ),
+    )
+
+    result = h.invoke("doctor")
+
+    assert_exit(result, 0)
+    assert f"{model} (+" in result.output
+
+
+def test_doctor_shows_the_mcp_tool_names_verbatim(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "co_scientist.llm.provider.check_backend",
+        lambda cfg: BackendStatus(
+            backend="claude_cli", binary="claude", binary_path="/usr/bin/claude",
+            version="1.0", authenticated=True, detail="signed in",
+        ),
+    )
+    tools = "record_hypothesis, record_[/x], [gene]_tool"
+    monkeypatch.setattr(cli_mod, "_check_mcp", lambda: (True, tools))
+
+    result = h.invoke("doctor")
+
+    assert_exit(result, 0)
+    assert tools in result.output
 
 
 def bench_outcome(candidates, **row_overrides) -> BenchOutcome:
@@ -339,6 +448,80 @@ def test_feedback_is_recorded_for_a_known_session(h: Harness) -> None:
     assert_exit(result, 0)
     recorded = h.query(lambda conn: fb_repo.active_for_session(conn, sid))
     assert [f.text for f in recorded] == ["focus on metabolic pathways"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"), [("pin", "pinned"), ("rejection", "rejected")]
+)
+def test_feedback_pin_and_rejection_change_the_target_in_that_session(
+    h: Harness, kind: str, expected: str
+) -> None:
+    sid = h.add_session("ses_a")
+    hid = h.add_hypothesis(sid, "hyp_a")
+
+    result = h.invoke("feedback", sid, "this one", "--kind", kind, "--target", hid)
+
+    assert_exit(result, 0)
+    assert h.hypothesis_state(hid) == expected
+    assert h.feedback_for(sid) == [(kind, hid)]
+
+
+@pytest.mark.parametrize("kind", ["pin", "rejection"])
+def test_feedback_refuses_to_change_a_hypothesis_of_another_session(
+    h: Harness, kind: str
+) -> None:
+    """`set_state` is not scoped to a session, so this used to pin or reject someone else's."""
+    mine = h.add_session("ses_mine")
+    other = h.add_session("ses_other")
+    theirs = h.add_hypothesis(other, "hyp_theirs")
+
+    result = h.invoke("feedback", mine, "no", "--kind", kind, "--target", theirs)
+
+    assert_exit(result, 2)
+    assert "No hypothesis hyp_theirs in session ses_mine" in flat(result.output)
+    assert h.hypothesis_state(theirs) == "draft"
+    assert h.feedback_for(mine) == []
+
+
+def test_feedback_refuses_a_target_that_does_not_exist(h: Harness) -> None:
+    """Any kind: a dangling target would be stored and never found again."""
+    sid = h.add_session()
+
+    result = h.invoke("feedback", sid, "about hyp_[x]", "--target", "hyp_[x]")
+
+    assert_exit(result, 2)
+    assert "No hypothesis hyp_[x] in session ses_seed" in flat(result.output)
+    assert h.feedback_for(sid) == []
+
+
+@pytest.mark.parametrize("kind", ["pin", "rejection"])
+def test_feedback_pin_and_rejection_need_a_target(h: Harness, kind: str) -> None:
+    """Without one the feedback was recorded and nothing was pinned or rejected."""
+    sid = h.add_session()
+
+    result = h.invoke("feedback", sid, "this one", "--kind", kind)
+
+    assert_exit(result, 2)
+    assert f"--kind {kind} needs --target" in flat(result.output)
+    assert h.feedback_for(sid) == []
+
+
+def test_feedback_that_is_about_no_hypothesis_needs_no_target(h: Harness) -> None:
+    sid = h.add_session()
+
+    result = h.invoke("feedback", sid, "prefer oral drugs", "--kind", "preference")
+
+    assert_exit(result, 0)
+    assert h.feedback_for(sid) == [("preference", None)]
+
+
+def test_feedback_reports_an_unknown_session_before_an_unknown_target(h: Harness) -> None:
+    h.init_db()
+
+    result = h.invoke("feedback", "ses_nope", "x", "--target", "hyp_nope")
+
+    assert_exit(result, 1)
+    assert "No session ses_nope" in result.output
 
 
 @pytest.mark.asyncio
@@ -509,6 +692,146 @@ class FakeSupervisor:
             return resume_session_id
         finally:
             await conn.close()
+
+
+# --------------------------------------------------------------------------- #
+# Numeric options: a value that cannot mean anything is refused, and a zero that
+# can is honoured instead of being read as "not given".
+
+
+def _spy_on_the_supervisor(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Replace the Supervisor with one that records how `run` set it up."""
+    calls: list[dict[str, Any]] = []
+
+    class Spy:
+        def __init__(self, cfg: Config) -> None:
+            self.cfg = cfg
+
+        async def run_session(self, goal: str, **kwargs: Any) -> str:
+            calls.append({
+                "concurrency": self.cfg.run.concurrency,
+                "budget_usd": self.cfg.run.budget_usd,
+                **kwargs,
+            })
+            return "ses_spy"
+
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", Spy)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--n", "0"), ("--n", "-1"),
+        ("--concurrency", "0"), ("--concurrency", "-2"),
+        ("--wall-clock", "0"), ("--wall-clock", "-5"),
+        ("--budget-usd", "0"), ("--budget-usd", "-1"),
+        # nan never compares greater than anything, so a nan cap would never trip.
+        ("--budget-usd", "nan"), ("--budget-usd", "inf"),
+    ],
+)
+def test_run_refuses_a_number_that_cannot_be_right(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, option: str, value: str
+) -> None:
+    calls = _spy_on_the_supervisor(monkeypatch)
+
+    result = h.invoke("run", "a goal", option, value)
+
+    assert_exit(result, 2)
+    assert option in flat(result.output)
+    assert calls == []
+
+
+def test_run_passes_its_numeric_options_on(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _spy_on_the_supervisor(monkeypatch)
+
+    result = h.invoke(
+        "run", "a goal", "--n", "5", "--wall-clock", "60", "--budget-usd", "1.5",
+        "--concurrency", "2",
+    )
+
+    assert_exit(result, 0)
+    assert calls == [
+        {"concurrency": 2, "budget_usd": 1.5, "preferences_text": None,
+         "n_initial": 5, "wall_clock_seconds": 60}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--n", "0"), ("--n", "-1"),
+        ("--matches", "-1"),
+        ("--budget-per-candidate", "0"), ("--budget-per-candidate", "nan"),
+        ("--judge-budget", "-1"), ("--judge-budget", "inf"),
+    ],
+)
+@pytest.mark.usefixtures("backends_ready")
+def test_bench_refuses_a_number_that_cannot_be_right(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, option: str, value: str
+) -> None:
+    ran: list[object] = []
+
+    async def fake_run_bench(cfg, **kwargs):
+        ran.append(kwargs)
+
+    monkeypatch.setattr("co_scientist.bench.run_bench", fake_run_bench)
+
+    result = h.invoke(
+        "bench", "G", "-c", "a=claude_cli:x", "-c", "b=claude_cli:y", option, value
+    )
+
+    assert_exit(result, 2)
+    assert option in flat(result.output)
+    assert ran == []
+
+
+def _spy_on_uvicorn(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    served: dict[str, Any] = {}
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: served.update(app=app, **kwargs))
+    return served
+
+
+def test_serve_port_zero_is_a_port_not_a_missing_option(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`port or default` read 0 (the OS picks a free port) as unset and served on 7878."""
+    served = _spy_on_uvicorn(monkeypatch)
+
+    result = h.invoke("serve", "--port", "0")
+
+    assert_exit(result, 0)
+    assert served["port"] == 0
+    assert served["host"] == h.cfg.web_ui.host
+
+
+def test_serve_without_options_uses_the_configured_host_and_port(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = _spy_on_uvicorn(monkeypatch)
+
+    result = h.invoke("serve")
+
+    assert_exit(result, 0)
+    assert (served["host"], served["port"]) == (h.cfg.web_ui.host, h.cfg.web_ui.port)
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [("--port", "-1"), ("--port", "65536"), ("--host", ""), ("--host", "   ")],
+)
+def test_serve_refuses_a_port_or_host_that_cannot_be_bound(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, option: str, value: str
+) -> None:
+    """An empty host is not "unset": handed to the server it would bind every interface."""
+    served = _spy_on_uvicorn(monkeypatch)
+
+    result = h.invoke("serve", option, value)
+
+    assert_exit(result, 2)
+    assert option in flat(result.output)
+    assert served == {}
 
 
 def test_run_applies_migrations_before_the_supervisor_starts(

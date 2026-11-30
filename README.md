@@ -208,7 +208,10 @@ by whichever family you pick, so switching usually means revisiting it.
 
 Every agent talks to one provider per session. `openrouter` is the default because one key reaches every vendor's catalog, which is also the only way to give different agents different vendors in a single session. Any of the providers below works; pick whichever you have a key for.
 
-Config is **deep-merged** over [`co_scientist/resources/default.toml`](co_scientist/resources/default.toml), whose `[models]` defaults are OpenRouter ids (`anthropic/claude-opus-4-7` and friends). So if you switch `provider` away from `openrouter`, override **every** key in `[models]` — any key you leave out keeps its OpenRouter default and will be sent to your new provider, which will reject it. `co-scientist doctor` and every `run` warn about ids that look like they belong to another provider, so you find out in preflight rather than at the first model call. Fill in model ids your chosen provider exposes (see the provider table below for examples per vendor):
+Config is **deep-merged** over [`co_scientist/resources/default.toml`](co_scientist/resources/default.toml), whose `[models]` defaults are OpenRouter ids (`anthropic/claude-opus-4-7` and friends).
+So if you switch `provider` away from `openrouter`, override **every** key in `[models]`: any key you leave out keeps its OpenRouter default and will be sent to your new provider, which will reject it.
+`co-scientist doctor` and every `run` warn about ids that look like they belong to another provider, so you find out in preflight rather than at the first model call.
+Fill in model ids your chosen provider exposes (see the provider table below for examples per vendor):
 
 ```toml
 [llm]
@@ -247,7 +250,9 @@ Providers are listed alphabetically. `openrouter` is the default, but nothing el
 | `openrouter` *(default)* | openrouter.ai — 200+ models from every major vendor  | `OPENROUTER_API_KEY`    | `openai/gpt-5`, `google/gemini-2.5-pro`, `anthropic/claude-3.5-sonnet`, `meta-llama/llama-3.3-70b-instruct` |
 | `together`            | api.together.xyz                                        | `TOGETHER_API_KEY`      | `meta-llama/Llama-3.3-70B-Instruct-Turbo`                 |
 
-> Key precedence: for every OpenAI-compatible preset (`atlas`, `openrouter`, `gemini`, `groq`, `together`, `mistral`, `ollama`), `OPENAI_API_KEY` is used **first** if it's set, and the provider-specific var above is only the fallback. So if you have a stray `OPENAI_API_KEY` in your environment it will be sent to the preset's endpoint (and rejected) — unset it, or set only the provider's own key, when using a preset.
+> Key precedence: for every OpenAI-compatible preset (`atlas`, `openrouter`, `gemini`, `groq`, `together`, `mistral`, `ollama`), `OPENAI_API_KEY` is used **first** if it's set, and the provider-specific var above is only the fallback.
+> So if you have a stray `OPENAI_API_KEY` in your environment it will be sent to the preset's endpoint (and rejected).
+> Unset it, or set only the provider's own key, when using a preset.
 
 #### Gemini thinking and tool calls
 
@@ -408,7 +413,7 @@ that server and lands in your transcripts.
   `"model is not supported when using Codex with a ChatGPT account"`. Check
   with `co-scientist doctor` before a long run.
 - **`codex_cli` runs on a ChatGPT login only.**
-  `co-scientist doctor` reports a Codex signed in with an API key, an access token, or Amazon Bedrock credentials as not signed in, and `start` and `resume` refuse to run.
+  `co-scientist doctor` reports a Codex signed in with an API key, an access token, or Amazon Bedrock credentials as not signed in, and `run`, `resume`, `bench` and `eval` (unless `--offline`) refuse to run on it.
   Those bill per token, which this backend must never do.
   Run `codex login` and sign in with ChatGPT.
 
@@ -555,7 +560,9 @@ The auto-generated [`docs/BENCH_RESULTS.md`](docs/BENCH_RESULTS.md) (rebuild wit
 - **Generation runs in parallel** per candidate under a deep-copied Config (`cfg.llm.provider`, `cfg.models.*`, budget shares flattened onto generation; `[thinking]` budgets are kept as configured and each backend decides what to do with them).
 - **Round-robin pairings**: every pair plays `--matches` head-to-heads (one random hypothesis from each side per match).
 - **Structured verdict** via a forced `record_verdict` function call — no fragile `better idea: <N>` text parsing across providers.
-- Bench runs are **isolated from regular sessions** — they don't write to `tournament_matches` or affect any session's leaderboard.
+- Bench runs do not write to `tournament_matches` or affect any session's leaderboard.
+  They are not fully isolated from regular sessions, though: each bench leaves one private session row, marked `done` (`failed` if it produced nothing, `aborted` if it was interrupted).
+  That row is visible in `co-scientist list` and the web index.
 
 ## Repository layout
 
@@ -587,7 +594,7 @@ scripts/
   smoke_installed_package.py   # checks a built wheel from a clean environment
 reference/      # gitignored; paper source materials (pseudocode, prompts, diagrams)
 data/           # gitignored; runtime artifacts (SQLite, FAISS, transcripts)
-vendor/         # gitignored; pinned clone of google-deepmind/science-skills
+vendor/         # gitignored; a clone of google-deepmind/science-skills (not pinned or checked)
 ```
 
 ## Development

@@ -22,9 +22,10 @@ Generation agent and the LLM clients write have foreign keys into `sessions` and
 `tasks`, so each bench creates one private session (found again through
 `config_snapshot.bench_id`) and one task per generation call. Nothing in the
 bench queues or claims those tasks for a worker. When the bench ends, the
-session is marked `done` (`failed` if the bench failed or produced nothing) and
-any task still `pending` is cancelled, so `co-scientist list` shows a finished
-session rather than a live run and no work is left for a worker to pick up.
+session is marked `done` (`failed` if the bench failed or produced nothing,
+`aborted` if it was interrupted) and any task still unfinished is cancelled, so
+`co-scientist list` shows a finished session rather than a live run and no work
+is left for a worker to pick up.
 """
 
 from .goldset import (

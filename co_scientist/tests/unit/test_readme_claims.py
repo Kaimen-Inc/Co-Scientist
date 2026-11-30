@@ -1,4 +1,4 @@
-"""Pin README claims that went stale once, so drifting again fails loudly."""
+"""Pin README and `.gitignore` claims that went stale once, so drifting again fails loudly."""
 
 from __future__ import annotations
 
@@ -79,3 +79,45 @@ def test_readme_relative_links_point_at_tracked_files() -> None:
 def test_readme_does_not_hardcode_a_unit_test_count() -> None:
     """The count drifts with every test added ("213" was already stale by 100+)."""
     assert not re.search(r"\b\d+ unit tests\b", _readme())
+
+
+def test_readme_names_the_commands_that_refuse_to_run_on_an_unusable_backend() -> None:
+    """It said `start` and `resume`: there is no `start`, and `bench` and `eval` refuse too."""
+    from typer.main import get_group
+
+    from co_scientist.cli import app
+
+    [line] = [ln for ln in _readme().splitlines() if "refuse to run" in ln]
+    named = set(re.findall(r"`([a-z]+)`", line))
+
+    assert named <= set(get_group(app).commands), "the README names a command that does not exist"
+    assert {"run", "resume", "bench", "eval"} <= named
+
+
+def test_readme_does_not_call_the_science_skills_clone_pinned() -> None:
+    """`pinned_commit` is not read by the code, so the clone is neither pinned nor checked."""
+    assert "pinned clone" not in _readme()
+
+
+def test_gitignore_does_not_call_the_vendor_clone_pinned() -> None:
+    """Nothing reads a pinned commit, so `vendor/` is a plain clone and the comment says no more."""
+    gitignore = (PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8")
+
+    assert "pinned" not in gitignore.lower()
+
+
+def test_readme_does_not_call_a_bench_isolated_from_regular_sessions() -> None:
+    """Each bench leaves a session row that `list` and the web index show."""
+    assert "Bench runs are **isolated from regular sessions**" not in _readme()
+
+
+def test_cli_module_docstring_names_every_command() -> None:
+    """It said run, resume, report and feedback "land in M3+", long after they shipped."""
+    from typer.main import get_group
+
+    from co_scientist import cli
+    from co_scientist.cli import app
+
+    missing = [name for name in get_group(app).commands if name not in (cli.__doc__ or "")]
+    assert not missing
+    assert "M3" not in (cli.__doc__ or "")

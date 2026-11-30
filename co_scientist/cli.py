@@ -1,7 +1,8 @@
 """Typer CLI entrypoint.
 
-M0 surface: init, list, status, tools list, serve, version. Run/resume/report/feedback
-land in M3+. All commands resolve config the same way; secrets come from env.
+Commands: init, doctor, list, status, run, resume, pause, abort, feedback, report,
+serve, estimate, eval, bench, tools list, version. All commands resolve config the
+same way; secrets come from env.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import os
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -21,7 +23,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from .config import ConfigError, load_config
-from .evals.runner import agents_with_fixtures, run_agent, run_all
+from .evals.runner import agents_with_fixtures, run_agent, run_all, scored_fixtures
 from .logging import get_logger, setup_logging
 from .models import FeedbackKind
 from .storage import db as db_mod
@@ -51,6 +53,8 @@ app.add_typer(tools_app, name="tools")
 # `array[/x]` raises MarkupError. Emoji codes are off for the same reason: a goal
 # such as "dilute 1:100:1000" must not turn into an emoji.
 console = Console(emoji=False)
+# For a message that must not land in the data a command prints (`eval` prints JSON).
+err_console = Console(stderr=True, emoji=False)
 log = get_logger("cli")
 
 
@@ -91,15 +95,20 @@ def _require_backend(cfg) -> None:
     _require_ready(cfg)
 
 
-def _require_ready(cfg) -> None:
-    """Exit 1 with the reason unless the backend `cfg` selects can be used."""
+def _require_ready(cfg, *, used_by: str | None = None) -> None:
+    """Exit 1 with the reason unless the backend `cfg` selects can be used.
+
+    `used_by` says who asked for the backend when it is not the base config's
+    (a bench candidate or judge), so the message points at the right argument.
+    """
     from .llm.provider import check_backend
 
     status = check_backend(cfg)
     if status.ok:
         return
+    who = f" (used by {escape(used_by)})" if used_by else ""
     console.print(
-        f"[red]Backend {status.backend} is not ready:[/red] {escape(status.detail)}"
+        f"[red]Backend {status.backend} is not ready{who}:[/red] {escape(status.detail)}"
     )
     console.print("[dim]Run `co-scientist doctor` for details.[/dim]")
     raise typer.Exit(1)
@@ -115,10 +124,48 @@ def _ensure_db(cfg) -> None:
     asyncio.run(db_mod.init_db(cfg))
 
 
+def _known_provider(provider: str, role: str) -> str:
+    """The canonical name of a backend typed on the bench command line.
+
+    `get_provider` and `check_backend` read an unknown name as openrouter, so a typo
+    would otherwise run, and be billed, on a backend nobody asked for. Both accept
+    any case, so this does too.
+    """
+    from .llm.provider import KNOWN_PROVIDERS
+
+    name = provider.strip().lower()
+    if name not in KNOWN_PROVIDERS:
+        console.print(f"[red]Unknown backend {escape(repr(provider))} for {escape(role)}.[/red]")
+        console.print(f"[dim]Known backends: {', '.join(sorted(KNOWN_PROVIDERS))}[/dim]")
+        raise typer.Exit(2)
+    return name
+
+
 def _no_such_session(session_id: str) -> typer.Exit:
     """Report an unknown session id; the caller raises the returned exit."""
     console.print(f"[red]No session {escape(session_id)}[/red]")
     return typer.Exit(1)
+
+
+def _positive_finite(value: float | None) -> float | None:
+    """An option callback for a spend cap: greater than zero, and neither inf nor nan.
+
+    A cap is compared with `>`, which is never true against nan, so a nan cap
+    would never trip. inf is no cap at all, and 0 would refuse every call.
+    """
+    if value is not None and not 0 < value < math.inf:
+        raise typer.BadParameter(f"{value} is not a number greater than 0.")
+    return value
+
+
+def _not_blank(value: str | None) -> str | None:
+    """An option callback for a name that cannot be empty.
+
+    An empty `--host` is not "unset": handed to the server it binds every interface.
+    """
+    if value is not None and not value.strip():
+        raise typer.BadParameter("it must not be empty.")
+    return value
 
 
 def _one_of(*allowed: str) -> Callable[[str], str]:
@@ -197,11 +244,11 @@ def doctor(ctx: typer.Context) -> None:
             "[green]ok[/green]" if ok_mcp else f"[red]{escape(mcp_detail)}[/red]",
         )
         if ok_mcp:
-            tbl.add_row("MCP tools", mcp_detail)
+            tbl.add_row("MCP tools", escape(mcp_detail))
 
     tbl.add_row(
         "models",
-        f"{cfg.models.generation} (+{len(vars(cfg.models)) - 1} more)"
+        f"{escape(cfg.models.generation)} (+{len(vars(cfg.models)) - 1} more)"
         if not model_problems
         else f"[yellow]{len(model_problems)} look like another provider's ids[/yellow]",
     )
@@ -282,11 +329,15 @@ def init(ctx: typer.Context) -> None:
     status = check_backend(cfg)
     is_cli = status.backend in CLI_BACKENDS
     tbl = Table(title="Init complete", show_header=False, box=None)
-    tbl.add_row("data dir", str(cfg.data_dir))
-    tbl.add_row("database", str(cfg.db_path))
+    tbl.add_column()
+    # A path has no spaces to wrap at, so it must fold: left to the default it is
+    # cut with an ellipsis, and init is where a user looks to find out where it is.
+    tbl.add_column(no_wrap=False, overflow="fold")
+    tbl.add_row("data dir", escape(str(cfg.data_dir)))
+    tbl.add_row("database", escape(str(cfg.db_path)))
     tbl.add_row(
         "backend",
-        f"{status.backend} ({status.binary})" if is_cli else status.backend,
+        escape(f"{status.backend} ({status.binary})" if is_cli else status.backend),
     )
     if is_cli:
         tbl.add_row("CLI", escape(status.version) if status.version else "[red]not found[/red]")
@@ -296,7 +347,7 @@ def init(ctx: typer.Context) -> None:
         else ("[red]no[/red]" if is_cli else "[red]missing[/red]"),
     )
     tbl.add_row("embeddings", _embeddings_row(cfg))
-    tbl.add_row("science-skills", cfg.science_skills.path)
+    tbl.add_row("science-skills", escape(cfg.science_skills.path))
     console.print(tbl)
 
     if not status.ok:
@@ -400,16 +451,16 @@ def run(
         help="Path to a text file with extra preferences.",
     ),
     n_initial: int = typer.Option(
-        3, "--n", help="Number of initial Generation calls (parallel)."
+        3, "--n", min=1, help="Number of initial Generation calls (parallel)."
     ),
     wall_clock: int | None = typer.Option(
-        None, "--wall-clock", help="Override wall-clock cap in seconds."
+        None, "--wall-clock", min=1, help="Override wall-clock cap in seconds."
     ),
     budget_usd: float | None = typer.Option(
-        None, "--budget-usd", help="Override session USD budget."
+        None, "--budget-usd", callback=_positive_finite, help="Override session USD budget."
     ),
     concurrency: int | None = typer.Option(
-        None, "--concurrency", help="Override worker concurrency."
+        None, "--concurrency", min=1, help="Override worker concurrency."
     ),
 ) -> None:
     """Start a fresh research session. Generation → Reflection → Ranking tournament → Meta-review."""
@@ -562,6 +613,9 @@ def feedback(
 ) -> None:
     """Inject researcher feedback into a running (or future) session."""
     cfg, _ = ctx.obj
+    if kind in ("pin", "rejection") and not target:
+        console.print(f"[red]--kind {kind} needs --target, the id of the hypothesis it is about.[/red]")
+        raise typer.Exit(2)
     _ensure_db(cfg)
     from . import ids as _ids
     from .models import SystemFeedback
@@ -569,13 +623,22 @@ def feedback(
     from .storage.repos import hypotheses as hyp_repo
     from .storage.repos import sessions as sess_repo
 
-    async def _do() -> bool:
+    async def _do() -> None:
         conn = await db_mod.connect(cfg)
         try:
             # The feedback row has a foreign key on the session, so an unknown id
             # would otherwise surface as a raw IntegrityError.
             if await sess_repo.fetch(conn, session_id) is None:
-                return False
+                raise _no_such_session(session_id)
+            # `set_state` is not scoped to a session, so without this a pin or a
+            # rejection reaches any hypothesis whose id is typed, in any session.
+            if target is not None:
+                hyp = await hyp_repo.fetch(conn, target)
+                if hyp is None or hyp.session_id != session_id:
+                    console.print(
+                        f"[red]No hypothesis {escape(target)} in session {escape(session_id)}[/red]"
+                    )
+                    raise typer.Exit(2)
             fb = SystemFeedback(
                 id=_ids.feedback_id(), session_id=session_id,
                 created_at=datetime.now(UTC),
@@ -588,12 +651,10 @@ def feedback(
                 await hyp_repo.set_state(conn, target, "pinned")
             elif kind == "rejection" and target:
                 await hyp_repo.set_state(conn, target, "rejected")
-            return True
         finally:
             await conn.close()
 
-    if not asyncio.run(_do()):
-        raise _no_such_session(session_id)
+    asyncio.run(_do())
     console.print(f"[green]Feedback recorded[/green] for session={session_id}")
 
 
@@ -640,13 +701,14 @@ def report(
 @app.command()
 def serve(
     ctx: typer.Context,
-    host: str | None = typer.Option(None, "--host"),
-    port: int | None = typer.Option(None, "--port"),
+    host: str | None = typer.Option(None, "--host", callback=_not_blank),
+    port: int | None = typer.Option(None, "--port", min=0, max=65535),
 ) -> None:
     """Launch the FastAPI + htmx + SSE web UI."""
     cfg, _ = ctx.obj
-    host = host or cfg.web_ui.host
-    port = port or cfg.web_ui.port
+    # `is not None`, since port 0 (the OS picks one) is a value, not a missing option.
+    host = host if host is not None else cfg.web_ui.host
+    port = port if port is not None else cfg.web_ui.port
     # The app's request guard accepts the host the UI is served on, so `--host`
     # has to reach it too, not just the server.
     cfg.web_ui.host = host
@@ -696,6 +758,14 @@ def eval_cmd(
         result = asyncio.run(run_all(cfg, offline=offline))
     console.print_json(data=result)
 
+    # A judge that failed every call used to look like a run with a score of 0.0.
+    if not offline and scored_fixtures(result) == 0:
+        err_console.print(
+            "[red]No fixture was scored, so this run measured nothing. "
+            "The notes in the report say why.[/red]"
+        )
+        raise typer.Exit(1)
+
 
 @app.command("bench")
 def bench_cmd(
@@ -726,8 +796,10 @@ def bench_cmd(
             "'opus-raw=claude_cli:opus@direct'."
         ),
     ),
-    n: int = typer.Option(2, "--n", help="Hypotheses per candidate."),
-    matches: int = typer.Option(2, "--matches", help="Tournament matches per pair."),
+    n: int = typer.Option(2, "--n", min=1, help="Hypotheses per candidate."),
+    matches: int = typer.Option(
+        2, "--matches", min=0, help="Tournament matches per pair. 0 skips the tournament."
+    ),
     judge: str | None = typer.Option(
         None, "--judge",
         help="Judge as backend:model. Defaults to the preset's suggestion, else claude_cli:sonnet.",
@@ -744,10 +816,11 @@ def bench_cmd(
         ),
     ),
     budget_per_candidate: float = typer.Option(
-        3.0, "--budget-per-candidate", help="USD cap per candidate."
+        3.0, "--budget-per-candidate", callback=_positive_finite, help="USD cap per candidate."
     ),
     judge_budget: float = typer.Option(
-        5.0, "--judge-budget", help="USD cap for all judge calls combined."
+        5.0, "--judge-budget", callback=_positive_finite,
+        help="USD cap for all judge calls combined.",
     ),
 ) -> None:
     """Compare N models on the same goal via a cross-Elo tournament.
@@ -775,7 +848,11 @@ def bench_cmd(
     candidates: list[BenchCandidate]
     goldset = None
     if preset:
-        p = get_preset(preset)
+        try:
+            p = get_preset(preset)
+        except KeyError as e:
+            console.print(f"[red]{escape(e.args[0])}[/red]")
+            raise typer.Exit(2) from e
         candidates = list(p.candidates)
         if judge is None:
             judge = p.suggested_judge
@@ -816,6 +893,7 @@ def bench_cmd(
                     )
                     raise typer.Exit(2)
             provider, model = rest.split(":", 1)
+            provider = _known_provider(provider, f"candidate {label}")
             candidates.append(BenchCandidate(
                 label=label, provider=provider, model=model, mode=mode,
             ))
@@ -853,17 +931,28 @@ def bench_cmd(
         console.print(f"[red]--judge must look like backend:model, got {escape(repr(judge))}[/red]")
         raise typer.Exit(2)
     judge_provider, judge_model = judge.split(":", 1)
+    judge_provider = _known_provider(judge_provider, "the judge")
+
+    # run_bench refuses this too, but as a traceback and after the probes below.
+    if len(candidates) < 2 and matches > 0:
+        console.print(
+            "[red]A tournament needs at least two candidates. "
+            "Add another --candidate, or pass --matches 0 to only generate.[/red]"
+        )
+        raise typer.Exit(2)
 
     # Every backend the bench touches must be usable, not just the one
     # `[llm] provider` names. Fail now, before a generation call is paid for.
     # The judge only counts when matches are played.
-    providers = {c.provider for c in candidates}
+    used_by: dict[str, list[str]] = {}
+    for c in candidates:
+        used_by.setdefault(c.provider, []).append(f"candidate {c.label}")
     if matches > 0:
-        providers.add(judge_provider)
-    for provider in sorted(providers):
+        used_by.setdefault(judge_provider, []).append("the judge")
+    for provider in sorted(used_by):
         probe = cfg.model_copy(deep=True)
         probe.llm.provider = provider
-        _require_ready(probe)
+        _require_ready(probe, used_by=", ".join(used_by[provider]))
 
     _ensure_db(cfg)
     outcome = asyncio.run(
@@ -879,6 +968,17 @@ def bench_cmd(
     )
 
     title = f"Bench {outcome.bench_id} — {outcome.matches_played} matches"
+    # `matches_played` counts every match the judge answered, so say how many of
+    # those named no winner, and how many calls never got an answer at all.
+    problems = []
+    if outcome.invalid_verdicts:
+        n = outcome.invalid_verdicts
+        problems.append(f"{n} invalid verdict{'s' if n != 1 else ''}")
+    if outcome.match_failures:
+        n = outcome.match_failures
+        problems.append(f"{n} judge call{'s' if n != 1 else ''} failed")
+    if problems:
+        title += f" ({', '.join(problems)})"
     if goldset is not None:
         title += f" • gold-set {goldset.label} (recall / {len(goldset.entities)})"
     tbl = Table(title=title)
@@ -912,7 +1012,7 @@ def bench_cmd(
         tbl.add_row(*row_cells)
     console.print(tbl)
     console.print(f"[dim]Total cost: ${outcome.total_cost_usd:.4f}[/dim]")
-    console.print(f"[dim]Artifact: {outcome.artifact_path}[/dim]")
+    console.print(f"[dim]Artifact: {escape(outcome.artifact_path)}[/dim]")
 
     # Generation carries on after a failed call, so a candidate can have both
     # hypotheses and errors: say how many calls failed, and the last reason.
@@ -922,6 +1022,12 @@ def bench_cmd(
                 f"[red]  {escape(row['label'])}: {row.get('n_errors') or 0} failed, "
                 f"last error: {escape(row['error'])}[/red]"
             )
+    # The same for the judge: it carries on after a failed call too.
+    if outcome.match_failures:
+        console.print(
+            f"[red]  judge: {outcome.match_failures} failed, "
+            f"last error: {escape(outcome.last_match_error or '')}[/red]"
+        )
 
     if goldset is not None:
         # Per-candidate hit detail so you can see which specific entities surfaced.
@@ -929,12 +1035,19 @@ def bench_cmd(
             hits = row.get("gold_hit_names") or []
             if hits:
                 console.print(
-                    f"[dim]  {escape(row['label'])} surfaced: {', '.join(hits)}[/dim]"
+                    f"[dim]  {escape(row['label'])} surfaced: {escape(', '.join(hits))}[/dim]"
                 )
 
     if not any(row["n_hypotheses"] for row in outcome.candidates):
         console.print(
             "[red]No candidate produced a hypothesis, so there is nothing to compare.[/red]"
+        )
+        raise typer.Exit(1)
+    if outcome.compared_nothing:
+        console.print(
+            "[red]The judge gave no valid verdict on any match "
+            f"({outcome.match_failures} failed, {outcome.invalid_verdicts} invalid), "
+            "so the candidates were not compared.[/red]"
         )
         raise typer.Exit(1)
 
