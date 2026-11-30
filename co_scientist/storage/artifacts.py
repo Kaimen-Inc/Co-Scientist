@@ -7,6 +7,7 @@ The DB stores the path *relative* to `data_dir` for portability.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 from pathlib import Path
@@ -54,11 +55,35 @@ def session_root(cfg: Config, session_id: str) -> Path:
     return cfg.data_dir / "artifacts" / session_id
 
 
-def _write(p: Path, payload: Any) -> None:
+def _utf8(text: str) -> bytes:
+    """`text` as UTF-8, with a lone surrogate replaced by U+FFFD.
+
+    A model's JSON escape ("\\ud835", half of a UTF-16 pair) decodes to a lone surrogate,
+    which UTF-8 cannot carry. Refusing it threw away a response that had already been
+    paid for, so only the character is lost. A complete pair is one character and stays.
+    """
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace").encode("utf-8")
+
+
+def _atomic_write(p: Path, data: bytes) -> None:
+    """Write `data` to `p` so that a reader sees all of it or none, and a failed write
+    leaves no temp file behind."""
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, default=str, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(p)  # atomic on POSIX
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(p)  # atomic on POSIX
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _write(p: Path, payload: Any) -> None:
+    _atomic_write(p, _utf8(json.dumps(payload, indent=2, default=str, ensure_ascii=False)))
 
 
 def _read(p: Path) -> Any:
@@ -93,11 +118,5 @@ async def write_text(cfg: Config, session_id: str, kind: str, id_: str, suffix: 
     p = root / kind / f"{id_}{suffix}"
     _resolved_under(root.parent, p)
 
-    def _do() -> None:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(p.suffix + ".tmp")
-        tmp.write_text(body, encoding="utf-8")
-        tmp.replace(p)
-
-    await asyncio.to_thread(_do)
+    await asyncio.to_thread(lambda: _atomic_write(p, _utf8(body)))
     return _rel(cfg, p)
