@@ -544,13 +544,19 @@ def _read_toml(path: Path, *, required: bool = False) -> dict[str, Any]:
         if required:
             raise FileNotFoundError(f"co-scientist is missing its default config: {path}")
         return {}
-    with path.open("rb") as f:
-        try:
+    try:
+        with path.open("rb") as f:
             return tomllib.load(f)
-        except tomllib.TOMLDecodeError as e:
-            # tomllib reports the line and column but not which of the layered
-            # files it was reading.
-            raise ConfigError(f"{path}: {e}") from e
+    except tomllib.TOMLDecodeError as e:
+        # tomllib reports the line and column but not which of the layered
+        # files it was reading.
+        raise ConfigError(f"{path}: {e}") from e
+    except UnicodeDecodeError as e:
+        raise ConfigError(
+            f"{path}: not valid UTF-8 ({e.reason} at byte {e.start}); save it as UTF-8"
+        ) from e
+    except OSError as e:
+        raise ConfigError(f"{path}: cannot be read: {e.strerror or e}") from e
 
 
 def _problems(error: ValidationError, source: str) -> list[str]:

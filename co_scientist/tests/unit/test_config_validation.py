@@ -378,6 +378,43 @@ def test_every_thinking_budget_is_reachable_from_a_route_key() -> None:
     assert set(range(1, len(names) + 1)) <= reached
 
 
+def test_a_config_that_is_not_utf8_names_the_file(tmp_path: Path) -> None:
+    """Windows editors offer "Unicode", which is UTF-16; tomllib raises a bare codec error."""
+    path = tmp_path / "overlay.toml"
+    path.write_bytes("[run]\nbudget_usd = 5\n".encode("utf-16"))
+
+    with pytest.raises(ConfigError) as caught:
+        load_config(path)
+
+    assert str(path) in str(caught.value)
+    assert "UTF-8" in str(caught.value)
+
+
+def test_a_config_path_that_cannot_be_read_names_the_file(tmp_path: Path) -> None:
+    """A directory where the file should be: open() raises IsADirectoryError."""
+    path = tmp_path / "overlay.toml"
+    path.mkdir()
+
+    with pytest.raises(ConfigError) as caught:
+        load_config(path)
+
+    assert str(path) in str(caught.value)
+    assert "cannot be read" in str(caught.value)
+
+
+def test_the_cli_reports_a_utf16_config_without_a_traceback(tmp_path: Path) -> None:
+    overlay = tmp_path / "overlay.toml"
+    overlay.write_bytes("[run]\nbudget_usd = 5\n".encode("utf-16"))
+
+    result = CliRunner().invoke(app, ["--config", str(overlay), "version"])
+
+    assert result.exit_code == 2
+    assert overlay.name in result.output
+    assert "UTF-8" in result.output
+    assert "Traceback" not in result.output
+    assert isinstance(result.exception, SystemExit)
+
+
 def _sections() -> list[tuple[str, type[BaseModel]]]:
     found = []
     for name, field in Config.model_fields.items():
