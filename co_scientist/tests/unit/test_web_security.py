@@ -12,6 +12,7 @@ import re
 import time
 from datetime import UTC, datetime
 from html import unescape
+from html.parser import HTMLParser
 from typing import Any
 
 import pytest
@@ -32,10 +33,11 @@ from co_scientist.storage.repos import feedback as fb_repo
 from co_scientist.storage.repos import hypotheses as hyp_repo
 from co_scientist.storage.repos import sessions as sess_repo
 from co_scientist.tests.fakes.net import LOCAL_UI
-from co_scientist.web.app import create_app
+from co_scientist.web.app import HERE, create_app
 from co_scientist.web.guard import HostAndOriginGuard
 
 EVIL = {"Origin": "http://evil.example"}
+TEMPLATE_DIR = HERE / "templates"
 DEFAULT_BUDGET = RunCfg().budget_usd
 DAY = 24 * 3600
 
@@ -658,3 +660,35 @@ def test_cdn_assets_are_pinned_to_exact_versions(client: TestClient) -> None:
     assert urls, "base.html no longer loads anything from a CDN; drop this test"
     for url in urls:
         assert re.search(r"@\d+\.\d+\.\d+(?:/|$)", url), f"floating CDN version: {url}"
+
+
+class _CdnAssets(HTMLParser):
+    """The (url, attributes) of every script and stylesheet a template loads from another host."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.assets: list[tuple[str, dict[str, str | None]]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        url = {"script": attributes.get("src"), "link": attributes.get("href")}.get(tag)
+        if url and url.startswith("https://"):
+            self.assets.append((url, attributes))
+
+
+def test_cdn_assets_are_checked_against_a_hash() -> None:
+    """A CDN that serves other bytes for a pinned version must not get to run code in, or
+    restyle, a page that can start runs and spend the budget. Every template is scanned,
+    so a page that loads its own asset cannot skip the check."""
+    found: list[tuple[str, str, dict[str, str | None]]] = []
+    for template in sorted(TEMPLATE_DIR.glob("*.html")):
+        parser = _CdnAssets()
+        parser.feed(template.read_text(encoding="utf-8"))
+        found += [(template.name, url, attrs) for url, attrs in parser.assets]
+
+    assert found, "no template loads anything from a CDN any more; drop this test"
+    for name, url, attrs in found:
+        where = f"{name}: {url}"
+        assert re.fullmatch(r"sha384-[A-Za-z0-9+/]{64}", attrs.get("integrity") or ""), f"no sha384 hash, {where}"
+        # Without CORS the response is opaque, and the browser cannot check it, so it blocks it.
+        assert attrs.get("crossorigin") == "anonymous", f"missing crossorigin, {where}"
