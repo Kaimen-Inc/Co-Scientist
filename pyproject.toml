@@ -17,19 +17,25 @@ dependencies = [
     # `claude_cli` / `codex_cli` reasoning runs through a local agent CLI on a
     # subscription and neither SDK is imported on the request path. `openai` is
     # also what serves embeddings, which no CLI exposes.
-    "anthropic>=0.40.0",
-    "openai>=1.40.0",
+    # anthropic 0.47.0 is the first whose `messages.create` takes `thinking`; openai 1.55.3 is
+    # the first that runs on httpx 0.28 and newer (the releases before it pass `proxies`).
+    "anthropic>=0.47.0",
+    "openai>=1.55.3",
     # Async stack
     "aiosqlite>=0.20.0",
     "httpx>=0.27.0",
     # CLI + config
-    "typer>=0.12.0",
-    "rich>=13.7.0",
+    # typer 0.26.0 is the first release the suite passes on. 0.15.3 and before read `--config`
+    # as a flag under click 8.2 and newer; 0.16 to 0.25 lay out `--help` differently, which two
+    # tests read.
+    "typer>=0.26.0",
+    # typer 0.26.0 requires rich 13.8, so no lower floor can be installed with it.
+    "rich>=13.8.0",
     "pydantic>=2.7.0",
     "pydantic-settings>=2.4.0",
     "tomli>=2.0.1; python_version < '3.11'",
-    # Templates
-    "jinja2>=3.1.4",
+    # Templates. 3.1.6 is the first release with no published advisory.
+    "jinja2>=3.1.6",
     # Structured-output validation at the MCP tool boundary
     "jsonschema>=4.22.0",
     # Vectors + embeddings
@@ -39,15 +45,23 @@ dependencies = [
     "scikit-learn>=1.5.0",
     # Web fetch + parsing
     "trafilatura>=1.12.0",
-    "pypdf>=4.3.0",
+    # Parses the PDFs `web_fetch` downloads, which a model can be steered to. 6.21.4 is the first
+    # release with no published advisory; almost all of the 67 before it are a crafted PDF that
+    # exhausts time or memory.
+    "pypdf>=6.21.4",
     # Logging + ids
     "structlog>=24.4.0",
     "python-ulid>=2.7.0",
-    # Web UI
-    "fastapi>=0.115.0",
+    # Web UI. fastapi 0.133.0 is the first release that admits starlette 1.3.1.
+    "fastapi>=0.133.0",
+    # Imported directly by the host guard (web/guard.py). Older releases have advisories for an
+    # unvalidated Host header and path and for unbounded multipart forms; 1.3.1 is the first
+    # with none.
+    "starlette>=1.3.1",
     "uvicorn[standard]>=0.30.0",
     "sse-starlette>=2.1.3",
-    "python-multipart>=0.0.12",
+    # Parses the dashboard's forms. 0.0.31 is the first release with no published advisory.
+    "python-multipart>=0.0.31",
     # Renders model-written markdown in the web UI (also a dependency of `rich`).
     # The floor is set by how the parser copes with hostile text, which a model can
     # be steered into writing. 3.x is quadratic on reference definitions (2,000 take
@@ -58,7 +72,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.3.0",
+    "pytest>=9.0.3",
     "pytest-asyncio>=0.24.0",
     "pytest-recording>=0.13.2",
     # Capped: a new minor release can add findings to the rule families selected
@@ -71,7 +85,7 @@ dev = [
 ]
 # Retained so older `pip install co-scientist[openai]` invocations keep
 # resolving; the SDK is in the default dependency set (embeddings only).
-openai = ["openai>=1.40.0"]
+openai = ["openai>=1.55.3"]
 
 [project.scripts]
 co-scientist = "co_scientist.cli:app"
