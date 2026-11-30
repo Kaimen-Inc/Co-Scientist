@@ -30,6 +30,7 @@ from co_scientist.models.session import SessionStatus
 from co_scientist.storage import db as db_mod
 from co_scientist.storage.repos import feedback as fb_repo
 from co_scientist.storage.repos import sessions as sess_repo
+from co_scientist.tests.fakes.net import LOCAL_UI
 from co_scientist.web.app import create_app
 
 
@@ -354,7 +355,7 @@ async def test_set_status_reports_whether_a_session_matched(conn) -> None:
 def test_web_status_endpoints_return_404_for_an_unknown_session(h: Harness, action: str) -> None:
     h.init_db()
 
-    with TestClient(create_app(h.cfg)) as client:
+    with TestClient(create_app(h.cfg), base_url=LOCAL_UI) as client:
         response = client.post(f"/api/sessions/ses_nope/{action}")
 
     assert response.status_code == 404
@@ -373,7 +374,7 @@ def test_web_status_endpoints_update_a_known_session(
 ) -> None:
     sid = h.add_session(status=before)
 
-    with TestClient(create_app(h.cfg)) as client:
+    with TestClient(create_app(h.cfg), base_url=LOCAL_UI) as client:
         response = client.post(f"/api/sessions/{sid}/{action}")
 
     assert response.status_code == 200
@@ -556,7 +557,7 @@ def test_bench_applies_pending_migrations_before_running(
 def test_web_app_creates_the_database_on_startup(h: Harness) -> None:
     assert not h.cfg.data_dir.exists()
 
-    with TestClient(create_app(h.cfg)) as client:
+    with TestClient(create_app(h.cfg), base_url=LOCAL_UI) as client:
         assert client.get("/").status_code == 200
         assert client.get("/api/sessions/ses_nope").status_code == 404
 

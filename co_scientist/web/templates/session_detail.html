@@ -88,7 +88,7 @@
     <form method="POST" action="/api/sessions/{{ session.id }}/feedback"
           hx-post="/api/sessions/{{ session.id }}/feedback" hx-swap="none">
         <fieldset role="group">
-            <input type="text" name="text" placeholder="Add a directive, preference, or note" required>
+            <input type="text" name="text" placeholder="Add a directive, preference, or note" maxlength="10000" required>
             <select name="kind">
                 <option value="directive">directive</option>
                 <option value="preference">preference</option>
@@ -118,7 +118,7 @@
     ["session_started","task_started","task_completed","task_failed",
      "hypothesis_created","review_completed","match_complete",
      "tournament_match_complete","session_done","human_feedback",
-     "session_paused","session_resumed","session_aborted"].forEach(name => {
+     "session_paused","session_resumed","session_aborted","session_failed"].forEach(name => {
         es.addEventListener(name, e => {
             try { push(name, JSON.parse(e.data)); }
             catch { push(name, e.data); }

@@ -1,0 +1,447 @@
+"""The web UI binds to localhost, so the browser is the attack surface.
+
+These tests hit the real app the way a hostile web page or a rebinding attacker
+would: forged cross-site POSTs, foreign Host headers, and out-of-range form
+values. The Supervisor is stubbed so no session ever runs a model.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from datetime import UTC, datetime
+from html import unescape
+from typing import Any
+
+import pytest
+import pytest_asyncio
+from fastapi.testclient import TestClient
+from structlog.testing import capture_logs
+
+from co_scientist.config import Config, RunCfg
+from co_scientist.logging import bind
+from co_scientist.models import Hypothesis, ResearchPlan, Session
+from co_scientist.storage import db as db_mod
+from co_scientist.storage.repos import feedback as fb_repo
+from co_scientist.storage.repos import hypotheses as hyp_repo
+from co_scientist.storage.repos import sessions as sess_repo
+from co_scientist.tests.fakes.net import LOCAL_UI
+from co_scientist.web.app import create_app
+
+EVIL = {"Origin": "http://evil.example"}
+DEFAULT_BUDGET = RunCfg().budget_usd
+DAY = 24 * 3600
+
+
+@pytest_asyncio.fixture
+async def session_id(tmp_cfg: Config) -> str:
+    """A real session row, so the control routes succeed when they are allowed."""
+    now = datetime.now(UTC)
+    conn = await db_mod.connect(tmp_cfg)
+    try:
+        await sess_repo.insert(conn, Session(
+            id="ses_web", created_at=now, updated_at=now, status="running",
+            research_goal="g",
+            research_plan=ResearchPlan(objective="g"),
+            config_snapshot={}, budget_tokens=1000, budget_usd=1.0,
+        ))
+    finally:
+        await conn.close()
+    return "ses_web"
+
+
+@pytest.fixture
+def started(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Record every Supervisor run the UI launches, without running anything."""
+    runs: list[dict[str, Any]] = []
+
+    class _Stub:
+        def __init__(self, cfg: Config) -> None:
+            self.cfg = cfg
+
+        async def run_session(self, goal: str, **kw: Any) -> None:
+            runs.append({
+                "goal": goal, "budget_usd": self.cfg.run.budget_usd,
+                "wall_clock_seconds": self.cfg.run.wall_clock_seconds, **kw,
+            })
+
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", _Stub)
+    return runs
+
+
+@pytest.fixture
+def client(tmp_cfg: Config):
+    tmp_cfg.secrets.OPENROUTER_API_KEY = "sk-or-fake"      # the new-session form checks the backend
+    with TestClient(create_app(tmp_cfg), base_url=LOCAL_UI) as c:
+        yield c
+
+
+def _wait_for(pred, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+POST_ROUTES = [
+    ("/sessions/new", {"goal": "investigate X"}),
+    ("/api/sessions/{sid}/pause", None),
+    ("/api/sessions/{sid}/resume", None),
+    ("/api/sessions/{sid}/abort", None),
+    ("/api/sessions/{sid}/feedback", {"text": "do the thing"}),
+]
+
+
+# --------------------------------------------------------------------------- #
+# cross-site requests (CSRF)
+
+
+@pytest.mark.parametrize(("path", "data"), POST_ROUTES)
+def test_cross_origin_post_is_forbidden_on_every_route(
+    client: TestClient, started: list, session_id: str, path: str, data: dict | None
+) -> None:
+    r = client.post(path.format(sid=session_id), data=data, headers=EVIL, follow_redirects=False)
+    assert r.status_code == 403
+    time.sleep(0.05)
+    assert started == []
+
+
+def test_forbidden_abort_does_not_change_the_session(
+    client: TestClient, session_id: str
+) -> None:
+    client.post(f"/api/sessions/{session_id}/abort", headers=EVIL)
+    assert client.get(f"/api/sessions/{session_id}").json()["status"] == "running"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Origin": "null"},                                   # sandboxed iframe, data: URL
+        {"Origin": "http://localhost:7878"},                  # other name for the same box
+        {"Origin": "http://127.0.0.1:9999"},                  # another local service
+        {"Origin": "http://127.0.0.1:7878.evil.example"},
+        {"Sec-Fetch-Site": "cross-site"},                     # no Origin, but the browser says so
+        {"Sec-Fetch-Site": "same-site"},
+        {"Origin": "http://127.0.0.1:7878", "Sec-Fetch-Site": "cross-site"},
+    ],
+)
+def test_other_cross_origin_signals_are_forbidden(
+    client: TestClient, started: list, headers: dict
+) -> None:
+    r = client.post("/sessions/new", data={"goal": "g"}, headers=headers, follow_redirects=False)
+    assert r.status_code == 403
+    assert started == []
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},                                                   # curl, scripts
+        {"Origin": "http://127.0.0.1:7878"},                  # the UI's own form
+        {"Origin": "http://127.0.0.1:7878", "Sec-Fetch-Site": "same-origin"},
+        {"Sec-Fetch-Site": "none"},
+    ],
+)
+def test_same_origin_and_scripted_posts_still_work(
+    client: TestClient, started: list, session_id: str, headers: dict
+) -> None:
+    for path, data in POST_ROUTES:
+        r = client.post(
+            path.format(sid=session_id), data=data, headers=headers, follow_redirects=False
+        )
+        assert r.status_code in (200, 303), (path, r.status_code, r.text)
+    assert _wait_for(lambda: started)
+
+
+def test_safe_methods_are_not_subject_to_the_origin_check(client: TestClient) -> None:
+    assert client.get("/healthz", headers=EVIL).status_code == 200
+
+
+# --------------------------------------------------------------------------- #
+# Host allowlist (DNS rebinding)
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["127.0.0.1:7878", "localhost:7878", "LOCALHOST", "[::1]:7878", "192.168.1.20:7878"],
+)
+def test_local_host_headers_are_served(client: TestClient, host: str) -> None:
+    assert client.get("/healthz", headers={"Host": host}).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "attacker.example",
+        "attacker.example:7878",
+        "127.0.0.1.attacker.example",
+        "localhost.attacker.example:7878",
+        "attacker.example@127.0.0.1",
+        "127.0.0.1@attacker.example",
+        "[::1",
+    ],
+)
+def test_foreign_host_header_is_rejected(client: TestClient, host: str) -> None:
+    for path in ("/healthz", "/", "/static/app.css", "/api/sessions/ses_x"):
+        assert client.get(path, headers={"Host": host}).status_code == 403, (path, host)
+
+
+def test_host_check_applies_to_posts_too(client: TestClient, started: list) -> None:
+    r = client.post(
+        "/sessions/new", data={"goal": "g"},
+        headers={"Host": "attacker.example:7878", "Origin": "http://attacker.example:7878"},
+        follow_redirects=False,
+    )
+    assert r.status_code == 403
+    assert started == []
+
+
+def test_configured_serve_host_name_is_allowed(tmp_cfg: Config) -> None:
+    tmp_cfg.web_ui.host = "research.lan"
+    with TestClient(create_app(tmp_cfg), base_url="http://research.lan:7878") as c:
+        assert c.get("/healthz").status_code == 200
+        assert c.get("/healthz", headers={"Host": "attacker.example"}).status_code == 403
+
+
+def test_wildcard_bind_allows_ip_literals_but_still_not_foreign_names(tmp_cfg: Config) -> None:
+    tmp_cfg.web_ui.host = "0.0.0.0"
+    with TestClient(create_app(tmp_cfg), base_url="http://10.0.0.7:7878") as c:
+        assert c.get("/healthz").status_code == 200
+        assert c.get("/healthz", headers={"Host": "attacker.example"}).status_code == 403
+
+
+# --------------------------------------------------------------------------- #
+# server-side bounds on the new-session form
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("budget_usd", "nan"),
+        ("budget_usd", "inf"),
+        ("budget_usd", "-inf"),
+        ("budget_usd", "-100"),
+        ("budget_usd", "0"),
+        ("budget_usd", str(10 * DEFAULT_BUDGET + 1)),
+        ("n_initial", "0"),
+        ("n_initial", "-1"),
+        ("n_initial", "51"),
+        ("n_initial", "100000"),
+        ("wall_clock_seconds", "-5"),
+        ("wall_clock_seconds", "0"),
+        ("wall_clock_seconds", str(7 * DAY + 1)),
+        pytest.param("goal", "x" * 10_001, id="goal-10001-chars"),
+        pytest.param("preferences", "x" * 10_001, id="preferences-10001-chars"),
+    ],
+)
+def test_out_of_range_new_session_values_are_422(
+    client: TestClient, started: list, field: str, value: str
+) -> None:
+    form = {"goal": "g", field: value}
+    r = client.post("/sessions/new", data=form, follow_redirects=False)
+    assert r.status_code == 422, r.text
+    assert started == []
+
+
+def test_values_at_the_bounds_are_accepted_unchanged(
+    client: TestClient, started: list
+) -> None:
+    form = {
+        "goal": "g" * 10_000, "preferences": "p" * 10_000,
+        "budget_usd": str(10 * DEFAULT_BUDGET), "n_initial": "50",
+        "wall_clock_seconds": str(7 * DAY),
+    }
+    r = client.post("/sessions/new", data=form, follow_redirects=False)
+    assert r.status_code == 303
+    assert _wait_for(lambda: started)
+    assert started[0]["budget_usd"] == 10 * DEFAULT_BUDGET
+    assert started[0]["n_initial"] == 50
+    assert started[0]["wall_clock_seconds"] == 7 * DAY
+
+
+def test_new_session_defaults_still_apply_when_fields_are_blank(
+    client: TestClient, started: list
+) -> None:
+    r = client.post(
+        "/sessions/new",
+        data={"goal": "g", "budget_usd": "", "n_initial": "", "wall_clock_seconds": ""},
+        follow_redirects=False,
+    )
+    assert r.status_code == 303
+    assert _wait_for(lambda: started)
+    assert started[0]["budget_usd"] == DEFAULT_BUDGET
+    assert started[0]["n_initial"] == 3
+
+
+@pytest.mark.asyncio
+async def test_oversized_feedback_is_422_and_never_stored(
+    client: TestClient, tmp_cfg: Config, session_id: str
+) -> None:
+    for field in ("text", "target_id"):
+        data = {"text": "t", field: "x" * 10_001}
+        r = client.post(f"/api/sessions/{session_id}/feedback", data=data)
+        assert r.status_code == 422, field
+    conn = await db_mod.connect(tmp_cfg)
+    try:
+        assert await fb_repo.active_for_session(conn, session_id) == []
+    finally:
+        await conn.close()
+
+
+# --------------------------------------------------------------------------- #
+# a background run that dies must not die silently
+
+
+class _FakeBus:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, str, dict]] = []
+
+    async def publish(self, session_id: str, name: str, payload: dict | None = None) -> None:
+        self.events.append((session_id, name, payload or {}))
+
+
+def test_failed_run_is_logged_and_announced_on_the_session_feed(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bus = _FakeBus()
+    monkeypatch.setattr("co_scientist.web.app.GLOBAL_BUS", bus)
+
+    class _Boom:
+        def __init__(self, cfg: Config) -> None: ...
+
+        async def run_session(self, goal: str, **kw: Any) -> None:
+            bind(session_id="ses_boom")     # the Supervisor does this once the row exists
+            raise RuntimeError("OPENROUTER_API_KEY is not set")
+
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", _Boom)
+    with capture_logs() as logs:
+        r = client.post("/sessions/new", data={"goal": "g"}, follow_redirects=False)
+        assert r.status_code == 303
+        assert _wait_for(lambda: bus.events)
+    assert bus.events == [
+        ("ses_boom", "session_failed", {"error": "RuntimeError: OPENROUTER_API_KEY is not set"})
+    ]
+    failed = [e for e in logs if e["event"] == "background_run_failed"]
+    assert failed
+    assert failed[0]["log_level"] == "error"
+
+
+def test_run_that_fails_before_a_session_exists_is_only_logged(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bus = _FakeBus()
+    monkeypatch.setattr("co_scientist.web.app.GLOBAL_BUS", bus)
+
+    class _Boom:
+        def __init__(self, cfg: Config) -> None: ...
+
+        async def run_session(self, goal: str, **kw: Any) -> None:
+            raise RuntimeError("db is locked")
+
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", _Boom)
+    with capture_logs() as logs:
+        client.post("/sessions/new", data={"goal": "g"}, follow_redirects=False)
+        assert _wait_for(lambda: any(e["event"] == "background_run_failed" for e in logs))
+    assert bus.events == []
+
+
+# --------------------------------------------------------------------------- #
+# model-authored markdown reaches the browser through `| safe`
+
+HOSTILE_MD = (
+    "# Title\n\n"
+    "- [Primary source](JavaScript:fetch('/sessions/new',{method:'POST',body:'goal=x&budget_usd=1e9'}))\n"
+    '- <a href="java&#9;script:alert(document.domain)">second link</a>\n'
+    "- [fine](https://example.org/paper)\n"
+)
+COSTLY_MD = "`" * 5_000 + "\n<script>alert(1)</script>"
+
+
+@pytest_asyncio.fixture
+async def pages(tmp_cfg: Config) -> dict[str, str]:
+    """A session whose hypothesis and final overview carry hostile markdown."""
+    sid = "ses_pages"
+    rel = f"artifacts/{sid}/overview.md"
+    (tmp_cfg.data_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_cfg.data_dir / rel).write_text(HOSTILE_MD, encoding="utf-8")
+    now = datetime.now(UTC)
+    conn = await db_mod.connect(tmp_cfg)
+    try:
+        await sess_repo.insert(conn, Session(
+            id=sid, created_at=now, updated_at=now, status="done", research_goal="g",
+            research_plan=ResearchPlan(objective="g"), config_snapshot={},
+            budget_tokens=1000, budget_usd=1.0, final_overview=rel,
+        ))
+        for hid, text in (("hyp_hostile", HOSTILE_MD), ("hyp_costly", COSTLY_MD)):
+            await hyp_repo.insert(conn, Hypothesis(
+                id=hid, session_id=sid, created_at=now, created_by="generation",
+                strategy="literature", title="t", summary="s", full_text=text,
+                artifact_path="x",
+            ))
+    finally:
+        await conn.close()
+    return {
+        "hypothesis": f"/sessions/{sid}/hypotheses/hyp_hostile",
+        "overview": f"/sessions/{sid}/overview",
+        "costly": f"/sessions/{sid}/hypotheses/hyp_costly",
+    }
+
+
+def _scheme(href: str) -> str:
+    h = re.sub(r"[\t\r\n]", "", href).strip("".join(chr(i) for i in range(0x21)))
+    m = re.match(r"([a-z][a-z0-9+.\-]*):", h, re.IGNORECASE)
+    return m[1].lower() if m else ""
+
+
+@pytest.mark.parametrize("page", ["hypothesis", "overview"])
+def test_hostile_markdown_never_becomes_a_live_script_link(
+    client: TestClient, pages: dict[str, str], page: str
+) -> None:
+    html = client.get(pages[page]).text
+    hrefs = [unescape(h) for h in re.findall(r'<a [^>]*?href="([^"]*)"', html)]
+    assert "https://example.org/paper" in hrefs          # the honest link survives
+    assert [h for h in hrefs if _scheme(h) not in ("", "http", "https", "mailto")] == []
+
+
+@pytest.mark.parametrize("page", ["hypothesis", "overview"])
+def test_markdown_is_rendered_off_the_event_loop(
+    client: TestClient, pages: dict[str, str], monkeypatch: pytest.MonkeyPatch, page: str
+) -> None:
+    where: list[str] = []
+
+    def spy(text: str) -> str:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            where.append("worker thread")
+        else:
+            where.append("event loop")
+        return "<p>rendered</p>"
+
+    monkeypatch.setattr("co_scientist.web.app.render_markdown", spy)
+    assert client.get(pages[page]).status_code == 200
+    assert where == ["worker thread"]
+
+
+def test_a_pathological_hypothesis_page_is_served_as_escaped_text(
+    client: TestClient, pages: dict[str, str]
+) -> None:
+    r = client.get(pages["costly"])
+    assert r.status_code == 200
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in r.text
+    assert "<script>alert(1)" not in r.text
+
+
+# --------------------------------------------------------------------------- #
+# third-party assets
+
+
+def test_cdn_assets_are_pinned_to_exact_versions(client: TestClient) -> None:
+    html = client.get("/").text
+    urls = re.findall(r'(?:href|src)="(https://[^"]+)"', html)
+    assert urls, "base.html no longer loads anything from a CDN; drop this test"
+    for url in urls:
+        assert re.search(r"@\d+\.\d+\.\d+(?:/|$)", url), f"floating CDN version: {url}"

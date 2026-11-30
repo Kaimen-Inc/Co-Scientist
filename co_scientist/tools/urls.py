@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-URL_KEYS = ("url", "abs_url", "pdf_url", "pubmed_url")
+URL_KEYS = ("url", "abs_url", "pdf_url", "pubmed_url", "requested_url")
 
 
 def extract_urls(body: Any) -> list[str]:

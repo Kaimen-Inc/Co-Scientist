@@ -16,6 +16,7 @@ from co_scientist import ids, web
 from co_scientist.models import FeedbackKind, Hypothesis, ResearchPlan, Session
 from co_scientist.storage.repos import hypotheses as hyp_repo
 from co_scientist.storage.repos import sessions as sess_repo
+from co_scientist.tests.fakes.net import LOCAL_UI
 from co_scientist.web.app import create_app
 
 
@@ -39,7 +40,7 @@ async def _seed(conn) -> tuple[str, str]:
 async def test_feedback_pin_marks_the_hypothesis_pinned(tmp_cfg, conn) -> None:
     sid, hid = await _seed(conn)
 
-    with TestClient(create_app(tmp_cfg)) as client:
+    with TestClient(create_app(tmp_cfg), base_url=LOCAL_UI) as client:
         r = client.post(
             f"/api/sessions/{sid}/feedback",
             data={"text": "promising", "kind": "pin", "target_id": hid},
@@ -55,7 +56,7 @@ async def test_feedback_with_an_unknown_kind_is_a_client_error(tmp_cfg, conn) ->
     """It used to reach the model constructor and surface as a 500."""
     sid, _ = await _seed(conn)
 
-    with TestClient(create_app(tmp_cfg)) as client:
+    with TestClient(create_app(tmp_cfg), base_url=LOCAL_UI) as client:
         r = client.post(
             f"/api/sessions/{sid}/feedback", data={"text": "x", "kind": "bogus"},
         )
@@ -80,7 +81,7 @@ def test_a_started_run_is_held_until_it_finishes(tmp_cfg, monkeypatch) -> None:
     tmp_cfg.secrets.OPENROUTER_API_KEY = "sk-or-fake"      # the new-session form checks the backend
 
     app = create_app(tmp_cfg)
-    with TestClient(app) as client:
+    with TestClient(app, base_url=LOCAL_UI) as client:
         r = client.post("/sessions/new", data={"goal": "g"}, follow_redirects=False)
         assert r.status_code == 303
         runs = app.state.background_runs

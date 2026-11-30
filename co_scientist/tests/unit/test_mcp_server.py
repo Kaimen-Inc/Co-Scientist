@@ -8,13 +8,16 @@ subscription quota.
 
 from __future__ import annotations
 
+import io
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from co_scientist.mcp.protocol import (
+    INTERNAL_ERROR,
     METHOD_NOT_FOUND,
     McpStdioServer,
     text_result,
@@ -234,6 +237,79 @@ async def test_dispatch_rejects_unknown_method() -> None:
 
 async def _never_called(name: str, args: dict[str, Any]) -> dict[str, Any]:
     raise AssertionError("handler should not be called")
+
+
+# --------------------------------------------------------------------------- #
+# stdout framing: a reply must always reach the client, whatever the text in it
+
+
+def _strict_stdout(monkeypatch: pytest.MonkeyPatch, encoding: str) -> io.BytesIO:
+    """A stdout like a real pipe: it raises on text it cannot encode."""
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding=encoding, errors="strict"))
+    return raw
+
+
+def _frames(raw: io.BytesIO) -> list[dict[str, Any]]:
+    sys.stdout.flush()
+    return [json.loads(line) for line in raw.getvalue().decode("ascii").splitlines()]
+
+
+def _call(msg_id: int) -> str:
+    return json.dumps({
+        "jsonrpc": "2.0", "id": msg_id, "method": "tools/call",
+        "params": {"name": "t", "arguments": {}},
+    })
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "ascii"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "plain",
+        "café 中文 \U0001f9ec",
+        "text from a PDF font map: \ud835 end",       # a lone surrogate cannot be encoded as UTF-8
+    ],
+    ids=["ascii", "non-ascii", "lone-surrogate"],
+)
+async def test_reply_is_written_whatever_the_text_and_the_stdout_encoding(
+    monkeypatch: pytest.MonkeyPatch, encoding: str, text: str
+) -> None:
+    raw = _strict_stdout(monkeypatch, encoding)
+
+    async def handler(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return text_result({"text": text})
+
+    server = McpStdioServer(name="cosci", version="0.1.0", tools=[], handler=handler)
+    await server._handle_line(_call(7))
+
+    (frame,) = _frames(raw)                  # decode("ascii") above: the frame is pure ASCII
+    assert frame["id"] == 7
+    assert json.loads(frame["result"]["content"][0]["text"]) == {"text": text}
+
+
+async def test_result_that_cannot_be_serialised_is_answered_with_an_internal_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Silence here hangs the agent CLI until its own timeout."""
+    raw = _strict_stdout(monkeypatch, "utf-8")
+
+    async def handler(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("bad"):
+            return {"content": [], "isError": False, "meta": {("tuple", "key"): 1}}
+        return text_result("fine")
+
+    server = McpStdioServer(name="cosci", version="0.1.0", tools=[], handler=handler)
+    bad = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "t", "arguments": {"bad": True}}})
+    await server._handle_line(bad)
+    await server._handle_line(_call(2))
+
+    first, second = _frames(raw)
+    assert first["id"] == 1
+    assert first["error"]["code"] == INTERNAL_ERROR
+    assert "result" not in first
+    assert second["id"] == 2 and second["result"]["isError"] is False     # the server carries on
 
 
 # --------------------------------------------------------------------------- #

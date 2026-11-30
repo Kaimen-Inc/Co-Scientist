@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from co_scientist.config import Config
+from co_scientist.tests.fakes.net import LOCAL_UI
 from co_scientist.web.app import create_app
 
 
@@ -21,7 +22,7 @@ def supervisor(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
 
 
 def _post(cfg: Config):
-    client = TestClient(create_app(cfg))
+    client = TestClient(create_app(cfg), base_url=LOCAL_UI)
     return client.post("/sessions/new", data={"goal": "cure x"}, follow_redirects=False)
 
 

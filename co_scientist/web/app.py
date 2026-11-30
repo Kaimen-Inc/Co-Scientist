@@ -24,6 +24,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sse_starlette.sse import EventSourceResponse
+from structlog.contextvars import get_contextvars
 
 from .. import ids
 from ..config import Config, load_config
@@ -37,11 +38,20 @@ from ..storage.repos import hypotheses as hyp_repo
 from ..storage.repos import reviews as rev_repo
 from ..storage.repos import sessions as sess_repo
 from ..storage.repos import transcripts as tx_repo
+from .guard import HostAndOriginGuard
 from .sanitize import render_markdown
 
 log = get_logger("web")
 HERE = Path(__file__).parent
 TEMPLATES = Jinja2Templates(directory=HERE / "templates")
+
+# Bounds on what the (unauthenticated) UI accepts. The budget ceiling scales with
+# the configured default, so raising `[run] budget_usd` raises what the form allows.
+MAX_TEXT_CHARS = 10_000
+MAX_ID_CHARS = 200
+MAX_N_INITIAL = 50
+MAX_WALL_CLOCK_SECONDS = 7 * 24 * 3600
+MAX_BUDGET_FACTOR = 10
 
 
 def create_app(cfg: Config | None = None) -> FastAPI:
@@ -60,6 +70,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     # from a request handler must be held here until it finishes.
     background_runs: set[asyncio.Task[None]] = set()
     app.state.background_runs = background_runs
+    app.add_middleware(HostAndOriginGuard, allowed_hosts=[cfg.web_ui.host])
+    max_budget_usd = MAX_BUDGET_FACTOR * cfg.run.budget_usd
 
     # Static
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
@@ -76,17 +88,22 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.get("/sessions/new", response_class=HTMLResponse)
     async def new_session_form(request: Request) -> HTMLResponse:
         return TEMPLATES.TemplateResponse(
-            request, "new_session.html", {"default_budget": cfg.run.budget_usd}
+            request, "new_session.html",
+            {"default_budget": cfg.run.budget_usd, "max_budget": max_budget_usd},
         )
 
     @app.post("/sessions/new")
     async def create_session(
         request: Request,
-        goal: str = Form(...),
-        preferences: str = Form(""),
-        budget_usd: float = Form(cfg.run.budget_usd),
-        n_initial: int = Form(3),
-        wall_clock_seconds: int = Form(cfg.run.wall_clock_seconds),
+        goal: str = Form(..., max_length=MAX_TEXT_CHARS),
+        preferences: str = Form("", max_length=MAX_TEXT_CHARS),
+        budget_usd: float = Form(
+            cfg.run.budget_usd, gt=0, le=max_budget_usd, allow_inf_nan=False
+        ),
+        n_initial: int = Form(3, ge=1, le=MAX_N_INITIAL),
+        wall_clock_seconds: int = Form(
+            cfg.run.wall_clock_seconds, gt=0, le=MAX_WALL_CLOCK_SECONDS
+        ),
     ) -> RedirectResponse:
         from ..agents.supervisor import Supervisor
         from ..llm.provider import check_backend
@@ -113,8 +130,16 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                     goal=goal, preferences_text=preferences or None,
                     n_initial=n_initial, wall_clock_seconds=wall_clock_seconds,
                 )
-            except Exception:
-                log.exception("background_run_failed")
+            except Exception as e:
+                # The Supervisor binds the session id into the log context as soon
+                # as the row exists, so the failure can be announced on that
+                # session's live feed. A run that dies earlier has no id yet.
+                log.exception("background_run_failed", goal=goal[:120])
+                if session_id := get_contextvars().get("session_id"):
+                    await GLOBAL_BUS.publish(
+                        session_id, "session_failed",
+                        {"error": f"{type(e).__name__}: {e}"[:200]},
+                    )
 
         # No durable session id exists yet; the run inserts the row, and the
         # user finds it in the listing the redirect lands on.
@@ -162,7 +187,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                     "session": session,
                     "h": h,
                     "reviews": reviews,
-                    "full_text_html": render_markdown(h.full_text or ""),
+                    "full_text_html": await asyncio.to_thread(
+                        render_markdown, h.full_text or ""
+                    ),
                 },
             )
         finally:
@@ -196,7 +223,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                 "overview.html",
                 {
                     "session": session,
-                    "overview_html": render_markdown(overview_md),
+                    "overview_html": await asyncio.to_thread(render_markdown, overview_md),
                     "overview_md": overview_md,
                 },
             )
@@ -286,9 +313,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.post("/api/sessions/{session_id}/feedback")
     async def api_feedback(
         session_id: str,
-        text: str = Form(...),
+        text: str = Form(..., max_length=MAX_TEXT_CHARS),
         kind: FeedbackKind = Form("directive"),
-        target_id: str = Form(""),
+        target_id: str = Form("", max_length=MAX_ID_CHARS),
     ) -> JSONResponse:
         conn = await db_mod.connect(cfg)
         try:
