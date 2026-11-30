@@ -1,9 +1,11 @@
 """Web fetch: pull a URL, extract clean text, cache on disk by URL hash.
 
 - HTML → trafilatura.extract
-- PDF (Content-Type or .pdf suffix) → pypdf text extraction
-- Cap: 5 MB by default; 5 redirects max
-- Cache: data/artifacts/<session>/papers/<sha1(url)>.json (survives resume)
+- PDF (recognised by its %PDF- header, not by the declared type) → pypdf text extraction
+- Other text formats (plain text, JSON, XML, CSV) are returned as decoded text
+- Cap: 5 MB by default, counted on the bytes the server sent: compressed responses are
+  refused rather than inflated; 5 redirects max, each checked before it is requested
+- Cache: data/artifacts/<session>/papers/<sha1(url)>.json (survives resume), best effort
 """
 
 from __future__ import annotations
@@ -11,53 +13,84 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import os
+import re
 import socket
+import tempfile
 import time
+from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 
 from ..config import Config
 from ..ids import url_hash
+from ..logging import get_logger
 from .base import ToolCtx, ToolResult
+
+log = get_logger("tools.web_fetch")
+
+_MAX_REDIRECTS = 5
 
 
 def _is_private_ip(host: str) -> bool:
-    """Return True if `host` resolves to any private / loopback / link-local /
-    reserved IP. Used to block SSRF against the metadata service and intranet
-    targets even when the user-supplied URL passes the scheme check.
+    """Return True unless every address `host` resolves to is publicly routable.
+
+    Blocks SSRF against the metadata service and intranet targets even when the
+    user-supplied URL passes the scheme check. "Publicly routable" is
+    `ip.is_global`, which also excludes the shared address space (100.64.0.0/10,
+    where some clouds put their metadata service) that the older private /
+    loopback / link-local list missed; multicast is global but never a web server.
+    A name that does not resolve is refused: we cannot show it is safe.
     """
     try:
         infos = socket.getaddrinfo(host, None)
-    except OSError:
-        # If we can't resolve, be conservative: refuse.
+    except (OSError, UnicodeError, ValueError):
         return True
     for info in infos:
-        addr = info[4][0]
         try:
-            ip = ipaddress.ip_address(addr.split("%")[0])
+            ip = ipaddress.ip_address(str(info[4][0]).split("%")[0])
         except ValueError:
-            continue
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        ):
             return True
-    return False
+        if not ip.is_global or ip.is_multicast:
+            return True
+    return not infos
+
+
+async def _check_url(url: httpx.URL) -> str | None:
+    """Why `url` must not be requested, or None. The host checked is the one httpx
+    will connect to, because both come from the same parsed URL."""
+    if url.scheme not in ("http", "https"):
+        return "URL must start with http(s)"
+    if not url.host:
+        return "URL has no host"
+    if url.port is not None and not 0 < url.port < 65536:
+        return f"invalid port {url.port}"
+    if await asyncio.to_thread(_is_private_ip, url.host):
+        return "URL resolves to a private/loopback address"
+    return None
+
+
+def _error(message: str, **content: Any) -> ToolResult:
+    return ToolResult(is_error=True, error_message=message, content=content or None)
+
+
+@dataclass
+class _Page:
+    url: str
+    status: int
+    content_type: str
+    body: bytes
 
 
 class WebFetchTool:
     name = "web_fetch"
     description = (
         "Fetch a URL and return its main text content (HTML → cleaned text; PDF → extracted text). "
-        "Returns {url, title?, text, content_type, status, bytes}. "
+        "Returns {url, requested_url?, title?, text, content_type, status, bytes}; "
+        "requested_url is present when the page redirected. "
         "Use after web_search / arxiv_search / pubmed_search to read the actual content."
     )
     input_schema: dict[str, Any] = {
@@ -79,24 +112,20 @@ class WebFetchTool:
 
     async def call(self, args: dict[str, Any], ctx: ToolCtx) -> ToolResult:
         t0 = time.monotonic()
-        url = args.get("url", "").strip()
+        url = str(args.get("url") or "").strip()
         max_chars = int(args.get("max_chars") or 30_000)
-        if not url.startswith(("http://", "https://")):
-            return ToolResult(is_error=True, error_message="URL must start with http(s)")
 
-        # SSRF guard. We re-check after each hop via an httpx event_hook so a
-        # redirect can't bounce us to 169.254.169.254 / 127.0.0.1 / RFC1918.
-        host = urlsplit(url).hostname or ""
-        if not host:
-            return ToolResult(is_error=True, error_message="URL has no host")
-        if await asyncio.to_thread(_is_private_ip, host):
-            return ToolResult(
-                is_error=True,
-                error_message="URL resolves to a private/loopback address",
-            )
+        # SSRF guard: parse once and check the very URL we will request. Redirects
+        # are followed by hand in _download so every hop is checked as well.
+        try:
+            target = httpx.URL(url)
+        except (httpx.InvalidURL, ValueError) as e:     # ValueError: a lone surrogate from JSON "\ud800"
+            return _error(f"invalid URL: {e}")
+        if (blocked := await _check_url(target)) is not None:
+            return _error(blocked)
 
         cached = await self._read_cache(ctx, url)
-        if cached is not None:
+        if cached is not None and (cached.get("text") or "").strip():     # older versions cached blanks
             cached = self._truncate(cached, max_chars)
             return ToolResult(
                 content=cached,
@@ -104,97 +133,110 @@ class WebFetchTool:
                 result_bytes=len(json.dumps(cached)),
             )
 
-        max_bytes = self._cfg.web_fetch.max_bytes
-
-        async def _check_redirect(response: httpx.Response) -> None:
-            loc = response.headers.get("location")
-            if not loc:
-                return
-            next_url = httpx.URL(loc) if loc.startswith(("http://", "https://")) else response.url.join(loc)
-            next_host = next_url.host
-            if not next_host or await asyncio.to_thread(_is_private_ip, next_host):
-                raise httpx.RequestError(
-                    "redirect to private/loopback address blocked",
-                    request=response.request,
-                )
-
         try:
-            # Stream so we can abort on size-overflow without buffering the
-            # full body in memory.
-            async with (
-                httpx.AsyncClient(
-                    timeout=self._cfg.web_fetch.timeout_seconds,
-                    follow_redirects=True,
-                    max_redirects=5,
-                    headers={"User-Agent": self._cfg.web_fetch.user_agent},
-                    event_hooks={"response": [_check_redirect]},
-                ) as client,
-                client.stream("GET", url) as r,
-            ):
-                if r.status_code >= 400:
-                    return ToolResult(
-                        is_error=True,
-                        error_message=f"HTTP {r.status_code}",
-                        content={"url": url, "status": r.status_code},
-                    )
-                # Reject upfront if server advertises a too-large body.
-                cl = r.headers.get("content-length")
-                if cl is not None:
-                    try:
-                        if int(cl) > max_bytes:
-                            return ToolResult(
-                                is_error=True,
-                                error_message=f"response too large ({cl} bytes advertised)",
-                            )
-                    except ValueError:
-                        pass
-
-                chunks: list[bytes] = []
-                total = 0
-                async for chunk in r.aiter_bytes():
-                    total += len(chunk)
-                    if total > max_bytes:
-                        return ToolResult(
-                            is_error=True,
-                            error_message=f"response too large (>{max_bytes} bytes, stopped streaming)",
-                        )
-                    chunks.append(chunk)
-                body = b"".join(chunks)
-                final_url = str(r.url)
-                status = r.status_code
-                headers = r.headers
+            page = await self._download(target, url)
         except httpx.HTTPError as e:
-            return ToolResult(is_error=True, error_message=f"fetch failed: {e}")
+            return _error(f"fetch failed: {e}")
+        if isinstance(page, ToolResult):
+            return page
 
-        ct = (headers.get("Content-Type") or "").lower()
-        is_pdf = "application/pdf" in ct or url.lower().endswith(".pdf")
+        kind = _kind(page.content_type, page.body)
+        if kind == "binary":
+            return _error(f"unsupported content type: {page.content_type or 'unknown'}")
         try:
-            if is_pdf:
-                text = await asyncio.to_thread(_extract_pdf, body)
+            if kind == "pdf":
+                text = await asyncio.to_thread(_extract_pdf, page.body)
                 title: str | None = None
+            elif kind == "html":
+                html = _decode(page.body, page.content_type, html=True)
+                text, title = await asyncio.to_thread(_extract_html, html, url)
             else:
-                text, title = await asyncio.to_thread(
-                    _extract_html, body.decode("utf-8", errors="replace"), url
-                )
+                text, title = _decode(page.body, page.content_type, html=False), None
         except Exception as e:
-            return ToolResult(
-                is_error=True, error_message=f"extraction failed: {e}"
+            return _error(f"extraction failed: {e}")
+        text, title = _scrub(text), _scrub(title) or None
+        if not text.strip():
+            return _error(
+                "no readable text could be extracted "
+                "(a script-rendered page, a scanned PDF, or an empty document)"
             )
 
         payload: dict[str, Any] = {
-            "url": final_url,
+            "url": page.url,
             "title": title,
             "text": text,
-            "content_type": ct,
-            "status": status,
-            "bytes": total,
+            "content_type": page.content_type,
+            "status": page.status,
+            "bytes": len(page.body),
         }
+        if page.url != url:
+            payload["requested_url"] = url      # the URL the model asked for is as citable as where it landed
         await self._write_cache(ctx, url, payload)
         payload = self._truncate(payload, max_chars)
         return ToolResult(
             content=payload,
             duration_ms=int((time.monotonic() - t0) * 1000),
             result_bytes=len(json.dumps(payload)),
+        )
+
+    # ----------------------------- network ------------------------------- #
+
+    async def _download(self, target: httpx.URL, url: str) -> _Page | ToolResult:
+        """GET `target`, following up to _MAX_REDIRECTS redirects by hand so that each
+        hop is checked before it is requested and a redirect's body is never read."""
+        async with httpx.AsyncClient(
+            timeout=self._cfg.web_fetch.timeout_seconds,
+            follow_redirects=False,
+            # Ask for the bytes as they are: the size cap below binds on what is read,
+            # so a response that expands on decoding must not get past it.
+            headers={"User-Agent": self._cfg.web_fetch.user_agent, "Accept-Encoding": "identity"},
+        ) as client:
+            for hop in range(_MAX_REDIRECTS + 1):
+                async with client.stream("GET", target) as r:
+                    if not r.is_redirect:
+                        return await self._read(r, url)
+                    if hop == _MAX_REDIRECTS:
+                        return _error(f"too many redirects (more than {_MAX_REDIRECTS})")
+                    try:
+                        target = r.url.join(r.headers["location"])
+                    except (httpx.InvalidURL, ValueError) as e:
+                        return _error(f"invalid redirect target: {e}")
+                    if (blocked := await _check_url(target)) is not None:
+                        return _error(f"redirect blocked: {blocked}")
+        raise AssertionError("unreachable")
+
+    async def _read(self, r: httpx.Response, url: str) -> _Page | ToolResult:
+        max_bytes = self._cfg.web_fetch.max_bytes
+        if r.status_code >= 400:
+            return _error(f"HTTP {r.status_code}", url=url, status=r.status_code)
+        encoding = [t.strip().lower() for t in r.headers.get("content-encoding", "").split(",")]
+        if any(t not in ("", "identity") for t in encoding):
+            return _error(
+                f"unsupported Content-Encoding: {r.headers['content-encoding']!r} "
+                "(refusing to decompress)"
+            )
+        # Reject upfront if server advertises a too-large body.
+        cl = r.headers.get("content-length")
+        if cl is not None:
+            try:
+                if int(cl) > max_bytes:
+                    return _error(f"response too large ({cl} bytes advertised)")
+            except ValueError:
+                pass
+
+        # Stream so we can abort on size-overflow without buffering the full body.
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in r.aiter_bytes():
+            total += len(chunk)
+            if total > max_bytes:
+                return _error(f"response too large (>{max_bytes} bytes, stopped streaming)")
+            chunks.append(chunk)
+        return _Page(
+            url=str(r.url),
+            status=r.status_code,
+            content_type=(r.headers.get("Content-Type") or "").lower(),
+            body=b"".join(chunks),
         )
 
     # ----------------------------- cache --------------------------------- #
@@ -209,29 +251,47 @@ class WebFetchTool:
         )
 
     async def _read_cache(self, ctx: ToolCtx, url: str) -> dict[str, Any] | None:
+        """The cached payload, or None: an unreadable or truncated entry is a miss."""
         p = self._cache_path(ctx, url)
-        if p is None or not p.exists():
+        if p is None:
             return None
 
-        def _do() -> dict[str, Any]:
-            return json.loads(p.read_text())
+        def _do() -> dict[str, Any] | None:
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            return data if isinstance(data, dict) else None
 
         return await asyncio.to_thread(_do)
 
     async def _write_cache(
         self, ctx: ToolCtx, url: str, payload: dict[str, Any]
     ) -> None:
+        """Best effort: the page was fetched, so a cache that cannot be written (disk
+        full, read-only, a concurrent writer) must not turn that into a failure."""
         p = self._cache_path(ctx, url)
         if p is None:
             return
 
         def _do() -> None:
             p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.with_suffix(p.suffix + ".tmp")
-            tmp.write_text(json.dumps(payload, default=str, ensure_ascii=False))
-            tmp.replace(p)
+            # A temp file of its own per writer, so concurrent fetches of one URL
+            # cannot replace each other's file out from under the rename.
+            fd, name = tempfile.mkstemp(dir=p.parent, prefix=p.name, suffix=".tmp")
+            tmp = Path(name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    # ensure_ascii: text with a lone surrogate cannot be written as UTF-8
+                    f.write(json.dumps(payload, default=str, ensure_ascii=True))
+                tmp.replace(p)
+            finally:
+                tmp.unlink(missing_ok=True)
 
-        await asyncio.to_thread(_do)
+        try:
+            await asyncio.to_thread(_do)
+        except Exception as e:
+            log.warning("web_fetch_cache_write_failed", path=str(p), error=repr(e))
 
     @staticmethod
     def _truncate(payload: dict[str, Any], max_chars: int) -> dict[str, Any]:
@@ -242,7 +302,60 @@ class WebFetchTool:
 
 
 # --------------------------------------------------------------------------- #
-# Extractors (sync; run via to_thread)
+# Content handling (sync; the extractors run via to_thread)
+
+_CHARSET_PARAM = re.compile(r"charset\s*=\s*[\"']?([^\s;\"']+)", re.IGNORECASE)
+_META_CHARSET = re.compile(rb"<meta[^>]{0,300}?charset\s*=\s*[\"']?\s*([A-Za-z0-9_.:\-]+)", re.IGNORECASE)
+
+
+def _kind(content_type: str, body: bytes) -> str:
+    """"pdf", "html", "text" or "binary". The bytes decide: servers mislabel PDFs as
+    octet-stream or text/html, and serve HTML without a type."""
+    mime = content_type.split(";", 1)[0].strip()
+    head = body[:1024]
+    # The header opens the file; the spec lets it sit up to 1 KB in, which we only
+    # believe from a server that calls it a PDF (an HTML page may quote "%PDF-").
+    if head.lstrip(b"\xef\xbb\xbf\x00 \t\r\n").startswith(b"%PDF-") or (
+        mime == "application/pdf" and b"%PDF-" in head
+    ):
+        return "pdf"
+    if mime in ("text/html", "application/xhtml+xml"):
+        return "html"
+    if mime.startswith(("image/", "audio/", "video/", "font/")):
+        return "binary"
+    if mime.startswith("text/") or mime.endswith(("/json", "+json", "/xml", "+xml")):
+        return "text"
+    if body[:2048].lstrip().lower().startswith((b"<!doctype html", b"<html")):
+        return "html"
+    return "binary" if b"\0" in body[:4096] else "text"
+
+
+def _decode(body: bytes, content_type: str, *, html: bool) -> str:
+    """Decode with the charset the server declared, then the one the page declares,
+    else UTF-8. Never raises: undecodable bytes become U+FFFD."""
+    labels = []
+    if m := _CHARSET_PARAM.search(content_type):
+        labels.append(m[1])
+    if html and (m := _META_CHARSET.search(body[:4096])):
+        labels.append(m[1].decode("ascii", "ignore"))
+    for label in labels:
+        try:
+            return body.decode(label, errors="replace")
+        except LookupError:
+            continue
+    return body.decode("utf-8", errors="replace")
+
+
+def _scrub(text: str | None) -> str:
+    """Replace lone UTF-16 surrogates, which PDF font maps emit and neither UTF-8 nor
+    the JSON the tool result is serialised into can carry."""
+    if not text:
+        return ""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return text
 
 
 def _extract_html(html: str, url: str) -> tuple[str, str | None]:
