@@ -54,6 +54,7 @@ from ..storage.repos import hypotheses as hyp_repo
 from ..storage.repos import reviews as rev_repo
 from ..storage.repos import sessions as sess_repo
 from ..storage.repos import tasks as task_repo
+from ..storage.session_lock import SessionBusy, SessionLock
 from ..tools.registry import ToolRegistry
 from .base import AgentDeps, BaseAgent
 from .evolution import EvolutionAgent
@@ -104,10 +105,12 @@ class Supervisor:
     ) -> str:
         conn = await db_mod.connect(self.cfg)
         session_id: str | None = None
+        lock: SessionLock | None = None
         try:
             if resume_session_id is None:
                 session = await self._create_session(conn, goal, preferences_text, wall_clock_seconds)
                 session_id = session.id
+                lock = self._lock(session.id)
                 bind(session_id=session.id)
                 log.info(
                     "session_started",
@@ -133,6 +136,8 @@ class Supervisor:
 
                 await self._enqueue_initial_tasks(conn, session.id, n_initial)
             else:
+                # Before anything is touched: a run that is alive owns its leases.
+                lock = self._lock(resume_session_id)
                 session = await self._reopen_session(
                     conn, resume_session_id, wall_clock_seconds, n_initial
                 )
@@ -168,7 +173,20 @@ class Supervisor:
                     await sess_repo.set_status(conn, session_id, "failed")
             raise
         finally:
+            if lock is not None:
+                lock.release()
             await conn.close()
+
+    def _lock(self, session_id: str) -> SessionLock:
+        """The session's lock, held until the caller releases it.
+
+        One process runs a session at a time. `resume` takes a session back from
+        the run that owned it, so it must first be sure that run is gone.
+        """
+        lock = SessionLock(self.cfg, session_id)
+        if not lock.acquire():
+            raise SessionBusy(f"session {session_id} is already running in another process")
+        return lock
 
     # ----------------------------- session bootstrap ----------------------------- #
 
@@ -220,9 +238,10 @@ class Supervisor:
     ) -> Session:
         """Make a paused, interrupted or finished session ready to run again.
 
-        Resuming means the run that owned the session is gone, so everything it
-        held is taken back: leases last minutes and would otherwise strand its
-        in-flight tasks, and a session with no pending work looks finished.
+        Resuming means the run that owned the session is gone (the caller holds
+        its lock, so none is alive), so everything it held is taken back: leases
+        last minutes and would otherwise strand its in-flight tasks, and a
+        session with no pending work looks finished.
         Whatever the last stop cancelled comes back too, or a session that was
         aborted, or ran out of time or budget, would find nothing to do.
         """

@@ -34,6 +34,7 @@ from co_scientist.storage.repos import hypotheses as hyp_repo
 from co_scientist.storage.repos import sessions as sess_repo
 from co_scientist.storage.repos import tasks as task_repo
 from co_scientist.storage.repos import transcripts as transcripts_repo
+from co_scientist.storage.session_lock import SessionBusy, SessionLock
 
 SID = "ses_sup"
 
@@ -109,6 +110,9 @@ def at_loop_entry(tmp_cfg, monkeypatch) -> Callable[[], Awaitable[dict[str, Any]
     async def fake_loop(self, conn, deps, session, tracker):
         seen["tasks"] = await task_repo.count_by_status(conn, session.id)
         seen["session"] = await sess_repo.fetch(conn, session.id)
+        probe = SessionLock(tmp_cfg, session.id)         # another process asking, in effect
+        seen["lock_free_inside"] = probe.acquire()
+        probe.release()
         return StopReason.IDLE
 
     async def no_finalize(self, *args, **kwargs):
@@ -212,6 +216,89 @@ async def test_resume_brings_back_the_tasks_a_stop_cancelled(conn, at_loop_entry
     ) as cur:
         row = await cur.fetchone()
     assert tuple(row) == ("pending", 2, None, None, None, None), "attempts are kept, the rest reset"
+
+
+async def test_resume_refuses_a_session_another_process_is_running(
+    tmp_cfg, conn, at_loop_entry
+) -> None:
+    """`pause` leaves the original run alive and asleep. A `resume` that took the
+    session back from it requeued its draining tasks and started a second loop, so
+    both claimed from one queue and every task ran, and was paid for, twice."""
+    await _session(conn, status="paused")
+    await _task(conn, "claimed", status="leased")
+    await _task(conn, "running", status="in_progress")
+    live_run = SessionLock(tmp_cfg, SID)
+    assert live_run.acquire()
+
+    with pytest.raises(SessionBusy, match=f"{SID} is already running in another process"):
+        await at_loop_entry()
+
+    assert await task_repo.count_by_status(conn, SID) == {"leased": 1, "in_progress": 1}
+    session = await sess_repo.fetch(conn, SID)
+    assert session is not None and session.status == "paused"
+    live_run.release()
+
+
+async def test_a_resumed_session_is_locked_while_it_runs_and_free_after(
+    tmp_cfg, conn, at_loop_entry
+) -> None:
+    await _session(conn)
+    await _task(conn, "k1")
+
+    seen = await at_loop_entry()
+
+    assert seen["lock_free_inside"] is False
+    after = SessionLock(tmp_cfg, SID)
+    assert after.acquire() is True
+    after.release()
+
+
+async def test_a_new_session_is_locked_while_it_runs(tmp_cfg, monkeypatch) -> None:
+    """Otherwise `resume` of a session that is only just starting would take it
+    over."""
+    inside: list[bool] = []
+
+    async def loop(self, conn, deps, session, tracker):
+        probe = SessionLock(tmp_cfg, session.id)
+        inside.append(probe.acquire())
+        probe.release()
+        return StopReason.IDLE
+
+    async def plan(self, deps, session, goal, preferences_text):
+        return ResearchPlan(objective=goal)
+
+    async def no_finalize(self, *args, **kwargs):
+        return None
+
+    monkeypatch.setattr(Supervisor, "_main_loop", loop)
+    monkeypatch.setattr(Supervisor, "_parse_goal", plan)
+    monkeypatch.setattr(Supervisor, "_finalize", no_finalize)
+    monkeypatch.setattr(supervisor_mod, "get_provider", lambda *a, **k: MagicMock())
+
+    sid = await Supervisor(tmp_cfg).run_session("a goal")
+
+    assert inside == [False]
+    after = SessionLock(tmp_cfg, sid)
+    assert after.acquire() is True
+    after.release()
+
+
+async def test_the_lock_is_released_when_the_run_fails(tmp_cfg, conn, monkeypatch) -> None:
+    await _session(conn)
+    await _task(conn, "k1")
+
+    async def loop(self, *args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(Supervisor, "_main_loop", loop)
+    monkeypatch.setattr(supervisor_mod, "get_provider", lambda *a, **k: MagicMock())
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await Supervisor(tmp_cfg).run_session("", resume_session_id=SID)
+
+    after = SessionLock(tmp_cfg, SID)
+    assert after.acquire() is True
+    after.release()
 
 
 async def test_a_session_aborted_early_runs_its_tasks_when_resumed(

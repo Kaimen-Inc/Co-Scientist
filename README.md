@@ -178,6 +178,14 @@ co-scientist eval [agent]     # run the rubric eval bundle (offline mode optiona
 co-scientist tools list       # show every registered tool the agents can call
 ```
 
+`pause` lets the running process finish the tasks it has started and then wait.
+`abort` cancels the tasks in flight and ends the run, and the session keeps the `aborted` status.
+`resume` picks a session up again, whatever stopped it: a pause, an abort, a crash, or a run that reached its wall-clock or budget limit.
+It takes the session back from a run that is gone, requeues the tasks that stop cancelled or left half done, and gives the run a fresh wall clock.
+The spend limits still apply to the whole session.
+Only one process runs a session at a time.
+If another process still has it, `resume` unpauses a paused session (that process carries on) and refuses any other.
+
 The dashboard has no login, so it only answers requests addressed to `localhost`, to an IP address, or to the host name it was started with (`--host`).
 It also refuses form posts that come from another site.
 A reverse proxy or tunnel that presents a different name gets a 403.

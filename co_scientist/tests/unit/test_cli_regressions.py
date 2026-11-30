@@ -30,6 +30,7 @@ from co_scientist.models.session import SessionStatus
 from co_scientist.storage import db as db_mod
 from co_scientist.storage.repos import feedback as fb_repo
 from co_scientist.storage.repos import sessions as sess_repo
+from co_scientist.storage.session_lock import SessionLock
 from co_scientist.tests.fakes.net import LOCAL_UI
 from co_scientist.web.app import create_app
 
@@ -466,6 +467,7 @@ def test_load_config_names_the_malformed_file(h: Harness) -> None:
         pytest.param(["report", "ses_x"], 1, "No final overview yet for ses_x", id="report"),
         pytest.param(["pause", "ses_x"], 1, "No session ses_x", id="pause"),
         pytest.param(["abort", "ses_x"], 1, "No session ses_x", id="abort"),
+        pytest.param(["resume", "ses_x"], 1, "No session ses_x", id="resume"),
         pytest.param(["feedback", "ses_x", "text"], 1, "No session ses_x", id="feedback"),
     ],
 )
@@ -509,17 +511,96 @@ class FakeSupervisor:
             await conn.close()
 
 
-@pytest.mark.parametrize("argv", [["run", "a goal"], ["resume", "ses_x"]])
-def test_run_and_resume_apply_migrations_before_the_supervisor_starts(
-    h: Harness, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+def test_run_applies_migrations_before_the_supervisor_starts(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
     monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", FakeSupervisor)
 
-    result = h.invoke(*argv)
+    result = h.invoke("run", "a goal")
 
     assert_exit(result, 0)
     assert "Done." in result.output
+
+
+def test_resume_hands_a_known_session_to_the_supervisor(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = h.add_session("ses_known", status="aborted")
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", FakeSupervisor)
+
+    result = h.invoke("resume", sid)
+
+    assert_exit(result, 0)
+    assert "Done." in result.output
+
+
+def test_resume_reports_an_unknown_session_before_it_checks_the_backend(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no key set the backend check came first, so a mistyped id was answered
+    with a complaint about credentials, and with one set it died in a traceback."""
+    h.init_db()
+
+    def backend_check(cfg) -> None:
+        raise AssertionError("the backend was checked for a session that does not exist")
+
+    monkeypatch.setattr(cli_mod, "_require_backend", backend_check)
+
+    result = h.invoke("resume", "ses_typo")
+
+    assert_exit(result, 1)
+    assert "No session ses_typo" in result.output
+    assert "Traceback" not in result.output
+
+
+@pytest.fixture
+def live_run(h: Harness, monkeypatch: pytest.MonkeyPatch):
+    """Another `co-scientist` process that is running the session: it holds the lock."""
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+    held: list[SessionLock] = []
+
+    def running(sid: str) -> None:
+        lock = SessionLock(h.cfg, sid)
+        assert lock.acquire()
+        held.append(lock)
+
+    yield running
+    for lock in held:
+        lock.release()
+
+
+def test_resume_unpauses_a_session_that_another_process_is_running(
+    h: Harness, live_run
+) -> None:
+    """`pause` leaves the run alive and asleep until the status changes. Starting a
+    second loop beside it doubled its work and its spend."""
+    sid = h.add_session(status="paused")
+    live_run(sid)
+
+    result = h.invoke("resume", sid)
+
+    assert_exit(result, 0)
+    assert "another process" in flat(result.output)
+    assert h.session_status(sid) == "running"
+
+
+@pytest.mark.parametrize("status", ["running", "aborted"])
+def test_resume_refuses_a_session_another_process_is_still_running(
+    h: Harness, live_run, status: SessionStatus
+) -> None:
+    sid = h.add_session(status=status)
+    live_run(sid)
+
+    result = h.invoke("resume", sid)
+
+    assert_exit(result, 1)
+    output = flat(result.output)
+    assert "already running in another process" in output
+    assert status in output
+    assert h.session_status(sid) == status
+    assert "Done." not in output
 
 
 @pytest.mark.usefixtures("backends_ready")
