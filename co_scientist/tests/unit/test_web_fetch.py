@@ -8,10 +8,14 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import socket
+import ssl
+import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import httpcore
 import httpx
 import pytest
 
@@ -19,7 +23,7 @@ from co_scientist.config import Config
 from co_scientist.tests.fakes.net import fake_dns, mock_http
 from co_scientist.tools.base import ToolCtx, ToolResult
 from co_scientist.tools.urls import extract_urls
-from co_scientist.tools.web_fetch import WebFetchTool
+from co_scientist.tools.web_fetch import WebFetchTool, _CannotPin, _client, _pin, _Pinned
 
 PUBLIC = {
     "pub.example": ["93.184.216.34"],
@@ -45,6 +49,17 @@ def dns(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return fake_dns(monkeypatch, PUBLIC)
 
 
+@pytest.fixture(autouse=True)
+def proxies(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """The proxy settings the process sees, empty unless a test fills them in: a proxy in
+    the developer's environment changes how requests are made. httpx binds `getproxies`
+    when it is imported, so it is replaced there as well as in urllib."""
+    settings: dict[str, str] = {}
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: settings)
+    monkeypatch.setattr("httpx._utils.getproxies", lambda: settings)
+    return settings
+
+
 def _ctx(cfg: Config, session: str | None = "ses_wf") -> ToolCtx:
     return ToolCtx(cfg=cfg, session_id=session)
 
@@ -59,11 +74,17 @@ def _html(body: bytes = PAGE, headers: dict[str, str] | None = None) -> httpx.Re
     )
 
 
+def _named(req: httpx.Request) -> str:
+    """The URL the tool meant to fetch. The request itself is made to an address, with
+    the name in the Host header."""
+    return f"{req.url.scheme}://{req.headers['host']}{req.url.raw_path.decode()}"
+
+
 def _page_and_record(seen: list[str]) -> Callable[[httpx.Request], httpx.Response]:
     """A handler that answers with a page and notes the URL it was asked for."""
 
     def handler(req: httpx.Request) -> httpx.Response:
-        seen.append(str(req.url))
+        seen.append(_named(req))
         return _html()
 
     return handler
@@ -153,7 +174,7 @@ async def test_redirect_into_a_private_address_is_blocked(
     seen: list[str] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
-        seen.append(str(req.url))
+        seen.append(_named(req))
         return httpx.Response(302, headers={"location": location})
 
     mock_http(monkeypatch, handler)
@@ -212,9 +233,11 @@ async def test_redirect_chain_is_capped(cfg: Config, monkeypatch: pytest.MonkeyP
 @pytest.mark.asyncio
 async def test_each_hop_is_resolved_and_checked(cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     lookups = fake_dns(monkeypatch, PUBLIC)
+    connected: list[tuple[str, str]] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
-        if req.url.host == "doi.example":
+        connected.append((req.url.host, req.headers["host"]))
+        if req.headers["host"] == "doi.example":
             return httpx.Response(302, headers={"location": "https://pub.example/article"})
         return _html()
 
@@ -223,6 +246,467 @@ async def test_each_hop_is_resolved_and_checked(cfg: Config, monkeypatch: pytest
 
     assert not res.is_error
     assert lookups == ["doi.example", "pub.example"]
+    assert connected == [("93.184.216.35", "doi.example"), ("93.184.216.34", "pub.example")]
+
+
+# --------------------------------------------------------------------------- #
+# DNS rebinding: the request goes to the address that was checked
+
+V6 = "2606:2800:220:1:248:1893:25c8:1946"
+V4 = "93.184.216.34"
+
+
+def _rebinding_dns(monkeypatch: pytest.MonkeyPatch, public: str) -> list[str]:
+    """Every name resolves to `public` the first time and to loopback ever after, as
+    a rebinding attacker's DNS server does. Returns the names looked up."""
+    lookups: list[str] = []
+
+    def getaddrinfo(host, port=None, *args, **kwargs):
+        lookups.append(host)
+        addr = public if len(lookups) == 1 else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (addr, port or 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    return lookups
+
+
+@pytest.mark.asyncio
+async def test_the_request_goes_to_the_address_that_was_checked(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check used to resolve the name and httpx resolved it again to connect, so
+    an answer of "public" for one and "loopback" for the other reached the local
+    network. The name is resolved once and the connection made to that answer."""
+    lookups = _rebinding_dns(monkeypatch, V4)
+    connected: list[tuple[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        connected.append((req.url.host, req.headers["host"]))
+        return _html()
+
+    mock_http(monkeypatch, handler)
+    res = await _fetch(cfg, "http://rebind.example/a")
+
+    assert not res.is_error
+    assert connected == [(V4, "rebind.example")]
+    assert lookups == ["rebind.example"]
+    assert res.content["url"] == "http://rebind.example/a"      # cited by name, not by address
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "table", "address", "host_header", "tls_name"),
+    [
+        pytest.param(
+            "https://pub.example:8443/a?q=1", PUBLIC, "93.184.216.34",
+            "pub.example:8443", "pub.example", id="port-and-query",
+        ),
+        pytest.param(
+            "https://bücher.example/a", {"xn--bcher-kva.example": ["93.184.216.40"]},
+            "93.184.216.40", "xn--bcher-kva.example", "xn--bcher-kva.example", id="idn-a-label",
+        ),
+        pytest.param(
+            "http://v6.example/a", {"v6.example": [V6]}, V6, "v6.example", "v6.example", id="ipv6",
+        ),
+        pytest.param(
+            "https://93.184.216.34/a", {}, "93.184.216.34",
+            "93.184.216.34", "93.184.216.34", id="ipv4-literal",
+        ),
+        pytest.param(
+            "http://[2606:4700:4700::1111]/a", {}, "2606:4700:4700::1111",
+            "[2606:4700:4700::1111]", "2606:4700:4700::1111", id="ipv6-literal",
+        ),
+    ],
+)
+async def test_the_name_is_kept_for_the_host_header_and_tls(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch, url: str, table: dict[str, list[str]],
+    address: str, host_header: str, tls_name: str,
+) -> None:
+    """Connecting to an address must not change what is asked for or whose certificate
+    is accepted."""
+    lookups = fake_dns(monkeypatch, table)
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return _html()
+
+    mock_http(monkeypatch, handler)
+    res = await _fetch(cfg, url)
+
+    assert not res.is_error
+    (req,) = seen
+    assert req.url.host == address
+    assert req.headers["host"] == host_header
+    assert req.extensions["sni_hostname"] == tls_name
+    assert req.url.raw_path == httpx.URL(url).raw_path
+    assert len(lookups) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_next_address_is_tried_when_one_refuses_the_connection(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dual-stack name whose IPv6 does not work must still load, as it does for a
+    browser, so one dead address is not the end of the fetch."""
+    fake_dns(monkeypatch, {"dual.example": [V6, V4]})
+    tried: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        tried.append(req.url.host)
+        if req.url.host == V6:
+            raise httpx.ConnectError("network is unreachable", request=req)
+        return _html()
+
+    mock_http(monkeypatch, handler)
+    res = await _fetch(cfg, "https://dual.example/a")
+
+    assert not res.is_error
+    assert tried == [V6, V4]
+
+
+@pytest.mark.asyncio
+async def test_every_address_refusing_is_a_failed_fetch(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_dns(monkeypatch, {"down.example": [V6, V4]})
+    tried: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        tried.append(req.url.host)
+        raise httpx.ConnectTimeout("timed out", request=req)
+
+    mock_http(monkeypatch, handler)
+    res = await _fetch(cfg, "https://down.example/a")
+
+    assert res.is_error
+    assert "fetch failed" in (res.error_message or "")
+    assert tried == [V6, V4]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_tls_handshake_is_a_failed_fetch_whatever_httpcore_does_with_it(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The declared floor, httpcore 1.0.5, lets the ssl error out of the handshake as it
+    is instead of wrapping it in an httpx one, so a certificate that does not match the name
+    escaped the tool as an exception and the model was told only that the tool had failed."""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        raise ssl.SSLCertVerificationError(
+            1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: Hostname mismatch"
+        )
+
+    mock_http(monkeypatch, handler)
+    res = await _fetch(cfg, "https://pub.example/a")
+
+    assert res.is_error
+    assert "fetch failed" in (res.error_message or "")
+    assert "Hostname mismatch" in (res.error_message or "")
+
+
+@pytest.mark.asyncio
+async def test_the_next_address_is_tried_when_the_tls_handshake_fails(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A handshake that fails is a connection that did not open, as it is for a newer
+    httpcore, which wraps the ssl error in a ConnectError."""
+    fake_dns(monkeypatch, {"dual.example": [V6, V4]})
+    tried: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        tried.append(req.url.host)
+        if req.url.host == V6:
+            raise ssl.SSLError(1, "[SSL: SSLV3_ALERT_HANDSHAKE_FAILURE] handshake failure")
+        return _html()
+
+    mock_http(monkeypatch, handler)
+    res = await _fetch(cfg, "https://dual.example/a")
+
+    assert not res.is_error
+    assert tried == [V6, V4]
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_says_what_happened_though_it_carries_no_message(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timeout's str() is empty, so the model used to be told only that something failed."""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("", request=req)
+
+    mock_http(monkeypatch, handler)
+    res = await _fetch(cfg, "https://pub.example/a")
+
+    assert res.error_message == "fetch failed: ConnectTimeout"
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_was_sent_is_not_sent_to_a_second_address(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a connection that never opened is retried elsewhere."""
+    fake_dns(monkeypatch, {"slow.example": [V6, V4]})
+    tried: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        tried.append(req.url.host)
+        raise httpx.ReadTimeout("no answer", request=req)
+
+    mock_http(monkeypatch, handler)
+    res = await _fetch(cfg, "https://slow.example/a")
+
+    assert res.is_error
+    assert tried == [V6]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attributes", ["Domain=pub.example", "Domain=.pub.example", "Secure"])
+async def test_a_cookie_set_for_the_site_comes_back_on_the_redirect(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch, attributes: str
+) -> None:
+    """A site that sets a cookie and redirects to itself until it comes back (a consent
+    or session check) must load. The request is made to an address, and a cookie for
+    Domain=pub.example does not match an address, so the jar dropped it and the redirect
+    looped until "too many redirects"."""
+    sent: list[str | None] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sent.append(req.headers.get("cookie"))
+        if "ok=1" in (req.headers.get("cookie") or ""):
+            return _html()
+        return httpx.Response(
+            302, headers={"location": "https://pub.example/a",
+                          "set-cookie": f"ok=1; Path=/; {attributes}"},
+        )
+
+    mock_http(monkeypatch, handler)
+    res = await _fetch(cfg, "https://pub.example/a")
+
+    assert not res.is_error, res.error_message
+    assert sent == [None, "ok=1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("configured", "first", "last"), [(30, 5.0, 30.0), (2, 2.0, 2.0)])
+async def test_a_dead_address_does_not_use_up_the_whole_timeout(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch, configured: int, first: float, last: float
+) -> None:
+    """An address that drops packets would otherwise hold the first attempt for the
+    whole timeout, and the tool's own deadline fell before the next address was tried.
+    Only an address with another behind it is capped: the last one gets the whole timeout."""
+    cfg.web_fetch.timeout_seconds = configured
+    fake_dns(monkeypatch, {"dual.example": [V6, V4]})
+    attempts: list[tuple[str, float]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        attempts.append((req.url.host, req.extensions["timeout"]["connect"]))
+        if req.url.host == V6:
+            raise httpx.ConnectTimeout("", request=req)
+        return _html()
+
+    mock_http(monkeypatch, handler)
+    res = await _fetch(cfg, "https://dual.example/a")
+
+    assert not res.is_error
+    assert attempts == [(V6, first), (V4, last)]
+
+
+@pytest.mark.asyncio
+async def test_the_only_address_gets_the_whole_connect_timeout(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """httpcore's connect timeout covers the TCP connect and the TLS handshake. A cap on an
+    address that nothing follows would cut off a slow host that the configured timeout allows."""
+    cfg.web_fetch.timeout_seconds = 30
+    attempts: list[float] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        attempts.append(req.extensions["timeout"]["connect"])
+        return _html()
+
+    mock_http(monkeypatch, handler)
+    res = await _fetch(cfg, "https://pub.example/a")
+
+    assert not res.is_error
+    assert attempts == [30.0]
+
+
+@pytest.mark.asyncio
+async def test_a_name_that_does_not_resolve_is_not_called_private(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mistyped domain used to be reported as an internal address, so the model did not
+    retry the right spelling."""
+    fake_dns(monkeypatch, {})
+
+    res = await _fetch(cfg, "https://no-such-name.example/")
+
+    assert res.is_error
+    assert "resolve" in (res.error_message or "")
+    assert "private" not in (res.error_message or "")
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_was_not_checked_is_never_connected_to() -> None:
+    """The transport fails closed: a request for a host `_resolve_public` did not vet (a
+    bug in some later code path) must not fall back to resolving the name itself."""
+    reached: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        reached.append(req)
+        return httpx.Response(200)
+
+    pinned = _Pinned(httpx.MockTransport(handler))
+    with pytest.raises(httpx.ConnectError):
+        await pinned.handle_async_request(httpx.Request("GET", "https://unchecked.example/"))
+    assert reached == []
+
+
+@pytest.mark.asyncio
+async def test_a_name_with_any_private_address_is_refused_whole(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The public answer next to a private one must not be a way in."""
+    fake_dns(monkeypatch, {"mixed.example": [V4, "127.0.0.1"]})
+    seen: list[str] = []
+    mock_http(monkeypatch, _page_and_record(seen))
+
+    res = await _fetch(cfg, "https://mixed.example/")
+
+    assert res.is_error
+    assert seen == []
+
+
+def _record_pools(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """Answer every request that reaches an httpcore connection pool with the page, and
+    note which kind of pool took it and the host it was addressed to. No socket opens."""
+    seen: list[tuple[str, str]] = []
+
+    async def handle(
+        self: httpcore.AsyncConnectionPool, request: httpcore.Request
+    ) -> httpcore.Response:
+        seen.append((type(self).__name__, request.url.host.decode("ascii")))
+        return httpcore.Response(200, headers=[(b"content-type", b"text/html")], content=PAGE)
+
+    monkeypatch.setattr(httpcore.AsyncConnectionPool, "handle_async_request", handle)
+    return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "url", "pool", "addressed_to"),
+    [
+        pytest.param({}, "https://pub.example/a", "AsyncConnectionPool", "93.184.216.34", id="no-proxy"),
+        pytest.param(
+            {"http": "http://proxy.example:3128"}, "https://pub.example/a",
+            "AsyncConnectionPool", "93.184.216.34", id="a-proxy-for-another-scheme",
+        ),
+        pytest.param(
+            {"https": "http://proxy.example:3128", "no": "pub.example"}, "https://pub.example/a",
+            "AsyncConnectionPool", "93.184.216.34", id="a-host-excluded-by-no-proxy",
+        ),
+        pytest.param(
+            {"https": "http://proxy.example:3128"}, "https://pub.example/a",
+            "AsyncHTTPProxy", "pub.example", id="proxied-for-its-scheme",
+        ),
+        pytest.param(
+            {"all": "http://proxy.example:3128"}, "http://pub.example/a",
+            "AsyncHTTPProxy", "pub.example", id="proxied-for-all-schemes",
+        ),
+    ],
+)
+async def test_only_a_direct_connection_is_pinned_to_the_checked_address(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch, proxies: dict[str, str],
+    settings: dict[str, str], url: str, pool: str, addressed_to: str,
+) -> None:
+    """A proxy resolves the name itself, may refuse an address in its place, and is the
+    egress policy, so a request httpx sends through one is made as written. Every other
+    request is a direct connection, whatever proxies are set for other schemes or hosts,
+    and must go to the address that was checked."""
+    proxies.update(settings)
+    seen = _record_pools(monkeypatch)
+
+    res = await _fetch(cfg, url)
+
+    assert not res.is_error
+    assert seen == [(pool, addressed_to)]
+
+
+@pytest.mark.asyncio
+async def test_a_connection_is_never_kept_for_another_request(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """httpcore pools connections by the address a request is made to. A TLS connection
+    kept for one name would serve a second name pinned to the same address, and that name's
+    certificate would never be checked (reproduced with real sockets and a certificate for
+    one name only: the second name answered 200). Each request must start its own handshake,
+    in its own name. Everything below the transport is httpcore's own mock backend."""
+    handshakes: list[str | None] = []
+
+    class Stream(httpcore.AsyncMockStream):
+        async def start_tls(
+            self, ssl_context: Any, server_hostname: str | None = None, timeout: float | None = None
+        ) -> httpcore.AsyncNetworkStream:
+            handshakes.append(server_hostname)
+            return self
+
+    class Backend(httpcore.AsyncMockBackend):
+        async def connect_tcp(self, host: str, port: int, *args: Any, **kwargs: Any) -> Any:
+            return Stream(list(self._buffer), http2=self._http2)
+
+    reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+    backend = Backend([reply, reply])       # a second reply on one connection, were it kept
+    real_init = httpcore.AsyncConnectionPool.__init__
+    monkeypatch.setattr(
+        httpcore.AsyncConnectionPool, "__init__",
+        lambda self, *a, **k: real_init(self, *a, **{**k, "network_backend": backend}),
+    )
+
+    async with _client(cfg) as client:
+        pinned = _pin(client)
+        pinned.addresses.update({"a.example": [V4], "b.example": [V4]})     # one address, two names
+        for name in ("a.example", "b.example"):
+            assert (await client.get(f"https://{name}/")).status_code == 200
+
+    assert handshakes == ["a.example", "b.example"]
+
+
+@pytest.mark.asyncio
+async def test_a_client_httpx_would_not_route_through_the_pin_is_not_used(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pin replaces an attribute that httpx keeps private. A release that stops sending
+    direct connections through it must stop the tool, not leave it connecting by name."""
+    sent: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sent.append(req)
+        return _html()
+
+    mock_http(monkeypatch, handler)
+    routed = httpx.AsyncClient._transport_for_url
+
+    def around_the_pin(self: httpx.AsyncClient, url: httpx.URL) -> httpx.AsyncBaseTransport:
+        transport = routed(self, url)
+        return transport._inner if isinstance(transport, _Pinned) else transport
+
+    monkeypatch.setattr(httpx.AsyncClient, "_transport_for_url", around_the_pin)
+
+    res = await _fetch(cfg, "https://pub.example/a")
+
+    assert res.is_error
+    assert "cannot pin" in (res.error_message or "")
+    assert sent == []
+
+
+def test_a_client_without_the_attribute_the_pin_replaces_cannot_be_pinned() -> None:
+    class AFutureClient:
+        """Keeps its direct transport under another name."""
+
+    with pytest.raises(_CannotPin):
+        _pin(AFutureClient())  # type: ignore[arg-type]
 
 
 # --------------------------------------------------------------------------- #
@@ -542,7 +1026,7 @@ async def test_second_fetch_is_served_from_the_cache(cfg: Config, monkeypatch: p
     calls: list[str] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
-        calls.append(str(req.url))
+        calls.append(_named(req))
         return _html()
 
     mock_http(monkeypatch, handler)
@@ -562,7 +1046,7 @@ async def test_requested_url_is_reported_when_it_redirects(
     cfg: Config, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def handler(req: httpx.Request) -> httpx.Response:
-        if req.url.host == "doi.example":
+        if req.headers["host"] == "doi.example":
             return httpx.Response(302, headers={"location": "https://pub.example/article/123"})
         return _html()
 
