@@ -85,6 +85,16 @@ def _require_backend(cfg) -> None:
     raise typer.Exit(1)
 
 
+def _ensure_db(cfg) -> None:
+    """Create the database and apply pending migrations before a command uses it.
+
+    `db_mod.connect` alone leaves an empty database file on a fresh data dir, and a
+    release that adds a migration would break every command until `init` is rerun:
+    the first query dies with "no such table". `init_db` is idempotent.
+    """
+    asyncio.run(db_mod.init_db(cfg))
+
+
 def _no_such_session(session_id: str) -> typer.Exit:
     """Report an unknown session id; the caller raises the returned exit."""
     console.print(f"[red]No session {escape(session_id)}[/red]")
@@ -261,6 +271,7 @@ def init(ctx: typer.Context) -> None:
 def list_sessions(ctx: typer.Context) -> None:
     """List all sessions in the local database."""
     cfg, _ = ctx.obj
+    _ensure_db(cfg)
 
     async def _run() -> list[dict]:
         conn = await db_mod.connect(cfg)
@@ -308,6 +319,7 @@ def list_sessions(ctx: typer.Context) -> None:
 def status(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
     """Show detailed status for one session."""
     cfg, _ = ctx.obj
+    _ensure_db(cfg)
 
     async def _run() -> dict:
         conn = await db_mod.connect(cfg)
@@ -385,6 +397,7 @@ def run(
         console.print(f"[yellow]{est.warning}[/yellow]")
 
     prefs = preferences_file.read_text(encoding="utf-8") if preferences_file else None
+    _ensure_db(cfg)
     from .agents.supervisor import Supervisor
 
     sup = Supervisor(cfg)
@@ -404,6 +417,7 @@ def resume(
     """Resume a paused or interrupted session."""
     cfg, _ = ctx.obj
     _require_backend(cfg)
+    _ensure_db(cfg)
     from .agents.supervisor import Supervisor
 
     sup = Supervisor(cfg)
@@ -415,6 +429,7 @@ def resume(
 def pause(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
     """Pause a running session. Workers drain; the loop sleeps until resume."""
     cfg, _ = ctx.obj
+    _ensure_db(cfg)
 
     async def _do() -> bool:
         conn = await db_mod.connect(cfg)
@@ -434,6 +449,7 @@ def pause(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
 def abort(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
     """Abort a running session. The main loop exits at the next check."""
     cfg, _ = ctx.obj
+    _ensure_db(cfg)
 
     async def _do() -> bool:
         conn = await db_mod.connect(cfg)
@@ -464,6 +480,7 @@ def feedback(
 ) -> None:
     """Inject researcher feedback into a running (or future) session."""
     cfg, _ = ctx.obj
+    _ensure_db(cfg)
     from . import ids as _ids
     from .models import SystemFeedback
     from .storage.repos import feedback as fb_repo
@@ -506,6 +523,7 @@ def report(
 ) -> None:
     """Print the final research overview for a session (when available)."""
     cfg, _ = ctx.obj
+    _ensure_db(cfg)
 
     async def _path() -> Path | None:
         conn = await db_mod.connect(cfg)
@@ -731,6 +749,7 @@ def bench_cmd(
         raise typer.Exit(2)
     judge_provider, judge_model = judge.split(":", 1)
 
+    _ensure_db(cfg)
     outcome = asyncio.run(
         run_bench(
             cfg, goal=goal, candidates=candidates,

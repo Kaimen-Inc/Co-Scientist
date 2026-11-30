@@ -423,3 +423,118 @@ def test_load_config_names_the_malformed_file(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigError, match=r"bad\.toml: "):
         load_config(bad)
+
+
+# --------------------------------------------------------------------------- #
+# Commands that touch the database apply pending migrations first.
+
+
+@pytest.mark.parametrize(
+    ("argv", "code", "message"),
+    [
+        pytest.param(["list"], 0, "No sessions yet", id="list"),
+        pytest.param(["status", "ses_x"], 1, "No session ses_x", id="status"),
+        pytest.param(["report", "ses_x"], 1, "No final overview yet for ses_x", id="report"),
+        pytest.param(["pause", "ses_x"], 1, "No session ses_x", id="pause"),
+        pytest.param(["abort", "ses_x"], 1, "No session ses_x", id="abort"),
+        pytest.param(["feedback", "ses_x", "text"], 1, "No session ses_x", id="feedback"),
+    ],
+)
+def test_db_commands_work_on_a_pristine_data_dir(
+    h: Harness, argv: list[str], code: int, message: str
+) -> None:
+    assert not h.cfg.data_dir.exists()
+
+    result = h.invoke(*argv)
+
+    assert_exit(result, code)
+    assert message in result.output
+    assert "sessions" in h.query(db_mod.table_names)
+
+
+@pytest.mark.parametrize("argv", [["list", "--help"], ["run", "--help"], ["version"], ["estimate"]])
+def test_commands_that_do_not_touch_the_db_leave_the_data_dir_alone(
+    h: Harness, argv: list[str]
+) -> None:
+    result = h.invoke(*argv)
+
+    assert_exit(result, 0)
+    assert not h.cfg.data_dir.exists()
+
+
+class FakeSupervisor:
+    """Touches the database the way the real Supervisor does first, and never calls a model."""
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+
+    async def run_session(self, goal: str, *, resume_session_id: str | None = None, **kwargs):
+        conn = await db_mod.connect(self.cfg)
+        try:
+            if resume_session_id is None:
+                await sess_repo.insert(conn, make_session("ses_fake", goal=goal))
+                return "ses_fake"
+            await sess_repo.fetch(conn, resume_session_id)
+            return resume_session_id
+        finally:
+            await conn.close()
+
+
+@pytest.mark.parametrize("argv", [["run", "a goal"], ["resume", "ses_x"]])
+def test_run_and_resume_apply_migrations_before_the_supervisor_starts(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", FakeSupervisor)
+
+    result = h.invoke(*argv)
+
+    assert_exit(result, 0)
+    assert "Done." in result.output
+
+
+def test_bench_applies_pending_migrations_before_running(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An upgrade that adds migrations must not need a manual `init` before `bench`."""
+    h.init_db()
+
+    async def downgrade(conn) -> None:
+        await conn.executescript(
+            "DROP TABLE bench_matches; DROP TABLE bench_candidates; DROP TABLE bench_runs;"
+            "DELETE FROM schema_migrations WHERE version >= 3;"
+        )
+
+    h.query(downgrade)
+
+    async def fake_run_bench(cfg, *, candidates, **kwargs) -> BenchOutcome:
+        conn = await db_mod.connect(cfg)
+        try:
+            # Columns added by migrations 0004 and 0005 respectively.
+            await conn.execute("SELECT goldset_label FROM bench_runs")
+            await conn.execute("SELECT mode FROM bench_candidates")
+        finally:
+            await conn.close()
+        rows = [
+            {
+                "label": c.label, "model": c.model, "mode": c.mode, "n_hypotheses": 1,
+                "wins": 1, "losses": 0, "mean_elo": 1200.0, "cost_usd": 0.0,
+                "mean_latency_ms": 5,
+            }
+            for c in candidates
+        ]
+        return BenchOutcome("bench_x", rows, 0, 0.0, "artifacts/bench_x.json")
+
+    monkeypatch.setattr("co_scientist.bench.run_bench", fake_run_bench)
+
+    result = h.invoke("bench", "a goal", "-c", "a=openrouter:m1", "-c", "b=openrouter:m2")
+
+    assert_exit(result, 0)
+
+
+def test_web_app_creates_the_database_on_startup(h: Harness) -> None:
+    assert not h.cfg.data_dir.exists()
+
+    with TestClient(create_app(h.cfg)) as client:
+        assert client.get("/").status_code == 200
+        assert client.get("/api/sessions/ses_nope").status_code == 404
