@@ -81,7 +81,7 @@ class PubmedSearchTool:
     async def _esearch(
         self, client: httpx.AsyncClient, query: str, n: int, sort: str, api_key: str | None
     ) -> list[str]:
-        params = {
+        params: dict[str, str | int] = {
             "db": "pubmed",
             "term": query,
             "retmode": "json",

@@ -445,7 +445,7 @@ def _content_to_dicts(content) -> list[dict[str, Any]]:
         if t == "text":
             out.append({"type": "text", "text": getattr(b, "text", "")})
         elif t == "tool_use":
-            d = {
+            tool_use: dict[str, Any] = {
                 "type": "tool_use",
                 "id": getattr(b, "id", ""),
                 "name": getattr(b, "name", ""),
@@ -453,14 +453,16 @@ def _content_to_dicts(content) -> list[dict[str, Any]]:
             }
             provider_fields = getattr(b, "provider_fields", None)
             if isinstance(provider_fields, dict) and provider_fields:
-                d["provider_fields"] = provider_fields
-            out.append(d)
+                tool_use["provider_fields"] = provider_fields
+            out.append(tool_use)
         elif t == "thinking":
-            d: dict[str, Any] = {"type": "thinking", "thinking": getattr(b, "thinking", "")}
+            thinking: dict[str, Any] = {
+                "type": "thinking", "thinking": getattr(b, "thinking", ""),
+            }
             sig = getattr(b, "signature", None)
             if sig:
-                d["signature"] = sig
-            out.append(d)
+                thinking["signature"] = sig
+            out.append(thinking)
         elif t == "redacted_thinking":
             data = getattr(b, "data", None)
             if data:

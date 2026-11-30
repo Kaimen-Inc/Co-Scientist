@@ -80,6 +80,17 @@ async def test_index_of_a_different_dim_is_rebuilt_not_reused(tmp_cfg) -> None:
     assert reopened.n == 1
 
 
+@pytest.mark.asyncio
+async def test_using_the_store_before_loading_it_fails_with_a_clear_error(tmp_cfg) -> None:
+    store = FaissStore(tmp_cfg, "ses_unloaded", dim=4)
+
+    assert store.n == 0
+    with pytest.raises(RuntimeError, match="load_or_create"):
+        await store.add("a", _vec(1, 4))
+    with pytest.raises(RuntimeError, match="load_or_create"):
+        await store.search(_vec(1, 4))
+
+
 # ----------------------------- embedder fallback ----------------------------- #
 
 

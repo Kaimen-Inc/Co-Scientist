@@ -9,7 +9,7 @@ prose.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -25,6 +25,7 @@ from co_scientist.llm.types import (
     TextBlock,
     ToolUseBlock,
 )
+from co_scientist.tools.registry import ToolRegistry
 
 RECORD_TOOL = {"name": "record_hypothesis", "description": "", "input_schema": {}}
 SEARCH_TOOL = {"name": "pubmed_search", "description": "", "input_schema": {}}
@@ -86,8 +87,10 @@ def _ctx() -> CallContext:
 
 
 async def _run(provider: FakeProvider, spec: AgentCallSpec, **kw: Any):
+    # Captured mode never touches the registry, so `None` makes any use loud.
+    no_registry = cast(ToolRegistry, None)
     return await run_tool_loop(
-        provider, spec=spec, ctx=_ctx(), registry=None, max_iters=8, **kw,
+        provider, spec=spec, ctx=_ctx(), registry=no_registry, max_iters=8, **kw,
     )
 
 

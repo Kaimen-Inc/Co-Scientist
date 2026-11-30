@@ -56,7 +56,7 @@ def test_get_provider_returns_openrouter_by_default() -> None:
     with patch("openai.AsyncOpenAI"):
         p = get_provider(cfg, db=MagicMock(), budget=MagicMock())
     # OpenRouter speaks chat.completions, so it rides the OpenAI client.
-    assert type(p).__name__ == "OpenAIClient"
+    assert isinstance(p, OpenAIClient)
     assert p._provider_name == "openrouter"
 
 
@@ -94,7 +94,7 @@ def test_get_provider_returns_openai_when_configured() -> None:
     cfg.secrets.OPENAI_API_KEY = "sk-fake"
     with patch("openai.AsyncOpenAI"):
         p = get_provider(cfg, db=MagicMock(), budget=MagicMock())
-    assert type(p).__name__ == "OpenAIClient"
+    assert isinstance(p, OpenAIClient)
     assert p._provider_name == "openai"
 
 
@@ -104,7 +104,7 @@ def test_get_provider_unknown_falls_back_to_the_default() -> None:
     cfg.secrets.OPENROUTER_API_KEY = "sk-or-fake"
     with patch("openai.AsyncOpenAI"):
         p = get_provider(cfg, db=MagicMock(), budget=MagicMock())
-    assert type(p).__name__ == "OpenAIClient"
+    assert isinstance(p, OpenAIClient)
     assert p._provider_name == "openrouter"
 
 

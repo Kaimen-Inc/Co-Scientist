@@ -272,7 +272,7 @@ class RankingAgent(BaseAgent):
         version called `reconstruct_n(0, n)` for every pair, materialising
         the full N×dim matrix just to read two rows.
         """
-        if store is None or store.index is None or store.n == 0:
+        if store is None or store.n == 0:
             return None
         i = store.offset_of(a.id)
         j = store.offset_of(b.id)

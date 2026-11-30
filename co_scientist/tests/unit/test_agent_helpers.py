@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from co_scientist.agents.generation import _filter_to_seen_urls, _render_hypothesis_md
 from co_scientist.agents.reflection import _render_review_md
 
 
 def test_citation_url_filter_keeps_only_seen() -> None:
-    citations = [
+    citations: list[dict[str, Any]] = [
         {"title": "A", "url": "https://a.example/paper1"},
         {"title": "B", "url": "https://hallucinated.example/paper2"},
         {"title": "C", "url": "https://c.example/paper3"},

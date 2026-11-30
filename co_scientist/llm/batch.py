@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from anthropic import AsyncAnthropic
+from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
+from anthropic.types.messages.batch_create_params import Request
 
 from ..config import Config
 from ..logging import get_logger
@@ -104,22 +106,19 @@ class BatchPool:
         batch = list(self._pending)
         self._pending.clear()
 
-        requests = []
+        requests: list[Request] = []
         for m in batch:
-            req: dict[str, Any] = {
-                "custom_id": m.custom_id,
-                "params": {
-                    "model": m.model,
-                    "max_tokens": m.max_tokens,
-                    "messages": [{"role": "user", "content": m.prompt}],
-                },
+            params: MessageCreateParamsNonStreaming = {
+                "model": m.model,
+                "max_tokens": m.max_tokens,
+                "messages": [{"role": "user", "content": m.prompt}],
             }
             if m.system:
-                req["params"]["system"] = m.system
-            requests.append(req)
+                params["system"] = m.system
+            requests.append({"custom_id": m.custom_id, "params": params})
 
         try:
-            create = self._client.messages.batches.create  # type: ignore[attr-defined]
+            create = self._client.messages.batches.create
         except AttributeError:
             log.warning("batch_api_not_available_in_sdk", n=len(batch))
             # Re-enqueue so caller can retry synchronously elsewhere.
@@ -154,7 +153,7 @@ class BatchPool:
         remaining: list[BatchHandle] = []
         for h in self._handles:
             try:
-                retrieve = self._client.messages.batches.retrieve  # type: ignore[attr-defined]
+                retrieve = self._client.messages.batches.retrieve
             except AttributeError:
                 # SDK doesn't support batches — drop quietly
                 continue

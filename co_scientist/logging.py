@@ -15,6 +15,7 @@ from typing import Any
 
 import structlog
 from structlog.contextvars import bind_contextvars, clear_contextvars, unbind_contextvars
+from structlog.typing import EventDict, Processor, WrappedLogger
 
 __all__ = [
     "add_session_sink",
@@ -26,12 +27,12 @@ __all__ = [
 ]
 
 
-def _add_ts(_logger, _name, event_dict):  # type: ignore[no-untyped-def]
+def _add_ts(_logger: WrappedLogger, _name: str, event_dict: EventDict) -> EventDict:
     event_dict.setdefault("ts", int(time.time() * 1000))
     return event_dict
 
 
-_processors_pre = [
+_processors_pre: list[Processor] = [
     structlog.contextvars.merge_contextvars,
     structlog.processors.add_log_level,
     _add_ts,

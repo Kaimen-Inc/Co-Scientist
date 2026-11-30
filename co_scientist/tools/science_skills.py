@@ -60,7 +60,7 @@ def parse_skill_md(skill_dir: Path) -> SkillMeta | None:
     m = _FRONT_MATTER_RE.match(body)
     if m:
         try:
-            import yaml  # type: ignore[import-not-found]
+            import yaml
 
             front = yaml.safe_load(m.group(1)) or {}
         except Exception:

@@ -63,13 +63,11 @@ class VoyageEmbedder:
 
         client = voyageai.Client(api_key=api_key)
 
-        def _call() -> list[list[float]]:
+        def _call() -> np.ndarray:
             res = client.embed(texts, model=self.model, input_type="document")
-            return res.embeddings
+            return np.asarray(res.embeddings, dtype="float32")
 
-        vecs = await asyncio.to_thread(_call)
-        arr = np.asarray(vecs, dtype="float32")
-        return _l2_normalize(arr)
+        return _l2_normalize(await asyncio.to_thread(_call))
 
 
 # --------------------------------------------------------------------------- #
@@ -104,7 +102,7 @@ class OpenAIEmbedder:
             raise RuntimeError("OPENAI_API_KEY not set; cannot use OpenAIEmbedder")
 
         try:
-            import openai  # type: ignore[import-not-found]
+            import openai
         except ImportError as e:  # pragma: no cover
             raise RuntimeError("pip install openai (or co-scientist[openai]) to use the fallback") from e
 

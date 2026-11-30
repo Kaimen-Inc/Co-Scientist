@@ -36,7 +36,7 @@ def _is_private_ip(host: str) -> bool:
         # If we can't resolve, be conservative: refuse.
         return True
     for info in infos:
-        addr = info[4][0]
+        addr = str(info[4][0])
         try:
             ip = ipaddress.ip_address(addr.split("%")[0])
         except ValueError:
