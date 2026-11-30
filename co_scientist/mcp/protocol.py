@@ -135,7 +135,17 @@ class McpStdioServer:
             })
             return
 
-        await self._send({"jsonrpc": "2.0", "id": msg_id, "result": result})
+        try:
+            await self._send({"jsonrpc": "2.0", "id": msg_id, "result": result})
+        except Exception as e:
+            # A result that cannot be serialised must still be answered: the client
+            # waits for this id until its own timeout otherwise. Serialisation fails
+            # before anything is written, so the stream is still in step.
+            log(f"[mcp] could not send the result of {method}: {e!r}")
+            await self._send({
+                "jsonrpc": "2.0", "id": msg_id,
+                "error": {"code": INTERNAL_ERROR, "message": f"could not send result: {e!r}"},
+            })
 
     async def _dispatch(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "initialize":
@@ -171,7 +181,10 @@ class McpStdioServer:
         raise _RpcError(METHOD_NOT_FOUND, f"unsupported method: {method}")
 
     async def _send(self, payload: dict[str, Any]) -> None:
-        line = json.dumps(payload, ensure_ascii=False, default=str)
+        # ensure_ascii: the frame is pure ASCII, so no stdout encoding can reject it.
+        # With raw text, one lone surrogate (PDF font maps emit them) or a non-UTF-8
+        # locale made the write raise, the reply was never sent and the client hung.
+        line = json.dumps(payload, ensure_ascii=True, default=str)
         async with self._out_lock:
             sys.stdout.write(line + "\n")
             sys.stdout.flush()
