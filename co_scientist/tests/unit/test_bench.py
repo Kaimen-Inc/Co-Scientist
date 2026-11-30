@@ -566,6 +566,45 @@ async def test_crashed_bench_leaves_its_session_failed(tmp_cfg, conn) -> None:
 
 
 @pytest.mark.asyncio
+async def test_cancelled_bench_leaves_nothing_that_looks_live(tmp_cfg, conn) -> None:
+    """Ctrl-C reaches run_bench as CancelledError, which is not an Exception.
+
+    The handler for failures never ran, so the bench row and its private session
+    stayed `running` with their tasks unfinished: `co-scientist list` showed a
+    live run forever and `resume` would have picked it up.
+    """
+    import asyncio
+
+    async def interrupted(self, task):
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_bench(tmp_cfg, interrupted)
+
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["aborted"]
+    assert await _scalars(conn, "SELECT status FROM sessions") == ["aborted"]
+    runnable = "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'leased', 'in_progress')"
+    assert await _scalars(conn, runnable) == [0]
+
+
+@pytest.mark.asyncio
+async def test_bench_cancelled_during_the_tournament_is_aborted_too(tmp_cfg, conn) -> None:
+    import asyncio
+
+    with (
+        patch(
+            "co_scientist.bench.runner._run_cross_tournament",
+            side_effect=asyncio.CancelledError,
+        ),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await _run_bench(tmp_cfg, _insert_hypothesis)
+
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["aborted"]
+    assert await _scalars(conn, "SELECT status FROM sessions") == ["aborted"]
+
+
+@pytest.mark.asyncio
 async def test_crash_before_the_session_exists_surfaces_as_itself(tmp_cfg, conn) -> None:
     with (
         patch(

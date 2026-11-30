@@ -283,13 +283,15 @@ async def run_bench(
             artifact_path=artifact_path,
         )
     except Exception as e:
-        await conn.execute(
-            "UPDATE bench_runs SET status='failed', updated_at=? WHERE id=?",
-            (datetime.now(UTC).isoformat(), bench_id_),
-        )
-        await conn.commit()
-        await _retire_bench_session(conn, session_id, "failed")
+        await _close_out_bench(conn, bench_id_, session_id, "failed")
         log.exception("bench_failed", err=str(e))
+        raise
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        # Ctrl-C reaches a running bench as CancelledError, which is not an
+        # Exception. Not BaseException: awaiting while a coroutine is closed
+        # (GeneratorExit) is an error of its own.
+        await _close_out_bench(conn, bench_id_, session_id, "aborted")
+        log.warning("bench_aborted")
         raise
     finally:
         await conn.close()
@@ -870,6 +872,18 @@ async def _insert_bench_row(
          json.dumps(snapshot, default=str)),
     )
     await conn.commit()
+
+
+async def _close_out_bench(
+    conn: aiosqlite.Connection, bench_id_: str, session_id: str, status: str
+) -> None:
+    """Mark a bench that did not finish, and retire its private session the same way."""
+    await conn.execute(
+        "UPDATE bench_runs SET status=?, updated_at=? WHERE id=?",
+        (status, datetime.now(UTC).isoformat(), bench_id_),
+    )
+    await conn.commit()
+    await _retire_bench_session(conn, session_id, status)
 
 
 async def _retire_bench_session(
