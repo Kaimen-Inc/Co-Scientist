@@ -20,6 +20,7 @@ from co_scientist import ids
 from co_scientist.agents import supervisor as supervisor_mod
 from co_scientist.agents.base import AgentDeps
 from co_scientist.agents.supervisor import NotResumable, Supervisor
+from co_scientist.llm.budgets import BudgetExceeded, TokenBudget
 from co_scientist.models import (
     Hypothesis,
     ResearchPlan,
@@ -255,6 +256,110 @@ async def test_a_benchs_private_session_cannot_be_resumed(conn, at_loop_entry) -
     assert await task_repo.count_by_status(conn, SID) == {"cancelled": 1}
     session = await sess_repo.fetch(conn, SID)
     assert session is not None and session.status == "done"
+
+
+async def _spent(conn, agent: str, usd: float, *, tokens: int = 1_500) -> None:
+    """One paid call by `agent`, recorded the way the model clients do."""
+    await transcripts_repo.insert(conn, Transcript(
+        id=ids.transcript_id(), session_id=SID, task_id=None, agent=agent, action="a",
+        model="m", input_tokens=tokens - 500, output_tokens=500, cost_usd=usd,
+        started_at=_now(), finished_at=_now(), artifact_path="t.json",
+    ))
+    await sess_repo.add_usage(conn, SID, tokens, usd)
+
+
+class _AdmittingLLM:
+    """A model client that asks the budget first, as the real ones do."""
+
+    def __init__(self, budget: TokenBudget) -> None:
+        self.budget = budget
+        self.paid_calls = 0
+
+    async def call(self, spec: Any, ctx: Any) -> Any:
+        await self.budget.admit(ctx.agent, est_tokens=1_000, est_usd=10.0)
+        self.paid_calls += 1
+        return MagicMock()
+
+
+class _PaidMetaReview:
+    """The final overview, reduced to the model call it makes."""
+
+    def __init__(self, deps: AgentDeps) -> None:
+        self.deps = deps
+
+    async def execute(self, task: Task) -> TaskResult:
+        ctx = MagicMock(agent="metareview")
+        await self.deps.llm.call(MagicMock(), ctx)
+        return TaskResult(kind="final_overview_generated", extra={"overview_path": "o.md"})
+
+
+async def test_a_resumed_run_starts_from_what_the_session_already_spent(
+    tmp_cfg, conn, monkeypatch
+) -> None:
+    """The spend caps are counted in memory, so a new process began with an empty
+    ledger: a session resumed at 99 of 100 USD admitted every call as if nothing had
+    been spent, and each agent's share began again from nothing."""
+    await _session(conn)
+    await _task(conn, "k1")
+    await _spent(conn, "generation", 60.0)
+    await _spent(conn, "ranking", 39.0)
+    budgets: list[TokenBudget] = []
+
+    def provider(cfg: Any, *, db: Any, budget: TokenBudget) -> Any:
+        budgets.append(budget)
+        return MagicMock()
+
+    monkeypatch.setattr(supervisor_mod, "get_provider", provider)
+
+    async def idle_loop(self, *args: Any, **kwargs: Any) -> StopReason:
+        return StopReason.IDLE
+
+    async def no_finalize(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(Supervisor, "_main_loop", idle_loop)
+    monkeypatch.setattr(Supervisor, "_finalize", no_finalize)
+
+    await Supervisor(tmp_cfg).run_session("", resume_session_id=SID)
+
+    (budget,) = budgets
+    snap = budget.snapshot()
+    assert snap["_global"]["used_usd"] == pytest.approx(99.0)
+    assert snap["_global"]["used_tokens"] == 3_000
+    assert snap["generation"]["used_usd"] == pytest.approx(60.0)
+    assert snap["ranking"]["used_usd"] == pytest.approx(39.0)
+    with pytest.raises(BudgetExceeded, match="session budget exhausted"):
+        await budget.admit("evolution", est_tokens=1_000, est_usd=2.0)
+    with pytest.raises(BudgetExceeded, match="share exhausted"):
+        await budget.admit("generation", est_tokens=1, est_usd=0.01)
+
+
+async def test_a_session_resumed_out_of_budget_makes_no_paid_overview_call(
+    tmp_cfg, conn, monkeypatch
+) -> None:
+    """`should_stop` reads the spend from the database, so the loop ended at once, but
+    the final overview was admitted against an empty ledger and paid for, over the limit.
+    It ends as it does in a run that hits its budget: the plain overview stands in."""
+    await _session(conn)
+    await _task(conn, "k1")
+    await _spent(conn, "generation", 100.0)
+    llms: list[_AdmittingLLM] = []
+
+    def provider(cfg: Any, *, db: Any, budget: TokenBudget) -> _AdmittingLLM:
+        llms.append(_AdmittingLLM(budget))
+        return llms[-1]
+
+    monkeypatch.setattr(supervisor_mod, "get_provider", provider)
+    monkeypatch.setattr(supervisor_mod, "MetaReviewAgent", _PaidMetaReview)
+
+    await asyncio.wait_for(Supervisor(tmp_cfg).run_session("", resume_session_id=SID), timeout=10)
+
+    (llm,) = llms
+    assert llm.paid_calls == 0, "a call was paid for over the session's limit"
+    final = await sess_repo.fetch(conn, SID)
+    assert final is not None and final.status == "done"
+    assert final.final_overview, "the plain overview stands in"
+    assert final.budget_used_usd == pytest.approx(100.0)
 
 
 async def test_a_resumed_session_is_locked_while_it_runs_and_free_after(

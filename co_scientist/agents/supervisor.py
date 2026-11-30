@@ -54,6 +54,7 @@ from ..storage.repos import hypotheses as hyp_repo
 from ..storage.repos import reviews as rev_repo
 from ..storage.repos import sessions as sess_repo
 from ..storage.repos import tasks as task_repo
+from ..storage.repos import transcripts as transcripts_repo
 from ..storage.session_lock import SessionBusy, SessionLock
 from ..tools.registry import ToolRegistry
 from .base import AgentDeps, BaseAgent
@@ -155,6 +156,7 @@ class Supervisor:
                     budget_tokens=session.budget_tokens,
                     budget_usd=session.budget_usd,
                 )
+                await self._restore_spend(conn, budget, session.id)
                 llm = get_provider(self.cfg, db=conn, budget=budget)
                 tools = ToolRegistry(self.cfg).discover()
                 deps = AgentDeps(cfg=self.cfg, db=conn, llm=llm, tools=tools)
@@ -183,6 +185,26 @@ class Supervisor:
             if lock is not None:
                 lock.release()
             await conn.close()
+
+    async def _restore_spend(
+        self, conn: aiosqlite.Connection, budget: TokenBudget, session_id: str
+    ) -> None:
+        """Count what the session spent before this process, per agent.
+
+        The budget is counted in memory, so a resumed run would otherwise admit every
+        call as if nothing had been spent: the final overview of a session that ended
+        on its budget would be paid for over the limit, and each agent's share would
+        begin again from nothing. `should_stop` reads the database, so the loop alone
+        was never at risk.
+        Settling with no estimate credits the usage and reserves nothing.
+        """
+        for agent, used in (await transcripts_repo.usage_by_agent(conn, session_id)).items():
+            await budget.settle(
+                agent, est_tokens=0, est_usd=0.0,
+                actual_usd=float(used["cost_usd"]),
+                actual_input_tokens=int(used["input_tokens"]),
+                actual_output_tokens=int(used["output_tokens"]),
+            )
 
     def _lock(self, session_id: str) -> SessionLock:
         """The session's lock, held until the caller releases it.

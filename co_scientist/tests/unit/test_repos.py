@@ -16,6 +16,7 @@ from co_scientist.models import (
     Session,
     SystemFeedback,
     Task,
+    Transcript,
 )
 from co_scientist.models.hypothesis import HypothesisState
 from co_scientist.storage import db as db_mod
@@ -33,6 +34,9 @@ from co_scientist.storage.repos import (
 )
 from co_scientist.storage.repos import (
     tasks as task_repo,
+)
+from co_scientist.storage.repos import (
+    transcripts as transcripts_repo,
 )
 
 
@@ -305,6 +309,30 @@ async def test_dead_lettering_ends_the_unfinished_tasks_of_one_action_for_good(c
         "requeued": 0, "dead": 0,
     }
     assert await task_repo.dead_letter_unfinished(conn, s.id, overview, "again") == 0
+
+
+@pytest.mark.asyncio
+async def test_usage_by_agent_sums_each_agents_calls_in_one_session(conn) -> None:
+    s = await _make_session(conn)
+    other = await _make_session(conn, "ses_other")
+
+    async def call(session_id: str, agent: str, *, inp: int, out: int, usd: float) -> None:
+        await transcripts_repo.insert(conn, Transcript(
+            id=ids.transcript_id(), session_id=session_id, task_id=None, agent=agent,
+            action="a", model="m", input_tokens=inp, output_tokens=out, cost_usd=usd,
+            started_at=_now(), finished_at=_now(), artifact_path="t.json",
+        ))
+
+    await call(s.id, "generation", inp=100, out=10, usd=0.5)
+    await call(s.id, "generation", inp=200, out=20, usd=0.25)
+    await call(s.id, "ranking", inp=5, out=1, usd=0.125)
+    await call(other.id, "generation", inp=9_999, out=9_999, usd=99.0)
+
+    assert await transcripts_repo.usage_by_agent(conn, s.id) == {
+        "generation": {"input_tokens": 300, "output_tokens": 30, "cost_usd": 0.75},
+        "ranking": {"input_tokens": 5, "output_tokens": 1, "cost_usd": 0.125},
+    }
+    assert await transcripts_repo.usage_by_agent(conn, "ses_nobody") == {}
 
 
 @pytest.mark.asyncio
