@@ -268,6 +268,75 @@ def test_calls_without_research_tools_expose_none_to_the_server(
     assert mcp["mcpServers"]["cosci"]["env"]["COSCI_AGENT"] == ""
 
 
+def test_a_call_leaves_the_runners_own_claude_code_setup_out(
+    provider: ClaudeCliProvider, tmp_path: Path
+) -> None:
+    """Measured on Claude Code 2.1.332 with 33 connector servers and three hooks: a call with
+    our four tool schemas read 5,917 input tokens before, 2,617 after, and the model could
+    quote the person's global CLAUDE.md before and not after. Without these every call would
+    also be saved in their `claude --resume` list."""
+    inv = provider.build_invocation(_spec(), _ctx(), tmp_path)
+
+    assert inv.argv[inv.argv.index("--setting-sources") + 1] == "project"
+    for flag in ("--no-session-persistence", "--strict-mcp-config"):
+        assert flag in inv.argv
+
+
+def test_a_call_runs_in_its_own_empty_directory(
+    provider: ClaudeCliProvider, tmp_path: Path
+) -> None:
+    """The `project` settings source is the working directory's, so a call started from a
+    directory with a `.claude` folder or a CLAUDE.md of its own must not read it."""
+    inv = provider.build_invocation(_spec(), _ctx(), tmp_path)
+
+    assert inv.cwd == str(tmp_path)
+
+
+def test_safe_mode_is_not_used_because_it_drops_our_own_mcp_server(
+    provider: ClaudeCliProvider, tmp_path: Path
+) -> None:
+    """On 2.1.332 `--safe-mode` also disables the servers named by `--mcp-config`: the model
+    answered "No MCP tools are available in this session", so every generation call ended
+    without a record and a live run produced no hypotheses."""
+    inv = provider.build_invocation(_spec(), _ctx(), tmp_path)
+
+    assert "--safe-mode" not in inv.argv
+    assert "--bare" not in inv.argv         # it would also stop reading the OAuth login
+
+
+def test_a_call_with_no_tools_still_loads_no_mcp_server_of_the_runners(
+    provider: ClaudeCliProvider, tmp_path: Path
+) -> None:
+    """Without `--strict-mcp-config` such a call loaded every server the person has
+    configured, claude.ai connectors included, and read 66,109 input tokens for one word."""
+    inv = provider.build_invocation(_spec(tools=[]), _ctx(), tmp_path)
+
+    assert "--strict-mcp-config" in inv.argv
+    assert json.loads(inv.argv[inv.argv.index("--mcp-config") + 1]) == {"mcpServers": {}}
+    assert "--allowedTools" not in inv.argv
+
+
+@pytest.mark.parametrize("text,too_old", [
+    ("2.1.332 (Claude Code)", False),
+    ("2.1.323 (Claude Code)", False),       # the oldest release the flags are checked against
+    ("2.1.322 (Claude Code)", True),
+    ("2.1.99 (Claude Code)", True),         # numbers compare as numbers, not as text
+    ("2.0.77 (Claude Code)", True),
+    ("1.0.128 (Claude Code)", True),
+    ("2.2.0 (Claude Code)", False),
+    ("10.0.0", False),
+    ("a build that names no version", False),
+    ("", False),
+    (None, False),
+])
+def test_only_a_release_older_than_the_checked_one_is_too_old(
+    text: str | None, too_old: bool
+) -> None:
+    from co_scientist.llm.cli_backend.claude_code import is_too_old
+
+    assert is_too_old(text) is too_old
+
+
 def test_prompt_goes_over_stdin_not_argv(
     provider: ClaudeCliProvider, tmp_path: Path
 ) -> None:

@@ -1117,3 +1117,32 @@ def test_claude_cli_readiness_still_follows_its_login_record(
     # detail must not claim a subscription it did not check.
     assert "subscription" not in signed_in.detail
     assert not signed_out.ok
+
+
+@pytest.mark.parametrize("version,ready", [
+    ("2.1.332 (Claude Code)", True),
+    ("2.1.323 (Claude Code)", True),
+    ("2.1.322 (Claude Code)", False),
+    ("1.0.128 (Claude Code)", False),
+    ("a build that names no version", True),
+])
+def test_claude_cli_needs_a_release_the_isolation_flags_are_checked_against(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, ready: bool
+) -> None:
+    """Every call passes `--setting-sources` and `--no-session-persistence`. Before 2.1.101 the
+    first also made Claude Code delete old conversation history, so `doctor` and the run gate
+    refuse an older release up front instead of the first call finding out."""
+    fake = tmp_path / "claude"
+    fake.write_text(f'#!/bin/sh\necho "{version}"\n', encoding="utf-8")
+    fake.chmod(0o755)
+    cfg = Config()
+    cfg.llm.provider = "claude_cli"
+    cfg.llm.claude_cli.binary = str(fake)
+    monkeypatch.setattr("co_scientist.llm.provider._claude_signed_in", lambda: True)
+
+    status = check_backend(cfg)
+
+    assert status.ok is ready
+    assert status.authenticated                    # signed in either way: the release is the problem
+    if not ready:
+        assert "2.1.323" in status.detail and "update" in status.detail

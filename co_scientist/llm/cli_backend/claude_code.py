@@ -15,6 +15,24 @@ Translation notes, each of which is a real constraint of the headless CLI:
   never reads OAuth, which defeats the purpose of this backend.)
 - **`--tools ""`** disables every built-in tool, so all tool use flows through
   our MCP server and stays in the provenance log.
+- **The person's own Claude Code setup stays out of a research call.** Left
+  alone, `claude -p` loads their hooks, MCP servers (the claude.ai connectors
+  included), skills and CLAUDE.md, so the same call is a different call on every
+  machine, which a benchmark cannot allow, and their personal instructions go
+  to the model in every prompt. Three things prevent it: `--setting-sources
+  project` (no user settings, so no user hooks or CLAUDE.md, and OAuth still
+  works, unlike `--bare`), `--strict-mcp-config` (our server only, an empty set
+  for a call with no tools), and a working directory that is the call's own
+  empty capture directory, so no project-level `.claude` or CLAUDE.md is found
+  either. `--safe-mode` would do the same but also drops `--mcp-config`, which
+  leaves the model with no tools at all (checked on 2.1.332: "No MCP tools are
+  available in this session"). Measured on Claude Code 2.1.332 on a machine with
+  33 connector servers and three SessionStart hooks: a one-word call with no
+  tools read 66,109 input tokens before this and 647 after, and one with our
+  four tool schemas read 5,917 against 2,617.
+- **`--no-session-persistence`**: each call would otherwise be saved as a
+  session under `~/.claude/projects`, one project directory per capture
+  directory, and fill the person's `claude --resume` list.
 - Prompts go over **stdin**, not argv: meta-review prompts routinely carry
   tens of reviews and would otherwise risk the argument-length limit.
 """
@@ -22,6 +40,7 @@ Translation notes, each of which is a real constraint of the headless CLI:
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +49,27 @@ from ..retry import CliBackendError, classify_failure
 from ..routing import effort_for_thinking_tokens
 from ..types import AgentCallSpec, CallContext
 from .base import AgentCliProvider, CliInvocation, CliOutcome
+
+MIN_VERSION = (2, 1, 323)
+"""The oldest release the isolation flags are checked against.
+
+`--no-session-persistence` is first named in the changelog at 2.1.323 (the flag may be
+older). Before 2.1.101, `--setting-sources` without `user` also made Claude Code delete
+the person's conversation history older than 30 days, whatever `cleanupPeriodDays` said,
+so an older release must not be driven this way."""
+
+_VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+def is_too_old(version_text: str | None) -> bool:
+    """Whether `claude --version` names a release older than `MIN_VERSION`.
+
+    Output with no version number in it is not called too old: a build we cannot
+    read gets the benefit of the doubt, and a CLI that does not know a flag says so
+    on its first call.
+    """
+    match = _VERSION.search(version_text or "")
+    return match is not None and tuple(int(g) for g in match.groups()) < MIN_VERSION
 
 
 class ClaudeCliProvider(AgentCliProvider):
@@ -49,16 +89,22 @@ class ClaudeCliProvider(AgentCliProvider):
         # leave the agent blank when this call is not supposed to have any.
         mcp_agent = ctx.agent if research_tools else ""
 
-        mcp = self.mcp_config(
-            capture_dir=capture_dir,
-            record_tools=record_tools,
-            agent=mcp_agent,
-            ctx=ctx,
-        )
         allowed = [
             f"mcp__{self.server_label}__{name}"
             for name in [*record_tools, *research_tools]
         ]
+        # Our server only, and no server at all for a call that has no tools:
+        # the person's own MCP servers are never loaded.
+        mcp = (
+            self.mcp_config(
+                capture_dir=capture_dir,
+                record_tools=record_tools,
+                agent=mcp_agent,
+                ctx=ctx,
+            )
+            if allowed
+            else {"mcpServers": {}}
+        )
 
         argv = [
             self._binary,
@@ -69,24 +115,30 @@ class ClaudeCliProvider(AgentCliProvider):
             # Built-ins off: every tool call must go through our server so it
             # lands in the provenance log.
             "--tools", "",
+            # None of the person's own setup (hooks, MCP servers, skills,
+            # CLAUDE.md), and no session left in their `claude --resume` list.
+            # `--safe-mode` would also drop the server below: see the module docstring.
+            "--setting-sources", "project",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--mcp-config", json.dumps(mcp),
         ]
         if self._backend_cfg.replace_system_prompt:
             argv += ["--system-prompt", build_system_prompt(spec)]
         else:
             argv += ["--append-system-prompt", build_system_prompt(spec)]
         if allowed:
-            argv += [
-                "--strict-mcp-config",
-                "--mcp-config", json.dumps(mcp),
-                "--allowedTools", ",".join(allowed),
-            ]
+            argv += ["--allowedTools", ",".join(allowed)]
         # `xhigh` needs no downgrade for a model without it, unlike the API client's
         # `_supports_xhigh`: Claude Code runs the highest level the model supports at
         # or below the one given (`xhigh` runs as `high` on Opus 4.6).
         effort = effort_for_thinking_tokens(spec.route.thinking_tokens)
         argv += ["--effort", effort]
 
-        return CliInvocation(argv=argv, stdin=build_prompt(spec))
+        # The capture directory is empty and ours: run there, so the `project` settings
+        # source is empty too and no CLAUDE.md of the directory `co-scientist` was started
+        # from is read.
+        return CliInvocation(argv=argv, stdin=build_prompt(spec), cwd=str(capture_dir))
 
     # ----------------------------- parsing ----------------------------- #
 

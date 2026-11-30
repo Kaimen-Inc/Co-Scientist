@@ -333,7 +333,7 @@ subscription you already pay for. No API key is involved:
 
 | `[llm] provider` | Drives | Auth | `[models]` values |
 | --- | --- | --- | --- |
-| `claude_cli` | `claude -p` (Claude Code) | OAuth login — run `claude` once | full ids (`claude-opus-4-7`) or aliases (`opus`, `sonnet`, `haiku`) |
+| `claude_cli` | `claude -p` (Claude Code 2.1.323 or newer) | OAuth login — run `claude` once | full ids (`claude-opus-4-7`) or aliases (`opus`, `sonnet`, `haiku`) |
 | `codex_cli` | `codex exec` (Codex) | `codex login` (ChatGPT account) | Codex model ids your account is entitled to |
 
 ```toml
@@ -369,6 +369,13 @@ Every `ANTHROPIC_*`, `OPENAI_*` and `CLAUDE_CODE_USE_*` variable in your environ
 That covers API keys, custom endpoints, and the Bedrock, Vertex, Foundry, Mantle and gateway switches, so an exported credential cannot silently route a call to metered billing.
 `CLAUDE_CODE_OAUTH_TOKEN`, the subscription token, is kept.
 A test asserts this.
+
+Every `claude` call also runs with `--setting-sources project`, `--strict-mcp-config` and `--no-session-persistence`, in its own empty working directory.
+Your own Claude Code hooks, MCP servers (the claude.ai connectors included), skills and `CLAUDE.md` stay out of the research prompts, so a benchmark runs the same call on every machine and your personal instructions are not sent to the model.
+Nothing is added to your `claude --resume` list.
+On one machine with 33 connector servers and three hooks, a one-word call with no tools read 66,109 input tokens without these flags and 647 with them, and a call with the four tool schemas of a generation task read 5,917 without and 2,617 with.
+`--safe-mode` is not used: it also disables the `--mcp-config` server the record tools live in.
+These flags are checked against Claude Code 2.1.323 and newer, and `doctor` and `run` refuse an older release.
 
 ### How structured output survives without an API
 

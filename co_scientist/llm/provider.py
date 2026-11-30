@@ -280,10 +280,16 @@ class BackendStatus:
     version: str | None
     authenticated: bool
     detail: str
+    supported: bool = True
+    """False for a CLI release this backend cannot drive (see `claude_code.MIN_VERSION`)."""
 
     @property
     def ok(self) -> bool:
-        return self.authenticated and (self.binary_path is not None or not self.binary)
+        return (
+            self.supported
+            and self.authenticated
+            and (self.binary_path is not None or not self.binary)
+        )
 
 
 def check_backend(cfg) -> BackendStatus:
@@ -355,21 +361,31 @@ def _check_cli_backend(cfg, name: str) -> BackendStatus:
         )
 
     version = _probe(subprocess, [path, "--version"])[1] or None
+    supported = True
 
     if auth_cmd is not None:
         code, status_text = _probe(subprocess, [path, *auth_cmd[1:]])
         authenticated, detail = _codex_login(code, status_text)
     else:
+        from .cli_backend.claude_code import MIN_VERSION, is_too_old
+
         authenticated = _claude_signed_in()
         detail = (
             "Claude Code login found (account type not checked; a Console login bills per token)"
             if authenticated
             else "not signed in — run `claude` once and complete the login."
         )
+        if is_too_old(version):
+            supported = False
+            detail = (
+                f"Claude Code is too old ({version}): update to {'.'.join(map(str, MIN_VERSION))} "
+                "or newer. Calls keep your own hooks, MCP servers and CLAUDE.md out of them, "
+                "which needs flags that older releases do not all handle."
+            )
 
     return BackendStatus(
         backend=name, binary=binary, binary_path=path, version=version,
-        authenticated=authenticated, detail=detail,
+        authenticated=authenticated, detail=detail, supported=supported,
     )
 
 
