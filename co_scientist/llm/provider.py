@@ -7,7 +7,7 @@ Anthropic-Message-shaped (`.content` blocks, `.stop_reason`, `.usage`) — see
 
 **Metered API, Anthropic** (`anthropic`) — passes through to
 `anthropic.AsyncAnthropic.messages.create`. The only backend with prompt-cache
-breakpoints and a Batch API.
+breakpoints.
 
 **Metered API, OpenAI-shaped** (`openai`, `openai_compatible`, and the named
 presets `atlas` / `openrouter` / `gemini` / `google` / `groq` / `together` /
@@ -33,8 +33,7 @@ Provider-specific features:
 - provider-owned tool-call fields: retained as opaque metadata by the
   OpenAI-compatible adapter; only provider-documented request fields are
   replayed (currently Gemini's thought-signature envelope).
-- batch API: not wired. `llm/batch.py`'s BatchPool talks to Anthropic directly,
-  but nothing instantiates it, so every match runs synchronously on every provider.
+- batch API: none. Every match runs synchronously, on every provider.
 
 Users select a backend in `[llm] provider = "..."` and per-agent models in
 `[models]`. Model strings are passed verbatim to the configured backend, so
@@ -45,11 +44,13 @@ they are vendor model ids for the API providers and whatever the CLI's
 
 from __future__ import annotations
 
+import os
 import shutil
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
-from ..config import DEFAULT_PROVIDER
+from ..config import DEFAULT_PROVIDER, has_llm_key, provider_key_env
 from .types import AgentCallSpec, CallContext, LLMResponse
 
 
@@ -161,6 +162,20 @@ def _openrouter_headers(cfg) -> dict[str, str]:
     return h
 
 
+def _origin(url: str) -> str:
+    """scheme://host[:port] of `url`: enough to say where requests go, with none of
+    the credentials, path or query a URL can carry."""
+    parts = urlsplit(url)
+    host = parts.hostname or "?"
+    if ":" in host:  # an IPv6 literal
+        host = f"[{host}]"
+    try:
+        port = f":{parts.port}" if parts.port else ""
+    except ValueError:  # not a number
+        port = ""
+    return f"{parts.scheme}://{host}{port}"
+
+
 def get_provider(
     cfg,
     *,
@@ -220,6 +235,23 @@ def get_provider(
         if headers_factory == "_openrouter_headers":
             default_headers = _openrouter_headers(cfg)
 
+        # `[llm.openai] base_url` overrides a preset's endpoint (a private mirror),
+        # and the preset's own key goes there. A leftover one from another provider
+        # would send this vendor's key to a server the user forgot about, so say so.
+        override = getattr(cfg.llm.openai, "base_url", None)
+        if (
+            override
+            and override.rstrip("/") != str(preset["base_url"]).rstrip("/")
+            and provider_key_env(cfg)
+            and has_llm_key(cfg)      # a key that is set: with none, nothing is sent
+        ):
+            log.warning(
+                "preset_endpoint_overridden",
+                provider=name,
+                key_env=preset["api_key_env"],
+                sent_to=_origin(override),
+            )
+
         return OpenAIClient(
             cfg,
             db=db, budget=budget, retry_policy=retry_policy,
@@ -271,22 +303,30 @@ def check_backend(cfg) -> BackendStatus:
 
 
 def _check_api_provider(cfg, name: str) -> BackendStatus:
-    """An API provider is ready when a key for its endpoint resolves.
+    """An API provider is ready when its own key resolves.
 
-    Key precedence (including the OPENAI_API_KEY-wins rule for the
-    OpenAI-compatible presets) lives in `config.has_llm_key`; this only reports
-    it, so the two cannot drift.
+    `openai_compatible` is ready with a key or with an endpoint of its own.
+    Which variable a key is read from lives in `config.provider_key_env`, and what
+    makes a provider ready in `config.has_llm_key`; this only reports them.
+    `OpenAIClient` reads the same variable (a test keeps the two tables equal, and
+    another that doctor and the client agree on what would work).
     """
-    from ..config import has_llm_key, provider_key_env
-
     env_var = provider_key_env(cfg)
     authenticated = has_llm_key(cfg)
+    key_set = bool(env_var and (getattr(cfg.secrets, env_var, "") or os.environ.get(env_var)))
     if not env_var:
         detail = "local endpoint, no key required"
-    elif authenticated:
+    elif name == "openai_compatible" and not authenticated:
+        detail = (
+            "no endpoint: set [llm.openai] base_url (or OPENAI_BASE_URL) to the server to use; "
+            'provider = "openai" is for OpenAI itself.'
+        )
+    elif key_set:
         detail = f"key resolved for {env_var}"
+    elif authenticated:   # openai_compatible with an endpoint: a key is optional
+        detail = f"no key set; none is needed unless the server asks for one ({env_var})."
     else:
-        detail = f"no API key — set {env_var} (or OPENAI_API_KEY for a preset)."
+        detail = f"no API key: set {env_var}."
 
     return BackendStatus(
         backend=name, binary="", binary_path=None, version=None,

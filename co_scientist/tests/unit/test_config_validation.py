@@ -18,6 +18,7 @@ from typer.testing import CliRunner
 
 from co_scientist.cli import app
 from co_scientist.config import (
+    _RETIRED,
     RESOURCES_DIR,
     ROUTE_KEYS,
     WALL_CLOCK_CEILING_SECONDS,
@@ -474,3 +475,46 @@ def test_the_cli_reports_a_bad_config_without_a_traceback(tmp_path: Path) -> Non
     assert "run.budjet_usd" in result.output
     assert "Traceback" not in result.output
     assert isinstance(result.exception, SystemExit)
+
+
+RETIRED_SECTIONS = {"code_exec", "llm.anthropic"}      # the rest of `_RETIRED` are single keys
+
+
+def _toml_naming(dotted: str) -> str:
+    """A config file that names the retired setting at `dotted`."""
+    if dotted in RETIRED_SECTIONS:
+        return f"[{dotted}]\nsetting = 1\n"
+    table, key = dotted.rsplit(".", 1)
+    return f"[{table}]\n{key} = 1\n"
+
+
+@pytest.mark.parametrize("dotted", sorted(_RETIRED))
+def test_a_retired_setting_is_told_it_is_gone_not_offered_a_look_alike(
+    tmp_path: Path, dotted: str
+) -> None:
+    """Older default files name keys that nothing ever read. The error says so; it must
+    not suggest `generation_max_iters` for `ranking_max_iters`. And a key that is live
+    again has to leave the list, which fails here until it does."""
+    overlay = _overlay(tmp_path, _toml_naming(dotted))
+
+    with pytest.raises(ConfigError) as caught:
+        load_config(overlay)
+
+    message = str(caught.value)
+    assert f"{dotted}: no longer exists" in message
+    assert "did you mean" not in message
+
+
+def test_a_copied_old_default_file_lists_every_retired_setting_in_one_error(tmp_path: Path) -> None:
+    overlay = _overlay(
+        tmp_path,
+        "[lease]\nheartbeat_seconds = 60\n\n[code_exec]\nprovider = 'local'\n\n"
+        "[ranking]\np_random = 0.2\nk_factor_new = 32\n",
+    )
+
+    with pytest.raises(ConfigError) as caught:
+        load_config(overlay)
+
+    lines = str(caught.value).splitlines()
+    assert len(lines) == 3                      # the live key, k_factor_new, is not a problem
+    assert all("no longer exists" in line for line in lines)

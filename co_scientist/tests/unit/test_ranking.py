@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import get_args
 from unittest.mock import MagicMock
 
-from co_scientist.agents.ranking import RankingAgent, _parse_better_idea
+from co_scientist.agents.ranking import PairMode, RankingAgent, _parse_better_idea
 from co_scientist.config import Config
-from co_scientist.models import Hypothesis
+from co_scientist.models import Hypothesis, MatchMode
 
 # ----------------------------- verdict parser ----------------------------- #
 
@@ -45,6 +46,13 @@ def test_parse_better_idea_word_boundary_excludes_12() -> None:
 
 
 # ----------------------------- mode selection ----------------------------- #
+
+def test_a_stored_match_mode_is_one_the_ranking_agent_produces() -> None:
+    """A mode nothing produces (there was a "batch", for a Batch API path that was never
+    wired) stays in the type and the schema comment and tells every reader of the data
+    that matches of that kind may exist."""
+    assert set(get_args(MatchMode)) == set(get_args(PairMode)) | {"invalid"}
+
 
 def _h(*, elo: float, matches: int, hid: str = "hyp_x") -> Hypothesis:
     return Hypothesis(

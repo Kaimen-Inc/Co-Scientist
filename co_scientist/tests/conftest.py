@@ -74,7 +74,6 @@ async def tmp_cfg(tmp_path: Path) -> Config:
     )
     (tmp_path / "artifacts").mkdir(parents=True, exist_ok=True)
     (tmp_path / "vectors").mkdir(parents=True, exist_ok=True)
-    (tmp_path / "logs").mkdir(parents=True, exist_ok=True)
     await db_mod.init_db(cfg)
     return cfg
 

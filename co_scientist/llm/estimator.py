@@ -1,7 +1,8 @@
 """Pre-flight cost estimator.
 
 Given the config (and optional `max_ideas` / `max_matches_per_idea` overrides),
-predict the session's expected USD spend. It runs before the goal is parsed, so
+predict the session's expected USD spend. The two counts are what the estimate
+assumes: no run stops at them. It runs before the goal is parsed, so
 there is no ResearchPlan to read. Used by `co-scientist run` to surface a
 warning before launching when the estimate is more than ~1.2x the budget.
 """
@@ -118,7 +119,7 @@ def estimate(cfg: Config, *, max_ideas: int | None = None,
     if total > cfg.run.budget_usd * 1.2:
         warn = (
             f"Estimated cost ${total:.2f} exceeds 120% of budget "
-            f"${cfg.run.budget_usd:.2f}. Consider reducing max_ideas, lowering "
-            f"max_matches_per_idea, or raising --budget-usd."
+            f"${cfg.run.budget_usd:.2f}: the run will probably stop on its budget before "
+            f"it is finished. Raise --budget-usd or choose cheaper models."
         )
     return SessionEstimate(rows=rows, total_usd=total, warning=warn)

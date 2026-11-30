@@ -7,6 +7,8 @@ mysterious errors at first call.
 
 from __future__ import annotations
 
+import pytest
+
 from co_scientist.config import Config, has_llm_key, provider_key_env
 
 
@@ -46,10 +48,39 @@ def test_atlas_provider_uses_atlas_key() -> None:
     assert provider_key_env(cfg) == "ATLASCLOUD_API_KEY"
 
 
-def test_openrouter_provider_accepts_openai_api_key_as_override() -> None:
-    """OPENAI_API_KEY is the universal override for OpenAI-compat presets."""
-    cfg = _cfg("openrouter")
+@pytest.mark.parametrize(
+    "provider", ["atlas", "openrouter", "gemini", "google", "groq", "together", "mistral"]
+)
+def test_a_preset_does_not_accept_the_openai_key(provider: str) -> None:
+    """The client does not send it to a preset's endpoint, so it must not make
+    the check pass."""
+    cfg = _cfg(provider)
     cfg.secrets.OPENAI_API_KEY = "sk-fake"
+    assert not has_llm_key(cfg)
+
+
+def test_openai_uses_the_openai_key() -> None:
+    cfg = _cfg("openai")
+    assert not has_llm_key(cfg)
+    cfg.secrets.OPENAI_API_KEY = "sk-fake"
+    assert has_llm_key(cfg)
+
+
+def test_openai_compatible_needs_an_endpoint_and_no_key() -> None:
+    """It points at whatever server the user chose, which may need no key, so a key is
+    not required. Without an endpoint the client would send its key, or a placeholder, to
+    api.openai.com, so a key alone is not ready either: `openai` is for OpenAI itself."""
+    cfg = _cfg("openai_compatible")
+    assert provider_key_env(cfg) == "OPENAI_API_KEY"
+    assert not has_llm_key(cfg)
+
+    cfg.secrets.OPENAI_API_KEY = "sk-fake"
+    assert not has_llm_key(cfg)
+
+    cfg.llm.openai.base_url = "http://localhost:8000/v1"
+    assert has_llm_key(cfg)
+
+    cfg.secrets.OPENAI_API_KEY = ""
     assert has_llm_key(cfg)
 
 

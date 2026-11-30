@@ -86,6 +86,7 @@ WALL_CLOCK_CEILING_SECONDS = 365 * 24 * 3600
 
 class RunCfg(_Section):
     concurrency: PositiveInt = 4
+    # The next two size the cost estimate (llm/estimator.py). No run stops at either.
     max_ideas: PositiveInt = 60
     max_matches_per_idea: PositiveInt = 12
     wall_clock_seconds: int = Field(default=7200, gt=0, le=WALL_CLOCK_CEILING_SECONDS)
@@ -99,7 +100,6 @@ class StorageCfg(_Section):
 
 class ScienceSkillsCfg(_Section):
     path: str = "./vendor/science-skills"
-    pinned_commit: str = ""
 
 
 class EmbeddingsCfg(_Section):
@@ -120,7 +120,6 @@ class EmbeddingsCfg(_Section):
 
 
 class VectorsCfg(_Section):
-    backend: str = "faiss"
     dedup_cosine_threshold: float = Field(default=0.92, gt=0, le=1)
     cluster_threshold: _NonNegativeFloat = 0.15
     full_recluster_every_matches: PositiveInt = 20
@@ -132,12 +131,9 @@ class RankingCfg(_Section):
     elo_initial: int = 1200
     debate_when_matches_lt: NonNegativeInt = 2
     debate_when_elo_delta_lt: NonNegativeInt = 50
-    # The next two are not read by any code: BatchPool (llm/batch.py) is not wired.
-    batch_below_decile: bool = True
-    batch_submit_every_seconds: int = 1800
+    # The random pull takes whatever p_new and p_close leave.
     p_new: _Fraction = 0.4
     p_close: _Fraction = 0.4
-    p_random: float = 0.2
 
 
 class TerminationCfg(_Section):
@@ -224,9 +220,7 @@ class ThinkingCfg(_Section):
 class ToolLoopCfg(_Section):
     generation_max_iters: PositiveInt = 8
     reflection_max_iters: PositiveInt = 8
-    ranking_max_iters: int = 3
     evolution_max_iters: PositiveInt = 6
-    metareview_max_iters: int = 12
     parallel_cap: PositiveInt = 4
     tool_timeout_seconds: PositiveInt = 30
 
@@ -238,15 +232,10 @@ class RetryCfg(_Section):
     max_attempts_timeout: PositiveInt = 3
     base_ms: NonNegativeInt = 1000
     cap_ms: NonNegativeInt = 60_000
-    per_call_timeout_seconds: int = 120
-    per_call_timeout_thinking_seconds: int = 300
 
 
 class LeaseCfg(_Section):
     default_seconds: PositiveInt = 300
-    reflection_seconds: int = 600
-    metareview_final_seconds: int = 1800
-    heartbeat_seconds: int = 60
     max_attempts: PositiveInt = 3
 
 
@@ -259,12 +248,6 @@ class WebFetchCfg(_Section):
     max_bytes: PositiveInt = 5_000_000
     timeout_seconds: PositiveInt = 30
     user_agent: str = "co-scientist/0.1"
-
-
-class CodeExecCfg(_Section):
-    provider: str = "local"
-    local_cpu_seconds: int = 30
-    local_mem_mb: int = 512
 
 
 class SafetyCfg(_Section):
@@ -283,14 +266,9 @@ class OpenAIProviderCfg(_Section):
     OpenAI-compatible provider (Groq, Together, OpenRouter, Mistral,
     Gemini OpenAI-compat, Ollama local, vLLM, ...). When a named preset
     such as `provider = "openrouter"` is used, this only needs to be set
-    if you want to override the preset's base_url.
+    if you want to override the preset's base_url. The preset's own key is
+    then sent to that server, and the log says so.
     """
-
-    base_url: str | None = None
-
-
-class AnthropicProviderCfg(_Section):
-    """Anthropic provider settings. `base_url` is rarely used; honored if set."""
 
     base_url: str | None = None
 
@@ -402,11 +380,10 @@ class LLMCfg(_Section):
 
     - "openrouter" — OpenRouter (openrouter.ai), the default. 200+ models from
       every major vendor behind one key, which is what makes per-agent
-      multi-vendor routing possible in a single session. Set OPENROUTER_API_KEY
-      (or OPENAI_API_KEY). Optional attribution in [llm.openrouter].
-    - "anthropic" — Claude via the official Anthropic SDK. Cache breakpoints,
-      extended thinking, and the Batch API client in `llm/batch.py` (not
-      wired yet: nothing calls it) are only available under this provider.
+      multi-vendor routing possible in a single session. Set OPENROUTER_API_KEY.
+      Optional attribution in [llm.openrouter].
+    - "anthropic" — Claude via the official Anthropic SDK. Cache breakpoints
+      and extended thinking are only available under this provider.
     - "openai" — OpenAI Chat Completions. Extended reasoning is translated
       to `reasoning_effort` for the o-series models; cache breakpoints are
       stripped.
@@ -427,7 +404,6 @@ class LLMCfg(_Section):
 
     provider: str = DEFAULT_PROVIDER
     openai: OpenAIProviderCfg = Field(default_factory=OpenAIProviderCfg)
-    anthropic: AnthropicProviderCfg = Field(default_factory=AnthropicProviderCfg)
     openrouter: OpenRouterProviderCfg = Field(default_factory=OpenRouterProviderCfg)
     gemini: GeminiProviderCfg = Field(default_factory=GeminiProviderCfg)
     claude_cli: ClaudeCliCfg = Field(default_factory=ClaudeCliCfg)
@@ -467,6 +443,10 @@ class Secrets(BaseSettings):
 
     ANTHROPIC_API_KEY: str = ""
     OPENAI_API_KEY: str = ""
+    # Not a secret: the endpoint of `openai` and `openai_compatible`, read here so that a
+    # `.env` file counts for it as it does for the key beside it. Otherwise a key from
+    # `.env` would go to api.openai.com while the URL next to it was ignored.
+    OPENAI_BASE_URL: str = ""
     ATLASCLOUD_API_KEY: str = ""
     OPENROUTER_API_KEY: str = ""
     GEMINI_API_KEY: str = ""
@@ -498,7 +478,6 @@ class Config(_Section):
     lease: LeaseCfg = Field(default_factory=LeaseCfg)
     web_search: WebSearchCfg = Field(default_factory=WebSearchCfg)
     web_fetch: WebFetchCfg = Field(default_factory=WebFetchCfg)
-    code_exec: CodeExecCfg = Field(default_factory=CodeExecCfg)
     safety: SafetyCfg = Field(default_factory=SafetyCfg)
     llm: LLMCfg = Field(default_factory=LLMCfg)
     web_ui: WebUICfg = Field(default_factory=WebUICfg)
@@ -518,11 +497,6 @@ class Config(_Section):
 
     def session_vector_dir(self, session_id: str) -> Path:
         return self.data_dir / "vectors" / session_id
-
-    def session_log_path(self, session_id: str) -> Path:
-        # Unused: nothing writes a per-session log file (logs go to stdout; see
-        # `logging.add_session_sink`, which is never called).
-        return self.data_dir / "logs" / f"session-{session_id}.jsonl"
 
 
 def _relative_path_anchor() -> Path:
@@ -572,15 +546,41 @@ def _read_toml(path: Path, *, required: bool = False) -> dict[str, Any]:
         raise ConfigError(f"{path}: cannot be read: {e.strerror or e}") from e
 
 
+# Settings removed because no code ever read them, as `section.key` or a whole
+# section. A config file copied from an older default still names them, and is told
+# so instead of being offered a similarly named setting that does something else.
+_RETIRED = frozenset({
+    "science_skills.pinned_commit",
+    "vectors.backend",
+    "ranking.batch_below_decile",
+    "ranking.batch_submit_every_seconds",
+    "ranking.p_random",
+    "tool_loop.ranking_max_iters",
+    "tool_loop.metareview_max_iters",
+    "retry.per_call_timeout_seconds",
+    "retry.per_call_timeout_thinking_seconds",
+    "lease.reflection_seconds",
+    "lease.metareview_final_seconds",
+    "lease.heartbeat_seconds",
+    "llm.anthropic",
+    "code_exec",
+})
+
+
 def _problems(error: ValidationError, source: str) -> list[str]:
     """One readable line per problem: where, which key, and what is wrong with it."""
     lines = []
     for err in error.errors():
         loc = err["loc"]
+        dotted = ".".join(map(str, loc))
         message = err["msg"]
         if err["type"] == "extra_forbidden":
-            message = "unknown setting" + _did_you_mean(loc)
-        lines.append(f"{source}: {'.'.join(map(str, loc))}: {message}")
+            message = (
+                "no longer exists (nothing ever read it): delete it"
+                if dotted in _RETIRED
+                else "unknown setting" + _did_you_mean(loc)
+            )
+        lines.append(f"{source}: {dotted}: {message}")
     return lines
 
 
@@ -637,7 +637,7 @@ def load_config(extra_path: Path | None = None) -> Config:
 
 def backend_binary(cfg: Config) -> str:
     """Name of the agent CLI the configured backend drives, or '' for an API."""
-    name = (getattr(cfg.llm, "provider", DEFAULT_PROVIDER) or DEFAULT_PROVIDER).strip().lower()
+    name = provider_name(cfg)
     if name == "codex_cli":
         return cfg.llm.codex_cli.binary
     if name == "claude_cli":
@@ -665,27 +665,44 @@ _PROVIDER_ENV_VARS: dict[str, str] = {
 }
 
 
+# Providers whose client starts without a key, sending a placeholder because the SDK
+# refuses an empty one: a local Ollama, or whatever server `openai_compatible` points
+# at (vLLM, LM Studio, a gateway). A hosted provider is never in this set.
+KEY_OPTIONAL_PROVIDERS = frozenset({"ollama", "openai_compatible"})
+
+
+def provider_name(cfg: Config) -> str:
+    """The configured `[llm] provider`, lower-cased, or the default if blank."""
+    return (getattr(cfg.llm, "provider", DEFAULT_PROVIDER) or DEFAULT_PROVIDER).strip().lower()
+
+
 def provider_key_env(cfg: Config) -> str:
-    """Env-var name the configured LLM provider expects, or '' if keyless."""
-    name = (getattr(cfg.llm, "provider", DEFAULT_PROVIDER) or DEFAULT_PROVIDER).strip().lower()
-    return _PROVIDER_ENV_VARS.get(name, _PROVIDER_ENV_VARS[DEFAULT_PROVIDER])
+    """Env-var name the configured LLM provider reads its key from, or '' if it has none."""
+    return _PROVIDER_ENV_VARS.get(provider_name(cfg), _PROVIDER_ENV_VARS[DEFAULT_PROVIDER])
+
+
+def openai_base_url(cfg: Config) -> str:
+    """`OPENAI_BASE_URL`, from the environment or a `.env` file, which is where `openai`
+    and `openai_compatible` look for their endpoint when `[llm.openai] base_url` is not
+    set. Empty means the SDK's default, api.openai.com."""
+    return getattr(cfg.secrets, "OPENAI_BASE_URL", "") or os.environ.get("OPENAI_BASE_URL", "")
 
 
 def has_llm_key(cfg: Config) -> bool:
-    """True if the configured provider's API key is available, OR the provider
-    is keyless (Ollama, and the subscription CLI backends)."""
+    """True if the configured provider can start: its own API key is set, or it needs
+    none (Ollama and the subscription CLI backends).
+
+    `openai_compatible` needs a server to talk to and no key: it is the provider for
+    an endpoint of the user's own, so without one the client would send its key (or a
+    placeholder) to api.openai.com. `provider = "openai"` is for OpenAI itself.
+
+    Another vendor's key never counts: `OPENAI_API_KEY` does not satisfy
+    `openrouter`, and the client does not send it there."""
     env_var = provider_key_env(cfg)
     if not env_var:
-        return True   # keyless provider
-    # Explicit OPENAI_API_KEY is always honored (lets users repurpose presets).
-    openai_compat_envs = {
-        "OPENAI_API_KEY", "ATLASCLOUD_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY",
-        "GROQ_API_KEY", "TOGETHER_API_KEY", "MISTRAL_API_KEY",
-    }
-    if env_var in openai_compat_envs and (
-        cfg.secrets.OPENAI_API_KEY or os.environ.get("OPENAI_API_KEY")
-    ):
         return True
+    if provider_name(cfg) == "openai_compatible":
+        return bool(cfg.llm.openai.base_url or openai_base_url(cfg))
     return bool(getattr(cfg.secrets, env_var, "") or os.environ.get(env_var))
 
 

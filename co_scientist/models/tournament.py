@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-MatchMode = Literal["pairwise", "debate", "batch", "invalid"]
+MatchMode = Literal["pairwise", "debate", "invalid"]
 Winner = Literal["a", "b"]
 
 

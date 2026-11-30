@@ -8,13 +8,17 @@ agent already depends on.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pydantic_settings import SettingsConfigDict
+from structlog.testing import capture_logs
 
-from co_scientist.config import _PROVIDER_ENV_VARS, Config
+from co_scientist.config import _PROVIDER_ENV_VARS, Config, Secrets, has_llm_key, provider_key_env
 from co_scientist.llm.anthropic_client import AgentCallSpec, CachedBlock, CallContext
 from co_scientist.llm.openai_client import (
     _TOOL_CALL_REPLAY_FIELDS_BY_PROVIDER,
@@ -27,6 +31,7 @@ from co_scientist.llm.openai_client import (
     _translate_anthropic_message,
 )
 from co_scientist.llm.provider import (
+    API_PROVIDERS,
     KNOWN_PROVIDERS,
     OPENAI_COMPAT_PRESETS,
     check_backend,
@@ -34,6 +39,15 @@ from co_scientist.llm.provider import (
 )
 from co_scientist.llm.routing import ModelRoute
 from co_scientist.llm.tool_loop import _content_to_dicts
+
+# Every preset that is a hosted API and needs its own vendor's key, from the tables: a
+# hand-written list left `atlas` out once, so a bug that gave it a placeholder key
+# would have passed.
+HOSTED_PRESETS = [
+    (name, str(preset["api_key_env"]))
+    for name, preset in sorted(OPENAI_COMPAT_PRESETS.items())
+    if _PROVIDER_ENV_VARS.get(name)
+]
 
 
 def _route(model: str = "gpt-5", thinking: int = 0) -> ModelRoute:
@@ -225,15 +239,278 @@ def test_provider_groq_preset() -> None:
     assert mock_sdk.call_args.kwargs["base_url"] == "https://api.groq.com/openai/v1"
 
 
-def test_explicit_openai_api_key_overrides_preset_env() -> None:
-    """OPENAI_API_KEY takes precedence over a preset's specific env var."""
+@pytest.mark.parametrize(("provider", "env_var"), HOSTED_PRESETS)
+def test_a_preset_sends_its_own_key_not_the_openai_one(provider: str, env_var: str) -> None:
+    """OPENAI_API_KEY used to win over every preset's key, so a developer with it
+    exported who chose OpenRouter sent the OpenAI key to openrouter.ai."""
+    cfg = Config()
+    cfg.llm.provider = provider
+    cfg.secrets.OPENAI_API_KEY = "sk-openai"
+    setattr(cfg.secrets, env_var, "sk-own")
+    with patch("openai.AsyncOpenAI") as mock_sdk:
+        get_provider(cfg, db=MagicMock(), budget=MagicMock())
+    assert mock_sdk.call_args.kwargs["api_key"] == "sk-own"
+
+
+@pytest.mark.parametrize(("provider", "env_var"), HOSTED_PRESETS)
+def test_an_openai_key_does_not_stand_in_for_a_presets_own(
+    keyless: Config, provider: str, env_var: str
+) -> None:
+    """With only OPENAI_API_KEY set the preset fails, rather than send it."""
+    cfg = keyless
+    cfg.llm.provider = provider
+    cfg.secrets.OPENAI_API_KEY = "sk-openai"
+    with (
+        patch("openai.AsyncOpenAI") as mock_sdk,
+        pytest.raises(RuntimeError, match=rf"no API key set \({env_var}\)"),
+    ):
+        get_provider(cfg, db=MagicMock(), budget=MagicMock())
+    mock_sdk.assert_not_called()
+
+
+def test_a_preset_reads_its_key_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-env")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-env")
     cfg = Config()
     cfg.llm.provider = "openrouter"
-    cfg.secrets.OPENAI_API_KEY = "user-explicit"
+    with patch("openai.AsyncOpenAI") as mock_sdk:
+        get_provider(cfg, db=MagicMock(), budget=MagicMock())
+    assert mock_sdk.call_args.kwargs["api_key"] == "sk-or-env"
+
+
+def test_a_preset_ignores_openai_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OPENAI_BASE_URL is the OpenAI SDK's variable. It must not redirect the
+    OpenRouter key to some other server."""
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://elsewhere.example/v1")
+    cfg = Config()
+    cfg.llm.provider = "openrouter"
     cfg.secrets.OPENROUTER_API_KEY = "sk-or"
     with patch("openai.AsyncOpenAI") as mock_sdk:
         get_provider(cfg, db=MagicMock(), budget=MagicMock())
-    assert mock_sdk.call_args.kwargs["api_key"] == "user-explicit"
+    assert mock_sdk.call_args.kwargs["base_url"] == "https://openrouter.ai/api/v1"
+
+
+@pytest.mark.parametrize("provider", ["openai", "openai_compatible"])
+def test_the_openai_providers_read_the_openai_variables(
+    provider: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """They are not presets: OPENAI_API_KEY and OPENAI_BASE_URL are theirs."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:8000/v1")
+    cfg = Config()
+    cfg.llm.provider = provider
+    with patch("openai.AsyncOpenAI") as mock_sdk:
+        get_provider(cfg, db=MagicMock(), budget=MagicMock())
+    kwargs = mock_sdk.call_args.kwargs
+    assert kwargs["api_key"] == "sk-env"
+    assert kwargs["base_url"] == "http://localhost:8000/v1"
+
+
+def test_doctor_does_not_count_an_openai_key_for_a_preset(keyless: Config) -> None:
+    """`doctor` and `run` must say what the client will do: it will not use it."""
+    cfg = keyless
+    cfg.llm.provider = "openrouter"
+    cfg.secrets.OPENAI_API_KEY = "sk-openai"
+
+    status = check_backend(cfg)
+
+    assert not status.ok
+    assert "OPENROUTER_API_KEY" in status.detail
+    assert "OPENAI_API_KEY" not in status.detail
+
+
+@pytest.mark.parametrize("provider", sorted(OPENAI_COMPAT_PRESETS))
+def test_doctor_and_the_client_read_the_same_key_variable(provider: str) -> None:
+    """Two tables name the variable: `config.provider_key_env` for the preflight and
+    the preset table for the client. They must agree, or `doctor` reports a key the
+    client never looks at."""
+    cfg = Config()
+    cfg.llm.provider = provider
+    preset_env = OPENAI_COMPAT_PRESETS[provider]["api_key_env"]
+    assert provider_key_env(cfg) in ("", preset_env)   # "" is a keyless local server
+
+
+def _client_could_be_answered(cfg: Config) -> bool:
+    """Whether the client built for `cfg` has anything that could answer it: it builds,
+    and it has a real key or a server of the user's own. The placeholder key sent to the
+    SDK's default endpoint (api.openai.com) is a certain 401, so it does not count."""
+    with patch("openai.AsyncOpenAI") as sdk:
+        try:
+            get_provider(cfg, db=MagicMock(), budget=MagicMock())
+        except RuntimeError:
+            return False
+    kwargs = sdk.call_args.kwargs
+    return kwargs["api_key"] != "compat-no-key" or "base_url" in kwargs
+
+
+@pytest.mark.parametrize("provider", sorted(API_PROVIDERS - {"anthropic"}))
+def test_doctor_and_the_client_agree_on_whether_a_call_could_be_answered(
+    keyless: Config, provider: str
+) -> None:
+    """With no key and no endpoint anywhere, `doctor` and the run gate say a provider is
+    ready exactly when the client could get an answer. They read different tables, so
+    compare what they do."""
+    cfg = keyless
+    cfg.llm.provider = provider
+    could = _client_could_be_answered(cfg)
+    assert check_backend(cfg).ok == could
+    assert has_llm_key(cfg) == could
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "key", "ready"),
+    [
+        ("config", False, True),    # a local server that needs no key
+        ("env", False, True),
+        ("config", True, True),
+        (None, True, False),        # a key does not say where to send it: it would go to api.openai.com
+        (None, False, False),       # a placeholder key sent to api.openai.com
+    ],
+)
+def test_openai_compatible_is_ready_with_an_endpoint_whatever_the_key(
+    keyless: Config, monkeypatch: pytest.MonkeyPatch, endpoint: str | None, key: bool, ready: bool
+) -> None:
+    cfg = keyless
+    cfg.llm.provider = "openai_compatible"
+    if endpoint == "config":
+        cfg.llm.openai.base_url = "http://localhost:8000/v1"
+    if endpoint == "env":
+        monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:8000/v1")
+    if key:
+        cfg.secrets.OPENAI_API_KEY = "sk-fake"
+
+    if ready:
+        # Never ready where the client could not be answered. The reverse does not hold: a key
+        # and no endpoint could be answered by OpenAI, and is refused all the same, because
+        # that is what `provider = "openai"` is for.
+        assert _client_could_be_answered(cfg)
+    assert has_llm_key(cfg) == ready
+    assert check_backend(cfg).ok == ready
+
+
+def test_doctor_says_what_openai_compatible_needs(keyless: Config) -> None:
+    cfg = keyless
+    cfg.llm.provider = "openai_compatible"
+
+    status = check_backend(cfg)
+    assert not status.ok
+    assert "base_url" in status.detail   # says where to point it
+
+    cfg.secrets.OPENAI_API_KEY = "sk-fake"
+    status = check_backend(cfg)
+    assert not status.ok                 # a key does not say where to send it
+    assert "base_url" in status.detail
+    cfg.secrets.OPENAI_API_KEY = ""
+
+    cfg.llm.openai.base_url = "http://localhost:8000/v1"
+    status = check_backend(cfg)
+    assert status.ok
+    assert "OPENAI_API_KEY" in status.detail   # says where a key would go, if the server wants one
+
+    cfg.secrets.OPENAI_API_KEY = "sk-fake"
+    assert check_backend(cfg).detail == "key resolved for OPENAI_API_KEY"
+
+
+def _overridden(logs: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    return [entry for entry in logs if entry["event"] == "preset_endpoint_overridden"]
+
+
+@pytest.mark.parametrize(("provider", "env_var"), HOSTED_PRESETS)
+def test_pointing_a_preset_elsewhere_is_logged_with_where_its_key_goes(provider: str, env_var: str) -> None:
+    """`[llm.openai] base_url` also overrides a preset, so a leftover one from another
+    provider sends this vendor's key to that server. It is allowed (a private mirror),
+    but not silently, and the log must not carry the URL's credentials or path."""
+    cfg = Config()
+    cfg.llm.provider = provider
+    cfg.llm.openai.base_url = "https://user:pw@gateway.corp:8443/v1/secret-path?token=1"
+    setattr(cfg.secrets, env_var, "sk-own")
+    with patch("openai.AsyncOpenAI") as mock_sdk, capture_logs() as logs:
+        get_provider(cfg, db=MagicMock(), budget=MagicMock())
+    assert mock_sdk.call_args.kwargs["api_key"] == "sk-own"
+    (entry,) = _overridden(logs)
+    assert entry["provider"] == provider
+    assert entry["key_env"] == env_var
+    assert entry["sent_to"] == "https://gateway.corp:8443"
+    assert "pw" not in str(entry) and "secret-path" not in str(entry) and "token" not in str(entry)
+
+
+def test_no_warning_when_nothing_overrides_the_endpoint() -> None:
+    for provider, env_var in HOSTED_PRESETS:
+        cfg = Config()
+        cfg.llm.provider = provider
+        setattr(cfg.secrets, env_var, "sk-own")
+        with patch("openai.AsyncOpenAI"), capture_logs() as logs:
+            get_provider(cfg, db=MagicMock(), budget=MagicMock())
+        assert not _overridden(logs), provider
+
+
+def test_no_warning_when_the_override_is_the_presets_own_endpoint() -> None:
+    cfg = Config()
+    cfg.llm.provider = "groq"
+    cfg.llm.openai.base_url = "https://api.groq.com/openai/v1"
+    cfg.secrets.GROQ_API_KEY = "sk-own"
+    with patch("openai.AsyncOpenAI"), capture_logs() as logs:
+        get_provider(cfg, db=MagicMock(), budget=MagicMock())
+    assert not _overridden(logs)
+
+
+def test_no_warning_when_the_override_differs_only_by_a_trailing_slash() -> None:
+    cfg = Config()
+    cfg.llm.provider = "groq"
+    cfg.llm.openai.base_url = "https://api.groq.com/openai/v1/"
+    cfg.secrets.GROQ_API_KEY = "sk-own"
+    with patch("openai.AsyncOpenAI"), capture_logs() as logs:
+        get_provider(cfg, db=MagicMock(), budget=MagicMock())
+    assert not _overridden(logs)
+
+
+def test_no_warning_when_the_preset_has_no_key_to_send(keyless: Config) -> None:
+    """With no key the client refuses to start, so nothing goes anywhere."""
+    cfg = keyless
+    cfg.llm.provider = "groq"
+    cfg.llm.openai.base_url = "https://gateway.corp/v1"
+    with (
+        patch("openai.AsyncOpenAI"),
+        capture_logs() as logs,
+        pytest.raises(RuntimeError, match="no API key set"),
+    ):
+        get_provider(cfg, db=MagicMock(), budget=MagicMock())
+    assert not _overridden(logs)
+
+
+def test_a_dotenv_file_can_set_the_endpoint_as_it_sets_the_key(tmp_path: Path) -> None:
+    """OPENAI_API_KEY in `.env` was honoured while OPENAI_BASE_URL beside it was ignored,
+    so a gateway's key went to api.openai.com."""
+    env = tmp_path / ".env"
+    env.write_text(
+        "OPENAI_API_KEY=sk-gateway\nOPENAI_BASE_URL=http://localhost:8000/v1\n", encoding="utf-8"
+    )
+    class DotenvSecrets(Secrets):
+        model_config = SettingsConfigDict(env_file=env, env_file_encoding="utf-8", extra="ignore")
+
+    cfg = Config()
+    cfg.secrets = DotenvSecrets()
+    cfg.llm.provider = "openai_compatible"
+
+    assert has_llm_key(cfg)
+    with patch("openai.AsyncOpenAI") as mock_sdk:
+        get_provider(cfg, db=MagicMock(), budget=MagicMock())
+    kwargs = mock_sdk.call_args.kwargs
+    assert kwargs["base_url"] == "http://localhost:8000/v1"
+    assert kwargs["api_key"] == "sk-gateway"
+
+
+@pytest.mark.parametrize("provider", ["openai", "openai_compatible", "ollama"])
+def test_no_warning_where_the_override_is_the_normal_way_to_set_the_endpoint(provider: str) -> None:
+    """No preset key is at stake: `openai` and `openai_compatible` take their endpoint
+    from it, and a remote Ollama is reached that way, with no key."""
+    cfg = Config()
+    cfg.llm.provider = provider
+    cfg.llm.openai.base_url = "http://gpu-box:8000/v1"
+    cfg.secrets.OPENAI_API_KEY = "sk-fake"
+    with patch("openai.AsyncOpenAI"), capture_logs() as logs:
+        get_provider(cfg, db=MagicMock(), budget=MagicMock())
+    assert not _overridden(logs)
 
 
 def test_user_base_url_overrides_preset() -> None:
@@ -260,16 +537,7 @@ def test_ollama_works_without_any_key() -> None:
     assert kwargs["api_key"]  # placeholder, non-empty
 
 
-# Every preset that needs a key, from the tables: a hand-written list left `atlas`
-# out, so a bug that gave it a placeholder key would have passed.
-_HOSTED_PRESETS = [
-    (name, str(preset["api_key_env"]))
-    for name, preset in sorted(OPENAI_COMPAT_PRESETS.items())
-    if _PROVIDER_ENV_VARS.get(name)
-]
-
-
-@pytest.mark.parametrize(("provider", "env_var"), _HOSTED_PRESETS)
+@pytest.mark.parametrize(("provider", "env_var"), HOSTED_PRESETS)
 def test_hosted_preset_without_a_key_fails_at_construction(
     keyless: Config, provider: str, env_var: str
 ) -> None:
