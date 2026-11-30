@@ -87,6 +87,16 @@ async def _hypotheses(conn, n: int) -> None:
         await hyp_repo.init_tournament(conn, hid, initial_elo=1200)
 
 
+async def _until(condition: Callable[[], bool], timeout: float = 10) -> None:
+    """Wait for `condition`; fail the test rather than hang it."""
+
+    async def poll() -> None:
+        while not condition():
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(poll(), timeout)
+
+
 # --------------------------------------------------------------------------- #
 # Resume: the state the main loop starts from
 
@@ -172,6 +182,69 @@ async def test_resume_does_not_add_initial_tasks_to_a_session_that_has_tasks(
     seen = await at_loop_entry()
 
     assert seen["tasks"] == {"pending": 1}
+
+
+async def test_resume_brings_back_the_tasks_a_stop_cancelled(conn, at_loop_entry) -> None:
+    """Finalizing cancels every task that did not finish, and resume only took
+    back leases and seeded a session with no tasks at all. After an abort, or any
+    other stop, it found nothing pending, went idle and ended `done` with an empty
+    overview, and a hypothesis whose review or ranking task had been cancelled
+    stayed unreviewed for good."""
+    await _session(conn, status="aborted")
+    await _task(conn, "queued")
+    await _task(conn, "claimed", status="leased")
+    await _task(conn, "running", status="in_progress")
+    finished = await _task(conn, "finished")
+    await task_repo.complete(conn, finished)
+    await conn.execute(
+        "UPDATE tasks SET attempts=2, started_at='2026-01-01T00:00:00+00:00',"
+        " finished_at='2026-01-01T00:01:00+00:00' WHERE idempotency_key='running'"
+    )
+    await conn.commit()
+    await task_repo.cancel_unfinished_for_session(conn, SID)
+
+    seen = await at_loop_entry()
+
+    assert seen["tasks"] == {"pending": 3, "done": 1}
+    async with conn.execute(
+        """SELECT status, attempts, lease_owner, lease_expires_at, started_at, finished_at
+             FROM tasks WHERE idempotency_key='running'"""
+    ) as cur:
+        row = await cur.fetchone()
+    assert tuple(row) == ("pending", 2, None, None, None, None), "attempts are kept, the rest reset"
+
+
+async def test_a_session_aborted_early_runs_its_tasks_when_resumed(
+    tmp_cfg, conn, monkeypatch
+) -> None:
+    """Abort and resume through the real loop and finalize: the first run ends
+    with every task cancelled, and the resumed one has to run them."""
+    monkeypatch.setattr(supervisor_mod, "_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(supervisor_mod, "get_provider", lambda *a, **k: MagicMock())
+    monkeypatch.setattr("co_scientist.agents.metareview.MetaReviewAgent", _FakeMetaReview)
+    _FakeMetaReview.runs = []
+    await _session(conn)
+    for i in range(3):
+        await _task(conn, f"k{i}")
+    agents: dict[str, Any] = {"generation": _SlowAgent()}
+    monkeypatch.setattr(Supervisor, "_build_agents", lambda self, deps: agents)
+
+    first = asyncio.create_task(Supervisor(tmp_cfg).run_session("", resume_session_id=SID))
+    await _until(lambda: agents["generation"].started == 3)
+    cli = await db_mod.connect(tmp_cfg)       # `co-scientist abort` is another process
+    try:
+        await sess_repo.set_status(cli, SID, "aborted")
+    finally:
+        await cli.close()
+    await asyncio.wait_for(first, timeout=10)
+    assert await task_repo.count_by_status(conn, SID) == {"cancelled": 3, "done": 1}
+
+    agents["generation"] = quick = _QuickAgent()
+    await asyncio.wait_for(Supervisor(tmp_cfg).run_session("", resume_session_id=SID), timeout=10)
+
+    assert quick.ran == 3
+    final = await sess_repo.fetch(conn, SID)
+    assert final is not None and final.status == "done"
 
 
 # --------------------------------------------------------------------------- #
@@ -350,6 +423,15 @@ class _SlowAgent:
         except asyncio.CancelledError:
             self.cancelled += 1
             raise
+        return TaskResult(kind="noop")
+
+
+class _QuickAgent:
+    def __init__(self) -> None:
+        self.ran = 0
+
+    async def execute(self, task: Task) -> TaskResult:
+        self.ran += 1
         return TaskResult(kind="noop")
 
 

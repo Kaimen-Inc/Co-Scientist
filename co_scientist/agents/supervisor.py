@@ -223,6 +223,8 @@ class Supervisor:
         Resuming means the run that owned the session is gone, so everything it
         held is taken back: leases last minutes and would otherwise strand its
         in-flight tasks, and a session with no pending work looks finished.
+        Whatever the last stop cancelled comes back too, or a session that was
+        aborted, or ran out of time or budget, would find nothing to do.
         """
         session = await sess_repo.fetch(conn, session_id)
         if session is None:
@@ -233,6 +235,8 @@ class Supervisor:
             conn, session.id, max_attempts=self.cfg.lease.max_attempts, expired_only=False,
         )
         log.info("leases_reclaimed", **reclaimed)
+        requeued = await task_repo.requeue_cancelled(conn, session.id)
+        log.info("cancelled_tasks_requeued", n=requeued)
 
         # The CLI has no unpause, so `resume` is it. A paused status left in
         # place would send the new loop straight back to sleep.

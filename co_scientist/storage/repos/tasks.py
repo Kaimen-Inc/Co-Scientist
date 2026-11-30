@@ -159,6 +159,26 @@ async def cancel_unfinished_for_session(conn: aiosqlite.Connection, session_id: 
     return n
 
 
+async def requeue_cancelled(conn: aiosqlite.Connection, session_id: str) -> int:
+    """Put back the tasks finalizing cancelled, so a resumed session runs them.
+
+    Every stop cancels what did not finish (`cancel_unfinished_for_session`), and
+    nothing else ever sets `cancelled`, so these are exactly the tasks the stop
+    interrupted or never started. Attempts are kept: a task that kept failing
+    still runs out of them. Returns how many were requeued.
+    """
+    cur = await conn.execute(
+        """UPDATE tasks
+              SET status='pending', lease_owner=NULL, lease_expires_at=NULL,
+                  started_at=NULL, finished_at=NULL
+            WHERE session_id=? AND status='cancelled'""",
+        (session_id,),
+    )
+    n = cur.rowcount
+    await conn.commit()
+    return n
+
+
 async def reclaim_expired_leases(
     conn: aiosqlite.Connection,
     session_id: str | None = None,
