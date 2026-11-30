@@ -502,6 +502,97 @@ async def test_direct_mode_failures_are_recorded_too(tmp_cfg, conn) -> None:
     assert await _scalars(conn, "SELECT status FROM bench_runs") == ["failed"]
 
 
+# ----------------------------- run_bench: the private session ----------------------------- #
+#
+# The Generation agent needs a real session row and task rows (transcripts have
+# foreign keys into both), so a bench creates them. They must not outlive it as
+# something that looks like live work: `co-scientist list` would show the session
+# as running forever, and `resume` would run it as a real session.
+
+
+async def _bench_session(conn, bench_id: str) -> list:
+    # The same lookup scripts/build_bench_report.py uses to find a bench's session.
+    async with conn.execute(
+        "SELECT id, status FROM sessions WHERE json_extract(config_snapshot, '$.bench_id') = ?",
+        (bench_id,),
+    ) as cur:
+        return [tuple(row) for row in await cur.fetchall()]
+
+
+@pytest.mark.asyncio
+async def test_finished_bench_leaves_its_session_done_and_no_runnable_tasks(
+    tmp_cfg, conn
+) -> None:
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis)
+
+    # The row stays, since the report script finds a bench's hypotheses through it.
+    [(_, status)] = await _bench_session(conn, outcome.bench_id)
+    assert status == "done"
+    runnable = "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'leased', 'in_progress')"
+    assert await _scalars(conn, runnable) == [0]
+
+
+@pytest.mark.asyncio
+async def test_failed_bench_leaves_its_session_failed_and_cancels_what_was_requeued(
+    tmp_cfg, conn
+) -> None:
+    """A failed call is requeued as `pending`, which a resumed session would run."""
+
+    async def always_401(self, task):
+        raise RuntimeError("401 Unauthorized: invalid API key")
+
+    outcome = await _run_bench(tmp_cfg, always_401)
+
+    [(_, status)] = await _bench_session(conn, outcome.bench_id)
+    assert status == "failed"
+    assert set(await _scalars(conn, "SELECT status FROM tasks")) == {"cancelled"}
+
+
+@pytest.mark.asyncio
+async def test_crashed_bench_leaves_its_session_failed(tmp_cfg, conn) -> None:
+    with (
+        patch(
+            "co_scientist.bench.runner._run_cross_tournament",
+            side_effect=RuntimeError("tournament exploded"),
+        ),
+        pytest.raises(RuntimeError, match="tournament exploded"),
+    ):
+        await _run_bench(tmp_cfg, _insert_hypothesis)
+
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["failed"]
+    assert await _scalars(conn, "SELECT status FROM sessions") == ["failed"]
+    runnable = "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'leased', 'in_progress')"
+    assert await _scalars(conn, runnable) == [0]
+
+
+@pytest.mark.asyncio
+async def test_crash_before_the_session_exists_surfaces_as_itself(tmp_cfg, conn) -> None:
+    with (
+        patch(
+            "co_scientist.bench.runner._insert_bench_row",
+            side_effect=RuntimeError("disk full"),
+        ),
+        pytest.raises(RuntimeError, match="disk full"),
+    ):
+        await _run_bench(tmp_cfg, _insert_hypothesis)
+
+    assert await _scalars(conn, "SELECT COUNT(*) FROM sessions") == [0]
+
+
+@pytest.mark.asyncio
+async def test_list_shows_no_running_session_after_a_bench(tmp_cfg, cli) -> None:
+    import asyncio
+
+    await _run_bench(tmp_cfg, _insert_hypothesis)
+
+    # The CLI runs its own event loop, so it needs a thread of its own here.
+    result = await asyncio.to_thread(cli, "list")
+
+    assert result.exit_code == 0
+    assert "done" in result.output
+    assert "running" not in result.output
+
+
 @pytest.mark.asyncio
 async def test_a_healthy_bench_reports_no_errors(tmp_cfg, conn) -> None:
     outcome = await _run_bench(tmp_cfg, _insert_hypothesis)

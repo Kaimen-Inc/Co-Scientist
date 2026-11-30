@@ -166,6 +166,7 @@ async def run_bench(
     judge_model = judge_model or base_cfg.models.judge
 
     bench_id_ = ids.bench_id()
+    session_id = ids.session_id()
     bind(bench_id=bench_id_)
     log.info(
         "bench_started",
@@ -190,7 +191,7 @@ async def run_bench(
             preferences=([preferences_text] if preferences_text else []),
         )
         ses = Session(
-            id=ids.session_id(),
+            id=session_id,
             created_at=datetime.now(UTC), updated_at=datetime.now(UTC),
             status="running", research_goal=goal, research_plan=plan,
             config_snapshot={"bench_id": bench_id_},
@@ -266,6 +267,7 @@ async def run_bench(
             (status, artifact_path, datetime.now(UTC).isoformat(), bench_id_),
         )
         await conn.commit()
+        await _retire_bench_session(conn, session_id, status)
 
         log.info(
             "bench_done",
@@ -286,6 +288,7 @@ async def run_bench(
             (datetime.now(UTC).isoformat(), bench_id_),
         )
         await conn.commit()
+        await _retire_bench_session(conn, session_id, "failed")
         log.exception("bench_failed", err=str(e))
         raise
     finally:
@@ -867,6 +870,20 @@ async def _insert_bench_row(
          json.dumps(snapshot, default=str)),
     )
     await conn.commit()
+
+
+async def _retire_bench_session(
+    conn: aiosqlite.Connection, session_id: str, status: str
+) -> None:
+    """Make the bench's private session inert now that the bench is over.
+
+    The row has to stay: scripts/build_bench_report.py finds a bench's
+    hypotheses through it. But left `running`, with failed calls requeued as
+    `pending`, it is what `co-scientist list` shows as a live run and what a
+    worker would pick up. A no-op if the session row was never created.
+    """
+    await task_repo.cancel_pending_for_session(conn, session_id)
+    await sess_repo.set_status(conn, session_id, status)
 
 
 async def _persist_candidate_stats(conn: aiosqlite.Connection, st: _CandidateState) -> None:
