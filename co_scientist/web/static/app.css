@@ -16,6 +16,10 @@
 .status-quarantined      { background: #9c2; color: #222; }
 .status-retired          { background: #555; }
 table { font-size: 0.95em; }
+/* Pico left-aligns every cell, which beats the `align` attribute that a markdown
+   table's columns carry once sanitized. Left needs no rule: it is Pico's own. */
+th[align="center"], td[align="center"] { text-align: center; }
+th[align="right"], td[align="right"] { text-align: right; }
 #events-log li {
     padding: 0.15rem 0.25rem;
     border-bottom: 1px dotted var(--pico-muted-border-color);
