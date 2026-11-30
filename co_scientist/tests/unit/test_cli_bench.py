@@ -36,6 +36,7 @@ def _outcome(*rows: dict[str, Any], **overrides: Any) -> BenchOutcome:
         "bench_id": "bnc_test", "candidates": list(rows or (_row("a"), _row("b"))),
         "matches_played": 2, "total_cost_usd": 0.02,
         "artifact_path": "artifacts/x/bench/bnc_test.json",
+        "matches_requested": True,                 # a bench is a tournament unless `--matches 0`
     }
     return BenchOutcome(**(fields | overrides))
 
@@ -267,15 +268,49 @@ def test_bench_exits_nonzero_when_no_candidate_produced_a_hypothesis(
 def test_bench_shows_errors_but_succeeds_when_only_some_candidates_failed(
     cli: Invoke, keyless: Config, run_bench: AsyncMock
 ) -> None:
+    """Two candidates were compared, so a third that failed does not undo that."""
     keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
-    run_bench.return_value = _outcome(_row("a"), _failed("b", "429 rate limited"))
+    run_bench.return_value = _outcome(_row("a"), _row("b"), _failed("c", "429 rate limited"))
 
     result = cli("bench", "G", *CANDIDATES, "--judge", "openrouter:openai/gpt-5")
 
     assert result.exit_code == 0
-    assert "  b: 2 failed, last error: 429 rate limited" in result.output
-    assert "  a: " not in result.output         # the healthy candidate gets no note
+    assert "  c: 2 failed, last error: 429 rate limited" in result.output
+    assert "  a: " not in result.output         # the healthy candidates get no note
     assert "No candidate produced" not in result.output
+
+
+def test_bench_exits_nonzero_when_only_one_candidate_produced_a_hypothesis(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    """No pair has two hypotheses to judge, so no match is played, the judge is never
+    asked, and a table of one candidate with exit 0 reads as a result."""
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+    run_bench.return_value = _outcome(
+        _row("a"), _failed("b", "429 rate limited"), matches_played=0
+    )
+
+    result = cli("bench", "G", *CANDIDATES, "--judge", "openrouter:openai/gpt-5")
+
+    assert result.exit_code == 1
+    assert "b produced no hypothesis" in result.output
+    assert "a produced no hypothesis" not in result.output
+    assert "The judge gave no valid verdict" not in result.output     # it was not blamed
+    # The evidence is still on screen: what failed, and where it was saved.
+    assert "  b: 2 failed, last error: 429 rate limited" in result.output
+    assert "bnc_test.json" in result.output
+
+
+def test_bench_that_only_generates_succeeds_with_no_match_played(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+    run_bench.return_value = _outcome(matches_played=0, matches_requested=False)
+
+    result = cli("bench", "G", *CANDIDATES, "--matches", "0")
+
+    assert result.exit_code == 0
+    assert "produced no hypothesis" not in result.output
 
 
 def test_bench_error_text_is_printed_literally_not_as_markup(

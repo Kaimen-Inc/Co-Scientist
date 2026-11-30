@@ -1061,11 +1061,22 @@ def bench_cmd(
         )
         raise typer.Exit(1)
     if outcome.compared_nothing:
-        console.print(
-            "[red]The judge gave no valid verdict on any match "
-            f"({outcome.match_failures} failed, {outcome.invalid_verdicts} invalid), "
-            "so the candidates were not compared.[/red]"
-        )
+        if outcome.matches_played + outcome.match_failures == 0:
+            # No pair had two hypotheses to judge, so the judge was never asked and is
+            # not to blame: say which candidates left nothing to compare.
+            silent = [escape(row["label"]) for row in outcome.candidates if not row["n_hypotheses"]]
+            console.print(
+                f"[red]Nothing to compare: {', '.join(silent)} produced no hypothesis, "
+                "and a match needs two candidates that did.[/red]"
+                if silent
+                else "[red]No match was played, so the candidates were not compared.[/red]"
+            )
+        else:
+            console.print(
+                "[red]The judge gave no valid verdict on any match "
+                f"({outcome.match_failures} failed, {outcome.invalid_verdicts} invalid), "
+                "so the candidates were not compared.[/red]"
+            )
         raise typer.Exit(1)
 
 

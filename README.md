@@ -562,7 +562,7 @@ The auto-generated [`docs/BENCH_RESULTS.md`](docs/BENCH_RESULTS.md) (rebuild wit
 - **Round-robin pairings**: every pair plays `--matches` head-to-heads (one random hypothesis from each side per match).
 - **Structured verdict** via a forced `record_verdict` function call — no fragile `better idea: <N>` text parsing across providers.
 - Bench runs do not write to `tournament_matches` or affect any session's leaderboard.
-  They are not fully isolated from regular sessions, though: each bench leaves one private session row, marked `done` (`failed` if it produced nothing, `aborted` if it was interrupted).
+  They are not fully isolated from regular sessions, though: each bench leaves one private session row, marked `done` (`failed` if no candidate produced a hypothesis or, when matches were asked for, no match gave a valid verdict, `aborted` if it was interrupted).
   That row is visible in `co-scientist list` and the web index.
 
 ## Repository layout
