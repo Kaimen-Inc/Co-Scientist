@@ -17,9 +17,11 @@ Responsibilities:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import aiosqlite
@@ -61,6 +63,16 @@ from .schemas import RECORD_RESEARCH_PLAN_TOOL
 
 log = get_logger("supervisor")
 
+# How often idle refinement may retry a state that did not change.
+_MAX_IDLE_ATTEMPTS = 3
+
+# How long the main loop waits on running tasks before it looks at the session
+# again. Without it an abort is only noticed when some task finishes, which for
+# a long model call can be minutes.
+_POLL_SECONDS = 2.0
+# How long cancelled tasks get to clean up (kill a CLI child, close a connection).
+_CANCEL_GRACE_SECONDS = 30.0
+
 
 # ----------------------------- public API ----------------------------- #
 
@@ -81,9 +93,11 @@ class Supervisor:
         resume_session_id: str | None = None,
     ) -> str:
         conn = await db_mod.connect(self.cfg)
+        session_id: str | None = None
         try:
             if resume_session_id is None:
                 session = await self._create_session(conn, goal, preferences_text, wall_clock_seconds)
+                session_id = session.id
                 bind(session_id=session.id)
                 log.info(
                     "session_started",
@@ -108,27 +122,13 @@ class Supervisor:
                 session = await sess_repo.fetch(conn, session.id)
                 assert session is not None
 
-                for i in range(n_initial):
-                    await task_repo.enqueue(conn, Task(
-                        id=ids.task_id(), session_id=session.id,
-                        created_at=datetime.now(UTC),
-                        agent="generation", action="CreateInitialHypotheses",
-                        payload={"strategy": "literature", "n": 1},
-                        priority=100, status="pending",
-                        idempotency_key=f"{session.id}::generation::initial::{i}",
-                    ))
+                await self._enqueue_initial_tasks(conn, session.id, n_initial)
             else:
-                session = await sess_repo.fetch(conn, resume_session_id)
-                if session is None:
-                    raise RuntimeError(f"no such session: {resume_session_id}")
-                bind(session_id=session.id)
-                log.info("session_resumed", session_id=session.id, status=session.status)
-                reclaimed = await task_repo.reclaim_expired_leases(
-                    conn, session.id, max_attempts=self.cfg.lease.max_attempts,
+                session = await self._reopen_session(
+                    conn, resume_session_id, wall_clock_seconds, n_initial
                 )
-                log.info("leases_reclaimed", **reclaimed)
-                if session.status not in ("running", "paused"):
-                    await sess_repo.set_status(conn, session.id, "running")
+                session_id = session.id
+                bind(session_id=session.id)
                 budget = TokenBudget(
                     cfg=self.cfg,
                     budget_tokens=session.budget_tokens,
@@ -151,6 +151,13 @@ class Supervisor:
 
             await self._finalize(conn, deps, session, stop_reason)
             return session.id
+        except Exception:
+            # Not BaseException: Ctrl-C leaves the session `running`, which is
+            # exactly the state `resume` knows how to pick up.
+            if session_id is not None:
+                with contextlib.suppress(Exception):
+                    await sess_repo.set_status(conn, session_id, "failed")
+            raise
         finally:
             await conn.close()
 
@@ -166,7 +173,6 @@ class Supervisor:
         sid = ids.session_id()
         now = datetime.now(UTC)
         wall = wall_clock_seconds or self.cfg.run.wall_clock_seconds
-        from datetime import timedelta
 
         plan = ResearchPlan(objective=goal.strip(), preferences=[], idea_attributes=[])
         snap: dict[str, Any] = json.loads(json.dumps(self.cfg.model_dump(exclude={"secrets"})))
@@ -181,6 +187,64 @@ class Supervisor:
         if preferences_text:
             await fb_repo.insert(conn, _human_preference(s.id, preferences_text))
         return s
+
+    async def _enqueue_initial_tasks(
+        self, conn: aiosqlite.Connection, session_id: str, n: int
+    ) -> None:
+        # Idempotency keys make this safe to repeat.
+        for i in range(n):
+            await task_repo.enqueue(conn, Task(
+                id=ids.task_id(), session_id=session_id,
+                created_at=datetime.now(UTC),
+                agent="generation", action="CreateInitialHypotheses",
+                payload={"strategy": "literature", "n": 1},
+                priority=100, status="pending",
+                idempotency_key=f"{session_id}::generation::initial::{i}",
+            ))
+
+    async def _reopen_session(
+        self,
+        conn: aiosqlite.Connection,
+        session_id: str,
+        wall_clock_seconds: int | None,
+        n_initial: int,
+    ) -> Session:
+        """Make a paused, interrupted or finished session ready to run again.
+
+        Resuming means the run that owned the session is gone, so everything it
+        held is taken back: leases last minutes and would otherwise strand its
+        in-flight tasks, and a session with no pending work looks finished.
+        """
+        session = await sess_repo.fetch(conn, session_id)
+        if session is None:
+            raise RuntimeError(f"no such session: {session_id}")
+        log.info("session_resumed", session_id=session.id, status=session.status)
+
+        reclaimed = await task_repo.reclaim_expired_leases(
+            conn, session.id, max_attempts=self.cfg.lease.max_attempts, expired_only=False,
+        )
+        log.info("leases_reclaimed", **reclaimed)
+
+        # The CLI has no unpause, so `resume` is it. A paused status left in
+        # place would send the new loop straight back to sleep.
+        if session.status != "running":
+            await sess_repo.set_status(conn, session.id, "running")
+
+        # The deadline is absolute, so time spent paused or down would count
+        # against the run, and one resumed after it stopped at once and
+        # cancelled every pending task. The spend caps still bound the total.
+        wall = wall_clock_seconds or self.cfg.run.wall_clock_seconds
+        await sess_repo.set_wall_deadline(
+            conn, session.id, datetime.now(UTC) + timedelta(seconds=wall)
+        )
+
+        # Interrupted while parsing the goal, before any task was queued.
+        if not await task_repo.count_by_status(conn, session.id):
+            await self._enqueue_initial_tasks(conn, session.id, n_initial)
+
+        refreshed = await sess_repo.fetch(conn, session.id)
+        assert refreshed is not None
+        return refreshed
 
     async def _parse_goal(
         self,
@@ -244,40 +308,71 @@ class Supervisor:
         session: Session,
         tracker: StabilityTracker,
     ) -> StopReason | None:
-        agents = self._build_agents(deps)
         sem = asyncio.Semaphore(self.cfg.run.concurrency)
         inflight: set[asyncio.Task] = set()
         worker_seq = 0
         last_decide_at = 0.0
         last_snapshot_match_count = -1
 
+        async def _execute(task_conn: aiosqlite.Connection, t: Task) -> None:
+            await task_repo.mark_in_progress(task_conn, t.id)
+            await self._emit(task_conn, session.id, "task_started",
+                             {"task_id": t.id, "agent": t.agent, "action": t.action,
+                              "target": t.target_id})
+            agent = self._build_agents(replace(deps, db=task_conn)).get(t.agent)
+            if agent is None:
+                await task_repo.fail(task_conn, t.id, error=f"no agent: {t.agent}",
+                                      max_attempts=self.cfg.lease.max_attempts)
+                return
+            try:
+                result = await agent.execute(t)
+            except Exception as e:
+                await task_repo.fail(task_conn, t.id, error=str(e),
+                                      max_attempts=self.cfg.lease.max_attempts)
+                log.exception("task_failed", err=str(e), task_id=t.id, action=t.action)
+                await self._emit(task_conn, session.id, "task_failed",
+                                 {"task_id": t.id, "err": str(e)[:300]})
+                return
+
+            await self._apply_follow_ups(task_conn, session, t, result)
+            await task_repo.complete(task_conn, t.id)
+            await self._emit(task_conn, session.id, "task_completed",
+                             {"task_id": t.id, "kind": result.kind,
+                              "follow_hypothesis_ids": result.hypothesis_ids[:5]})
+
         async def _run_task(t: Task) -> None:
             bind(session_id=session.id, task_id=t.id, agent=t.agent)
             async with sem:
-                await task_repo.mark_in_progress(conn, t.id)
-                await self._emit(conn, session.id, "task_started",
-                                 {"task_id": t.id, "agent": t.agent, "action": t.action,
-                                  "target": t.target_id})
-                agent = agents.get(t.agent)
-                if agent is None:
-                    await task_repo.fail(conn, t.id, error=f"no agent: {t.agent}",
-                                          max_attempts=self.cfg.lease.max_attempts)
-                    return
+                # One connection per running task. Transactions on a connection
+                # shared by concurrent tasks interleave: one task's commit lands
+                # inside another's multi-statement write, and BEGIN IMMEDIATE
+                # fails with "cannot start a transaction within a transaction".
+                # Separate connections queue on SQLite's write lock instead.
+                task_conn = await db_mod.connect(self.cfg)
                 try:
-                    result = await agent.execute(t)
+                    await _execute(task_conn, t)
                 except Exception as e:
-                    await task_repo.fail(conn, t.id, error=str(e),
-                                          max_attempts=self.cfg.lease.max_attempts)
-                    log.exception("task_failed", err=str(e), task_id=t.id, action=t.action)
-                    await self._emit(conn, session.id, "task_failed",
-                                     {"task_id": t.id, "err": str(e)[:300]})
-                    return
+                    # The bookkeeping around the agent failed (a busy database,
+                    # say). Left alone this ends the asyncio task, strands the
+                    # row as `in_progress`, and nobody ever sees the error.
+                    log.exception("task_bookkeeping_failed", err=str(e), task_id=t.id)
+                    with contextlib.suppress(Exception):
+                        await task_repo.fail(
+                            task_conn, t.id, error=f"bookkeeping failed: {e}",
+                            max_attempts=self.cfg.lease.max_attempts,
+                        )
+                finally:
+                    await task_conn.close()
 
-                await self._apply_follow_ups(conn, session, t, result)
-                await task_repo.complete(conn, t.id)
-                await self._emit(conn, session.id, "task_completed",
-                                 {"task_id": t.id, "kind": result.kind,
-                                  "follow_hypothesis_ids": result.hypothesis_ids[:5]})
+        async def _cancel_inflight() -> None:
+            nonlocal inflight
+            for t in inflight:
+                t.cancel()
+            if inflight:
+                _, stuck = await asyncio.wait(inflight, timeout=_CANCEL_GRACE_SECONDS)
+                if stuck:
+                    log.warning("tasks_ignored_cancellation", n=len(stuck))
+            inflight = set()
 
         try:
             while True:
@@ -293,8 +388,12 @@ class Supervisor:
                 if refreshed is not None:
                     stop = should_stop(self.cfg, refreshed, tracker, external_stop=external_stop)
                     if stop is not None:
-                        # Wait for inflight to drain before returning.
-                        if inflight:
+                        if stop == StopReason.EXTERNAL:
+                            # An abort means stop now.
+                            await _cancel_inflight()
+                        elif inflight:
+                            # Any other stop lets running tasks finish: they are
+                            # paid for and may still change the ranking.
                             await asyncio.wait(inflight)
                         return stop
 
@@ -349,9 +448,17 @@ class Supervisor:
                     continue
 
                 _done, pending = await asyncio.wait(
-                    inflight, return_when=asyncio.FIRST_COMPLETED
+                    inflight, timeout=_POLL_SECONDS, return_when=asyncio.FIRST_COMPLETED
                 )
                 inflight = set(pending)
+        except asyncio.CancelledError:
+            # The first Ctrl-C lands here. Running tasks are let finish below, so
+            # say why nothing seems to happen.
+            running = sum(1 for t in inflight if not t.done())
+            if running:
+                log.warning("interrupted_waiting_for_tasks", running=running,
+                            hint="press Ctrl-C again to stop now")
+            raise
         finally:
             if inflight:
                 # Best effort: let any inflight task finish before returning.
@@ -436,33 +543,31 @@ class Supervisor:
         in_tournament = await hyp_repo.list_for_session(
             conn, session.id, state="in_tournament"
         )
-        if len(in_tournament) >= 2:
-            await task_repo.enqueue(conn, Task(
-                id=ids.task_id(), session_id=session.id,
-                created_at=datetime.now(UTC),
-                agent="ranking", action="RunTournamentBatch",
-                target_id=None, payload={},
-                priority=150, status="pending",
-                idempotency_key=f"{session.id}::ranking::idle::{anchor_mc}",
-            ))
+        if len(in_tournament) >= 2 and await self._enqueue_refinement(conn, Task(
+            id=ids.task_id(), session_id=session.id,
+            created_at=datetime.now(UTC),
+            agent="ranking", action="RunTournamentBatch",
+            target_id=None, payload={},
+            priority=150, status="pending",
+            idempotency_key=f"{session.id}::ranking::idle::{anchor_mc}",
+        )):
             enqueued += 1
 
         # If the leaderboard has matured, evolve. The maturity gate and top_k are
         # config-driven so deep runs can lower the gate to grow the pool faster.
         mature = sum(1 for h in in_tournament if h.matches_played >= 3)
-        if mature >= self.cfg.evolution.min_mature:
-            await task_repo.enqueue(conn, Task(
-                id=ids.task_id(), session_id=session.id,
-                created_at=datetime.now(UTC),
-                agent="evolution", action="EvolveTopHypotheses",
-                target_id=None,
-                payload={
-                    "top_k": self.cfg.evolution.top_k,
-                    "strategies": ["combine", "simplify", "out_of_box"],
-                },
-                priority=140, status="pending",
-                idempotency_key=f"{session.id}::evolution::idle::{anchor_mc}",
-            ))
+        if mature >= self.cfg.evolution.min_mature and await self._enqueue_refinement(conn, Task(
+            id=ids.task_id(), session_id=session.id,
+            created_at=datetime.now(UTC),
+            agent="evolution", action="EvolveTopHypotheses",
+            target_id=None,
+            payload={
+                "top_k": self.cfg.evolution.top_k,
+                "strategies": ["combine", "simplify", "out_of_box"],
+            },
+            priority=140, status="pending",
+            idempotency_key=f"{session.id}::evolution::idle::{anchor_mc}",
+        )):
             enqueued += 1
 
         # Periodic meta-review (every ~5 minutes wall, approximated by match count).
@@ -474,18 +579,36 @@ class Supervisor:
         ) as cur:
             row = await cur.fetchone()
         feedback_count = row["n"] if row else 0
-        if mc >= (feedback_count + 1) * 50:
-            await task_repo.enqueue(conn, Task(
-                id=ids.task_id(), session_id=session.id,
-                created_at=datetime.now(UTC),
-                agent="metareview", action="GenerateSystemFeedback",
-                target_id=None, payload={},
-                priority=180, status="pending",
-                idempotency_key=f"{session.id}::metareview::feedback::{feedback_count + 1}",
-            ))
+        if mc >= (feedback_count + 1) * 50 and await self._enqueue_refinement(conn, Task(
+            id=ids.task_id(), session_id=session.id,
+            created_at=datetime.now(UTC),
+            agent="metareview", action="GenerateSystemFeedback",
+            target_id=None, payload={},
+            priority=180, status="pending",
+            idempotency_key=f"{session.id}::metareview::feedback::{feedback_count + 1}",
+        )):
             enqueued += 1
 
         return enqueued
+
+    async def _enqueue_refinement(self, conn: aiosqlite.Connection, task: Task) -> bool:
+        """Queue idle-time work keyed on the session's current state.
+
+        The key names that state (the match count, the feedback round), so a
+        task that finishes without changing it, a batch with no valid match,
+        would collide with itself forever. The collision used to be counted as
+        scheduled work, so the session never went idle and polled until the
+        wall clock ran out. Each retry of the same state gets its own suffix,
+        a bounded number of times; once those are spent this returns False.
+        """
+        for attempt in range(_MAX_IDLE_ATTEMPTS):
+            candidate = task.model_copy(update={
+                "id": ids.task_id(),
+                "idempotency_key": f"{task.idempotency_key}::{attempt}",
+            })
+            if await task_repo.enqueue(conn, candidate):
+                return True
+        return False
 
     # ----------------------------- finalize ----------------------------- #
 
@@ -496,9 +619,9 @@ class Supervisor:
         session: Session,
         stop_reason: StopReason | None,
     ) -> None:
-        n_cancel = await task_repo.cancel_pending_for_session(conn, session.id)
+        n_cancel = await task_repo.cancel_unfinished_for_session(conn, session.id)
         if n_cancel:
-            log.info("pending_cancelled", n=n_cancel)
+            log.info("unfinished_tasks_cancelled", n=n_cancel)
 
         # Try to run the proper final overview via metareview if the agent exists.
         # Fall back to the stub if metareview is not yet wired in (older builds).
@@ -506,12 +629,18 @@ class Supervisor:
             from .metareview import MetaReviewAgent
 
             agent = MetaReviewAgent(deps)
+            # A session can be finalized more than once (resume after done or
+            # abort), so each run needs its own task. With a fixed key the second
+            # enqueue was ignored, the model call wrote a transcript for a task
+            # row that did not exist, the foreign key failed, and the paid-for
+            # overview was thrown away.
+            final_task_id = ids.task_id()
             final_task = Task(
-                id=ids.task_id(), session_id=session.id,
+                id=final_task_id, session_id=session.id,
                 created_at=datetime.now(UTC),
                 agent="metareview", action="GenerateFinalResearchOverview",
                 target_id=None, payload={}, priority=1, status="pending",
-                idempotency_key=f"{session.id}::metareview::final",
+                idempotency_key=f"{session.id}::metareview::final::{final_task_id}",
             )
             await task_repo.enqueue(conn, final_task)
             await task_repo.mark_in_progress(conn, final_task.id)
@@ -531,12 +660,8 @@ class Supervisor:
             overview_path = await self._write_simple_overview(conn, session)
             await sess_repo.set_final_overview(conn, session.id, overview_path)
 
-        # `set_final_overview` flips status to 'done' atomically. If the
-        # overview path was never set (e.g. metareview crashed and the simple
-        # overview also failed) the status is still 'running'; force-set it
-        # here so the session doesn't appear to be running forever after exit.
-        # For EXTERNAL stops we don't overwrite the user-set 'paused' /
-        # 'aborted' status.
+        # Every stop ends `done` except an abort, which keeps the status the
+        # user set.
         if stop_reason != StopReason.EXTERNAL:
             await sess_repo.set_status(conn, session.id, "done")
 

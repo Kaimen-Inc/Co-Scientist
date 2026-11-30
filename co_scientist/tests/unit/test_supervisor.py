@@ -1,0 +1,381 @@
+"""Supervisor bootstrap on resume, idle refinement, and task bookkeeping.
+
+The LLM provider and the main loop are replaced where a test is about what
+happens around them, so nothing here makes a model call.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import UTC, datetime, timedelta
+from typing import Any, ClassVar
+from unittest.mock import MagicMock
+
+import pytest
+
+from co_scientist import ids
+from co_scientist.agents import supervisor as supervisor_mod
+from co_scientist.agents.base import AgentDeps
+from co_scientist.agents.supervisor import Supervisor
+from co_scientist.models import (
+    Hypothesis,
+    ResearchPlan,
+    Session,
+    Task,
+    TaskResult,
+    Transcript,
+)
+from co_scientist.models.session import SessionStatus
+from co_scientist.orchestrator.termination import StabilityTracker, StopReason
+from co_scientist.storage import db as db_mod
+from co_scientist.storage.repos import hypotheses as hyp_repo
+from co_scientist.storage.repos import sessions as sess_repo
+from co_scientist.storage.repos import tasks as task_repo
+from co_scientist.storage.repos import transcripts as transcripts_repo
+
+SID = "ses_sup"
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+async def _session(
+    conn,
+    *,
+    status: SessionStatus = "running",
+    deadline: datetime | None = None,
+) -> Session:
+    s = Session(
+        id=SID, created_at=_now(), updated_at=_now(), status=status,
+        research_goal="goal", research_plan=ResearchPlan(objective="x"),
+        config_snapshot={}, budget_tokens=1_000_000, budget_usd=100.0,
+        wall_deadline=deadline or _now() + timedelta(hours=2),
+    )
+    await sess_repo.insert(conn, s)
+    return s
+
+
+async def _task(conn, key: str, *, status: str = "pending", **fields: Any) -> str:
+    t = Task(
+        id=ids.task_id(), session_id=SID, created_at=_now(),
+        agent=fields.pop("agent", "generation"),
+        action=fields.pop("action", "CreateInitialHypotheses"),
+        payload={}, priority=100, status="pending", idempotency_key=key,
+    )
+    assert await task_repo.enqueue(conn, t)
+    if status != "pending":
+        lease_ms = fields.pop("lease_ms_from_now", 300_000)
+        await conn.execute(
+            "UPDATE tasks SET status=?, lease_owner='w0', lease_expires_at=? WHERE id=?",
+            (status, int(_now().timestamp() * 1000) + lease_ms, t.id),
+        )
+        await conn.commit()
+    return t.id
+
+
+async def _hypotheses(conn, n: int) -> None:
+    for i in range(n):
+        hid = ids.hypothesis_id(SID, "generation/literature", f"h{i}")
+        await hyp_repo.insert(conn, Hypothesis(
+            id=hid, session_id=SID, created_at=_now(), created_by="generation",
+            strategy="literature", title="t", summary="s", full_text="f",
+            artifact_path=f"a/{hid}.json", state="reviewed",
+        ))
+        await hyp_repo.init_tournament(conn, hid, initial_elo=1200)
+
+
+# --------------------------------------------------------------------------- #
+# Resume: the state the main loop starts from
+
+
+@pytest.fixture
+def at_loop_entry(tmp_cfg, monkeypatch):
+    """Resume with the loop stubbed out; returns what the loop would have seen."""
+    seen: dict[str, Any] = {}
+
+    async def fake_loop(self, conn, deps, session, tracker):
+        seen["tasks"] = await task_repo.count_by_status(conn, session.id)
+        seen["session"] = await sess_repo.fetch(conn, session.id)
+        return StopReason.IDLE
+
+    async def no_finalize(self, *args, **kwargs):
+        return None
+
+    monkeypatch.setattr(Supervisor, "_main_loop", fake_loop)
+    monkeypatch.setattr(Supervisor, "_finalize", no_finalize)
+    monkeypatch.setattr(
+        "co_scientist.agents.supervisor.get_provider", lambda *a, **k: MagicMock()
+    )
+
+    async def resume() -> dict[str, Any]:
+        await Supervisor(tmp_cfg).run_session("", resume_session_id=SID)
+        return seen
+
+    return resume
+
+
+async def test_resume_takes_back_tasks_the_dead_run_still_holds(conn, at_loop_entry) -> None:
+    """Leases last five minutes, so after a Ctrl-C a prompt resume found every
+    in-flight task still leased, saw an empty queue, and finalized an empty
+    session as done."""
+    await _session(conn)
+    await _task(conn, "k1", status="leased")
+    await _task(conn, "k2", status="in_progress")
+
+    seen = await at_loop_entry()
+
+    assert seen["tasks"] == {"pending": 2}
+
+
+async def test_resume_unpauses_a_paused_session(conn, at_loop_entry) -> None:
+    """There is no CLI command to unpause, so `resume` is it: the new process
+    used to spin in the pause loop for good."""
+    await _session(conn, status="paused")
+    await _task(conn, "k1")
+
+    seen = await at_loop_entry()
+
+    assert seen["session"].status == "running"
+
+
+async def test_resume_gives_the_run_a_fresh_wall_clock(conn, at_loop_entry) -> None:
+    """A session resumed after its deadline stopped at once, and finalizing
+    cancelled every pending task."""
+    await _session(conn, deadline=_now() - timedelta(hours=1))
+    await _task(conn, "k1")
+
+    seen = await at_loop_entry()
+
+    assert seen["session"].wall_deadline > _now() + timedelta(hours=1)
+
+
+async def test_resume_restarts_a_session_that_never_got_its_first_tasks(
+    conn, at_loop_entry
+) -> None:
+    """Interrupted while parsing the goal: the session row exists, no tasks do."""
+    await _session(conn)
+
+    seen = await at_loop_entry()
+
+    assert seen["tasks"] == {"pending": 3}
+
+
+async def test_resume_does_not_add_initial_tasks_to_a_session_that_has_tasks(
+    conn, at_loop_entry
+) -> None:
+    await _session(conn)
+    await _task(conn, "k1", status="in_progress")
+
+    seen = await at_loop_entry()
+
+    assert seen["tasks"] == {"pending": 1}
+
+
+# --------------------------------------------------------------------------- #
+# Idle refinement
+
+
+async def test_idle_refinement_retries_a_no_op_batch_a_bounded_number_of_times(
+    tmp_cfg, conn
+) -> None:
+    """A batch that finishes without a valid match leaves the match count, and
+    so the idempotency key, unchanged. The collision used to be counted as
+    "scheduled", so the session never went idle and polled until wall-clock."""
+    session = await _session(conn)
+    await _hypotheses(conn, 2)
+    sup = Supervisor(tmp_cfg)
+
+    scheduled = []
+    for _ in range(6):
+        n = await sup._decide_next_steps(conn, session)
+        scheduled.append(n)
+        # The batch runs and produces no valid match: finish it, nothing changes.
+        await conn.execute("UPDATE tasks SET status='done' WHERE status='pending'")
+        await conn.commit()
+
+    assert scheduled == [1, 1, 1, 0, 0, 0]
+    counts = await task_repo.count_by_status(conn, SID)
+    assert counts == {"done": 3}
+
+
+async def test_idle_refinement_with_nothing_to_rank_schedules_nothing(tmp_cfg, conn) -> None:
+    session = await _session(conn)
+    await _hypotheses(conn, 1)
+
+    assert await Supervisor(tmp_cfg)._decide_next_steps(conn, session) == 0
+
+
+# --------------------------------------------------------------------------- #
+# Task bookkeeping
+
+
+async def test_a_bookkeeping_failure_does_not_strand_the_task(
+    tmp_cfg, conn, monkeypatch
+) -> None:
+    """If anything after the agent returns raises (a locked database, say), the
+    asyncio task dies, the row stays `in_progress` for good, and the error is
+    never retrieved."""
+    session = await _session(conn)
+    await _task(conn, "k1")
+    sup = Supervisor(tmp_cfg)
+
+    class Agent:
+        async def execute(self, task: Task) -> TaskResult:
+            return TaskResult(kind="hypothesis_created")
+
+    async def broken_follow_ups(self, *args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(Supervisor, "_build_agents", lambda self, deps: {"generation": Agent()})
+    monkeypatch.setattr(Supervisor, "_apply_follow_ups", broken_follow_ups)
+
+    tracker = StabilityTracker(k=5, n=3, eps=0.0, min_ideas=1, min_matches=1)
+    deps = AgentDeps(cfg=tmp_cfg, db=conn, llm=MagicMock(), tools=MagicMock())
+    reason = await sup._main_loop(conn, deps, session, tracker)
+
+    assert reason == StopReason.IDLE
+    async with conn.execute("SELECT status, attempts FROM tasks") as cur:
+        row = await cur.fetchone()
+    assert (row["status"], row["attempts"]) == ("dead", tmp_cfg.lease.max_attempts)
+
+
+# --------------------------------------------------------------------------- #
+# Abort and finalize
+
+
+class _FakeMetaReview:
+    """Stands in for the real final-overview call: like every model client it
+    records a transcript against the task it runs under, so a task row that
+    does not exist trips the foreign key."""
+
+    runs: ClassVar[list[str]] = []
+
+    def __init__(self, deps: AgentDeps) -> None:
+        self.deps = deps
+
+    async def execute(self, task: Task) -> TaskResult:
+        await transcripts_repo.insert(self.deps.db, Transcript(
+            id=ids.transcript_id(), session_id=task.session_id, task_id=task.id,
+            agent="metareview", action=task.action, model="m",
+            started_at=_now(), finished_at=_now(), artifact_path="t.json",
+        ))
+        _FakeMetaReview.runs.append(task.id)
+        return TaskResult(
+            kind="final_overview_generated",
+            extra={"overview_path": f"final/overview-{len(_FakeMetaReview.runs)}.md"},
+        )
+
+
+@pytest.fixture
+def finalizer(tmp_cfg, conn, monkeypatch):
+    """`finalize(stop_reason)` against the fake overview agent."""
+    _FakeMetaReview.runs = []
+    monkeypatch.setattr("co_scientist.agents.metareview.MetaReviewAgent", _FakeMetaReview)
+    deps = AgentDeps(cfg=tmp_cfg, db=conn, llm=MagicMock(), tools=MagicMock())
+
+    async def finalize(reason: StopReason) -> Session:
+        session = await sess_repo.fetch(conn, SID)
+        await Supervisor(tmp_cfg)._finalize(conn, deps, session, reason)
+        final = await sess_repo.fetch(conn, SID)
+        assert final is not None
+        return final
+
+    return finalize
+
+
+async def test_an_abort_keeps_the_aborted_status(conn, finalizer) -> None:
+    """`set_final_overview` used to set `done` itself, so `abort` was undone the
+    moment the session was finalized."""
+    await _session(conn, status="aborted")
+
+    final = await finalizer(StopReason.EXTERNAL)
+
+    assert final.status == "aborted"
+    assert final.final_overview == "final/overview-1.md"
+
+
+async def test_any_other_stop_ends_done(conn, finalizer) -> None:
+    await _session(conn)
+
+    final = await finalizer(StopReason.ELO_STABLE)
+
+    assert final.status == "done"
+    assert final.final_overview == "final/overview-1.md"
+
+
+async def test_a_session_finalized_twice_keeps_the_second_overview(conn, finalizer) -> None:
+    """Resuming a finished session finalizes it again. The second final task
+    used to collide on its idempotency key and never got a row, so the model
+    call failed its transcript's foreign key and the paid-for overview was
+    replaced by the plain fallback."""
+    await _session(conn)
+
+    await finalizer(StopReason.ELO_STABLE)
+    final = await finalizer(StopReason.ELO_STABLE)
+
+    assert len(set(_FakeMetaReview.runs)) == 2
+    assert final.final_overview == "final/overview-2.md"
+
+
+async def test_finalizing_cancels_tasks_a_cancelled_worker_left_behind(conn, finalizer) -> None:
+    await _session(conn)
+    await _task(conn, "pending")
+    await _task(conn, "leased", status="leased")
+    await _task(conn, "running", status="in_progress")
+    await _task(conn, "finished")
+    await task_repo.complete(conn, (await task_repo.claim_one(conn, SID, "w", 60)).id)
+
+    await finalizer(StopReason.ELO_STABLE)
+
+    counts = await task_repo.count_by_status(conn, SID)
+    assert counts.pop("done") == 2, "the finished task and the final overview stay done"
+    assert counts == {"cancelled": 3}
+
+
+class _SlowAgent:
+    def __init__(self) -> None:
+        self.started = 0
+        self.cancelled = 0
+
+    async def execute(self, task: Task) -> TaskResult:
+        self.started += 1
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        return TaskResult(kind="noop")
+
+
+async def test_abort_stops_running_tasks_without_waiting_for_them(
+    tmp_cfg, conn, monkeypatch
+) -> None:
+    """The loop only looked at the session when a task finished, then waited
+    for every running task: after `abort`, a long model call kept the process
+    alive for as long as it took."""
+    monkeypatch.setattr(supervisor_mod, "_POLL_SECONDS", 0.05)
+    session = await _session(conn)
+    for i in range(4):
+        await _task(conn, f"k{i}")
+    agent = _SlowAgent()
+    monkeypatch.setattr(Supervisor, "_build_agents", lambda self, deps: {"generation": agent})
+    deps = AgentDeps(cfg=tmp_cfg, db=conn, llm=MagicMock(), tools=MagicMock())
+    tracker = StabilityTracker(k=5, n=3, eps=0.0, min_ideas=1, min_matches=1)
+
+    loop = asyncio.create_task(Supervisor(tmp_cfg)._main_loop(conn, deps, session, tracker))
+    while agent.started < tmp_cfg.run.concurrency:
+        await asyncio.sleep(0.01)
+    cli = await db_mod.connect(tmp_cfg)       # `co-scientist abort` is another process
+    try:
+        await sess_repo.set_status(cli, SID, "aborted")
+    finally:
+        await cli.close()
+
+    asked = time.monotonic()
+    reason = await asyncio.wait_for(loop, timeout=5)
+
+    assert reason == StopReason.EXTERNAL
+    assert time.monotonic() - asked < 2
+    assert agent.cancelled == agent.started == tmp_cfg.run.concurrency
