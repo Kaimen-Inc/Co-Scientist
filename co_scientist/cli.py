@@ -320,7 +320,6 @@ def init(ctx: typer.Context) -> None:
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     (cfg.data_dir / "artifacts").mkdir(exist_ok=True)
     (cfg.data_dir / "vectors").mkdir(exist_ok=True)
-    (cfg.data_dir / "logs").mkdir(exist_ok=True)
 
     asyncio.run(db_mod.init_db(cfg))
 

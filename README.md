@@ -149,7 +149,7 @@ co-scientist init
 co-scientist list
 ```
 
-`init` creates `data/` (artifacts, vectors, and a `logs/` directory that nothing writes to yet) and applies migrations to `data/co_scientist.db`.
+`init` creates `data/` (artifacts and vectors) and applies migrations to `data/co_scientist.db`.
 The output prints which backend it found and whether it is usable: a resolvable API key for an API provider, or the CLI's version and login state for a subscription backend.
 Application logs are JSONL on stdout only; there is no per-session log file.
 
