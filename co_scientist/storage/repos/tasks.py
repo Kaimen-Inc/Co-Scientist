@@ -24,32 +24,36 @@ def _epoch_ms() -> int:
 
 
 async def enqueue(conn: aiosqlite.Connection, task: Task) -> bool:
-    """Insert a task; returns True on insert, False if idempotency_key collides."""
-    try:
-        await conn.execute(
-            """INSERT INTO tasks(
-                   id, session_id, created_at, agent, action, target_id, payload,
-                   priority, status, attempts, idempotency_key)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                task.id,
-                task.session_id,
-                task.created_at.isoformat(),
-                task.agent,
-                task.action,
-                task.target_id,
-                json.dumps(task.payload),
-                task.priority,
-                task.status,
-                task.attempts,
-                task.idempotency_key,
-            ),
-        )
-        await conn.commit()
-        return True
-    except aiosqlite.IntegrityError:
-        # idempotency_key UNIQUE collision; already enqueued.
-        return False
+    """Insert a task; returns True on insert, False if it is already queued.
+
+    "Already queued" is a collision on a unique column (the idempotency key). Any
+    other constraint failure, a task for a session that does not exist say, is an
+    error and raised. The statement skips a duplicate instead of failing on it: a
+    failed INSERT leaves its transaction open, and with it SQLite's write lock.
+    """
+    cur = await conn.execute(
+        """INSERT INTO tasks(
+               id, session_id, created_at, agent, action, target_id, payload,
+               priority, status, attempts, idempotency_key)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT DO NOTHING""",
+        (
+            task.id,
+            task.session_id,
+            task.created_at.isoformat(),
+            task.agent,
+            task.action,
+            task.target_id,
+            json.dumps(task.payload),
+            task.priority,
+            task.status,
+            task.attempts,
+            task.idempotency_key,
+        ),
+    )
+    inserted = cur.rowcount == 1
+    await conn.commit()
+    return inserted
 
 
 async def claim_one(
