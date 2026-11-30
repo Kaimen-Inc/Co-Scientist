@@ -33,6 +33,7 @@ from co_scientist.models import (
 from co_scientist.models.session import SessionStatus
 from co_scientist.orchestrator.termination import StabilityTracker, StopReason
 from co_scientist.storage import db as db_mod
+from co_scientist.storage.repos import feedback as fb_repo
 from co_scientist.storage.repos import hypotheses as hyp_repo
 from co_scientist.storage.repos import sessions as sess_repo
 from co_scientist.storage.repos import tasks as task_repo
@@ -405,6 +406,58 @@ async def test_a_new_session_is_locked_while_it_runs(tmp_cfg, monkeypatch) -> No
     after = SessionLock(tmp_cfg, sid)
     assert after.acquire() is True
     after.release()
+
+
+async def _start_with_preferences(tmp_cfg, monkeypatch, preferences_text):
+    """Start a new session with the model and the loop stubbed.
+
+    Returns its id and the preferences text the plan call was given.
+    """
+    given: list[str | None] = []
+
+    async def loop(self, *args, **kwargs):
+        return StopReason.IDLE
+
+    async def plan(self, deps, session, goal, preferences_text):
+        given.append(preferences_text)
+        return ResearchPlan(objective=goal)
+
+    async def no_finalize(self, *args, **kwargs):
+        return None
+
+    monkeypatch.setattr(Supervisor, "_main_loop", loop)
+    monkeypatch.setattr(Supervisor, "_parse_goal", plan)
+    monkeypatch.setattr(Supervisor, "_finalize", no_finalize)
+    monkeypatch.setattr(supervisor_mod, "get_provider", lambda *a, **k: MagicMock())
+
+    sid = await Supervisor(tmp_cfg).run_session("a goal", preferences_text=preferences_text)
+    return sid, given[0]
+
+
+@pytest.mark.parametrize("text", [None, "", "   ", "\n", " \t\r\n "])
+async def test_a_blank_preferences_text_is_no_preference(
+    tmp_cfg, conn, monkeypatch, text
+) -> None:
+    """A preferences file holding only a newline, or a form field of spaces, was stored
+    as a blank "preference" for the agents to read, and handed to the plan prompt, which
+    then said nothing where it says "(none provided)"."""
+    sid, given = await _start_with_preferences(tmp_cfg, monkeypatch, text)
+
+    assert await fb_repo.active_for_session(conn, sid) == []
+    assert not given
+
+
+async def test_a_preferences_text_is_kept_without_the_whitespace_around_it(
+    tmp_cfg, conn, monkeypatch
+) -> None:
+    """A file's trailing newline is not part of the preference, as it is not of feedback."""
+    sid, given = await _start_with_preferences(tmp_cfg, monkeypatch, "  prefer oral drugs\n\n")
+
+    stored = await fb_repo.active_for_session(conn, sid)
+    assert [(f.source, f.kind, f.target_id, f.text) for f in stored] == [
+        ("human", "preference", None, "prefer oral drugs")
+    ]
+    assert given == "prefer oral drugs"
 
 
 async def test_the_lock_is_released_when_the_run_fails(tmp_cfg, conn, monkeypatch) -> None:

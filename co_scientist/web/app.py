@@ -30,7 +30,8 @@ from structlog.contextvars import get_contextvars
 from .. import ids
 from ..config import Config, load_config
 from ..logging import get_logger
-from ..models import FeedbackKind, SystemFeedback, human_feedback_problem
+from ..models import FeedbackKind, SystemFeedback, clean_target, human_feedback_problem
+from ..models.session import BENCH_ABORT_NOTE
 from ..orchestrator.events import GLOBAL_BUS
 from ..storage import db as db_mod
 from ..storage.repos import events as events_repo
@@ -291,7 +292,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return EventSourceResponse(_stream())
 
     async def _control(
-        session_id: str, *, verb: str, to: str, allowed_from: tuple[str, ...], event: str
+        session_id: str, *, verb: str, to: str, allowed_from: tuple[str, ...], event: str,
+        bench_ok: bool = False,
     ) -> JSONResponse:
         """Move a session along its lifecycle, only from a status the move makes sense in.
 
@@ -299,14 +301,17 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         "resumed" (no worker would pick it up, it would sit in `running`) or
         aborted (that would rewrite its outcome). The status check is part of the
         UPDATE, so a run that finishes while the click is in flight keeps its result.
-        A bench's private session is refused whatever its status: nothing reads it.
+        A bench's private session is refused unless `bench_ok`: nothing reads its status,
+        so a pause would be answered with success and change nothing. An abort is allowed,
+        because it is how a row a killed bench left `running` is cleared; the answer then
+        says that a bench still running is not stopped.
         """
         conn = await db_mod.connect(cfg)
         try:
             session = await sess_repo.fetch(conn, session_id)
             if session is None:
                 raise HTTPException(status_code=404, detail="session not found")
-            if session.is_bench_session:
+            if session.is_bench_session and not bench_ok:
                 raise HTTPException(
                     status_code=409,
                     detail=f"cannot {verb} the private session of a bench, not a research run",
@@ -320,6 +325,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                     detail=f"cannot {verb} a session that is {current.status}",
                 )
             await GLOBAL_BUS.publish(session_id, event, {})
+            if session.is_bench_session:
+                return JSONResponse({"ok": True, "note": BENCH_ABORT_NOTE})
             return JSONResponse({"ok": True})
         finally:
             await conn.close()
@@ -342,7 +349,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     async def api_abort(session_id: str) -> JSONResponse:
         return await _control(
             session_id, verb="abort", to="aborted", allowed_from=("running", "paused"),
-            event="session_aborted",
+            event="session_aborted", bench_ok=True,
         )
 
     @app.post("/api/sessions/{session_id}/feedback")
@@ -352,7 +359,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         kind: FeedbackKind = Form("directive"),
         target_id: str = Form("", max_length=MAX_ID_CHARS),
     ) -> JSONResponse:
-        if problem := human_feedback_problem(kind, target_id, text):
+        target = clean_target(target_id)
+        if problem := human_feedback_problem(kind, target, text):
             raise HTTPException(
                 status_code=422, detail=f"cannot record this feedback: {problem}"
             )
@@ -363,9 +371,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             # Hypothesis ids are global, so a pin or rejection sent to this URL
             # could otherwise change another session's idea. A target that does
             # not exist and one that belongs elsewhere get the same answer.
-            if target_id:
-                target = await hyp_repo.fetch(conn, target_id)
-                if target is None or target.session_id != session_id:
+            if target:
+                hyp = await hyp_repo.fetch(conn, target)
+                if hyp is None or hyp.session_id != session_id:
                     raise HTTPException(
                         status_code=422, detail="target_id is not a hypothesis of this session"
                     )
@@ -373,15 +381,15 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                 id=ids.feedback_id(), session_id=session_id,
                 created_at=datetime.now(UTC),
                 source="human", kind=kind,
-                target_id=target_id or None, text=text, active=True,
+                target_id=target, text=text, active=True,
             )
             await fb_repo.insert(conn, fb)
-            if kind == "pin" and target_id:
-                await hyp_repo.set_state(conn, target_id, "pinned")
-            elif kind == "rejection" and target_id:
-                await hyp_repo.set_state(conn, target_id, "rejected")
+            if kind == "pin" and target:
+                await hyp_repo.set_state(conn, target, "pinned")
+            elif kind == "rejection" and target:
+                await hyp_repo.set_state(conn, target, "rejected")
             await GLOBAL_BUS.publish(session_id, "human_feedback", {
-                "kind": kind, "target_id": target_id or None, "text": text[:200],
+                "kind": kind, "target_id": target, "text": text[:200],
             })
             return JSONResponse({"ok": True, "feedback_id": fb.id})
         finally:

@@ -26,6 +26,7 @@ from .config import WALL_CLOCK_CEILING_SECONDS, ConfigError, load_config
 from .evals.runner import agents_with_fixtures, run_agent, run_all, scored_fixtures
 from .logging import get_logger, setup_logging
 from .models import FeedbackKind
+from .models.session import BENCH_ABORT_NOTE
 from .storage import db as db_mod
 
 VERSION = "0.1.0"
@@ -569,35 +570,40 @@ def resume(
 
 
 def _move_session(
-    cfg, session_id: str, *, verb: str, to: str, allowed_from: tuple[str, ...]
-) -> None:
+    cfg, session_id: str, *, verb: str, to: str, allowed_from: tuple[str, ...],
+    bench_ok: bool = False,
+) -> bool:
     """Set a session's status, only from a status the move makes sense in.
 
     A finished session must not be paused, or have its outcome rewritten to
     `aborted`. The check is part of the UPDATE, so a run that finishes while the
     command is in flight keeps its result. The dashboard's buttons follow the same rule.
-    A bench's private session is refused whatever its status: nothing reads it.
-    Exits 1 with the reason when nothing was changed.
+    A bench's private session is refused unless `bench_ok`: nothing reads its status, so
+    a pause would be reported and change nothing. `abort` allows it, because it is how a
+    row a killed bench left `running` is cleared.
+    Exits 1 with the reason when nothing was changed, and returns whether the session
+    is a bench's private one.
     """
     from .storage.repos import sessions as sess_repo
 
-    async def _do() -> str | None:
-        """None if the move was made, else why it was not."""
+    async def _do() -> tuple[str | None, bool]:
+        """(None if the move was made, else why it was not; whether it is a bench's)."""
         conn = await db_mod.connect(cfg)
         try:
             session = await sess_repo.fetch(conn, session_id)
             if session is None:
-                return "missing"
-            if session.is_bench_session:
-                return "the private session of a bench, not a research run (stop the bench with Ctrl-C)"
+                return "missing", False
+            bench = session.is_bench_session
+            if bench and not bench_ok:
+                return "the private session of a bench, not a research run (stop the bench with Ctrl-C)", bench
             if await sess_repo.set_status(conn, session_id, to, allowed_from=allowed_from):
-                return None
+                return None, bench
             current = await sess_repo.fetch(conn, session_id)
-            return "missing" if current is None else current.status
+            return ("missing" if current is None else current.status), bench
         finally:
             await conn.close()
 
-    refused = asyncio.run(_do())
+    refused, is_bench = asyncio.run(_do())
     if refused == "missing":
         raise _no_such_session(session_id)
     if refused is not None:
@@ -605,6 +611,7 @@ def _move_session(
             f"[red]Cannot {verb} session {escape(session_id)}: it is {escape(refused)}.[/red]"
         )
         raise typer.Exit(1)
+    return is_bench
 
 
 @app.command()
@@ -622,10 +629,13 @@ def abort(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
     the `aborted` status. `resume` picks it up again."""
     cfg, _ = ctx.obj
     _ensure_db(cfg)
-    _move_session(
-        cfg, session_id, verb="abort", to="aborted", allowed_from=("running", "paused")
+    is_bench = _move_session(
+        cfg, session_id, verb="abort", to="aborted", allowed_from=("running", "paused"),
+        bench_ok=True,
     )
     console.print(f"[red]Aborted[/red] session={session_id}")
+    if is_bench:
+        console.print(f"[dim]{BENCH_ABORT_NOTE}[/dim]")
 
 
 @app.command()
@@ -643,8 +653,9 @@ def feedback(
 ) -> None:
     """Inject researcher feedback into a running (or future) session."""
     cfg, _ = ctx.obj
-    from .models import SystemFeedback, human_feedback_problem
+    from .models import SystemFeedback, clean_target, human_feedback_problem
 
+    target = clean_target(target)
     if problem := human_feedback_problem(kind, target, text):
         console.print(f"[red]Cannot record this feedback: {escape(problem)}.[/red]")
         raise typer.Exit(2)

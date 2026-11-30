@@ -5,6 +5,7 @@ from .feedback import (
     FeedbackSource,
     MetaReviewReport,
     SystemFeedback,
+    clean_target,
     human_feedback_problem,
 )
 from .hypothesis import (
@@ -50,5 +51,6 @@ __all__ = [
     "TournamentMatch",
     "Transcript",
     "Winner",
+    "clean_target",
     "human_feedback_problem",
 ]

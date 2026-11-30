@@ -567,8 +567,9 @@ The auto-generated [`docs/BENCH_RESULTS.md`](docs/BENCH_RESULTS.md) (rebuild wit
 - Bench runs do not write to `tournament_matches` or affect any session's leaderboard.
   They are not fully isolated from regular sessions, though: each bench leaves one private session row, marked `done` (`failed` if no candidate produced a hypothesis or, when matches were asked for, no match gave a valid verdict, `aborted` if it was interrupted).
   That row is visible in `co-scientist list` and the web index.
-  It is not a research run, so `pause`, `abort` and `resume` refuse it, on the command line and in the dashboard.
-  Stop a running bench with Ctrl-C.
+  It is not a research run, so `pause` and `resume` refuse it, on the command line and in the dashboard.
+  `abort` marks it `aborted`, which is how a row that a killed bench left `running` is cleared.
+  It does not stop a bench that is still running: stop that with Ctrl-C.
 
 ## Repository layout
 

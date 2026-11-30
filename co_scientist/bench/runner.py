@@ -946,11 +946,12 @@ async def _retire_bench_session(
     hypotheses through it. But left `running`, with failed calls requeued as
     `pending`, it is what `co-scientist list` shows as a live run and what a
     worker would pick up. A no-op if the session row was never created.
-    Only a session still `running`, as the bench left it, is moved: a status someone
-    else set stands.
+    Only a session that is still live is moved (`running`, as the bench left it, or
+    `paused`, which an older release let a command set): a status someone else set,
+    an `abort` that did not stop this bench, stands.
     """
     await task_repo.cancel_unfinished_for_session(conn, session_id)
-    await sess_repo.set_status(conn, session_id, status, allowed_from=("running",))
+    await sess_repo.set_status(conn, session_id, status, allowed_from=("running", "paused"))
 
 
 async def _persist_candidate_stats(conn: aiosqlite.Connection, st: _CandidateState) -> None:
