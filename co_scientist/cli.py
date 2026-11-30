@@ -1,7 +1,8 @@
 """Typer CLI entrypoint.
 
-M0 surface: init, list, status, tools list, serve, version. Run/resume/report/feedback
-land in M3+. All commands resolve config the same way; secrets come from env.
+Commands: init, doctor, list, status, run, resume, pause, abort, feedback, report,
+serve, estimate, eval, bench, tools list, version. All commands resolve config the
+same way; secrets come from env.
 """
 
 from __future__ import annotations

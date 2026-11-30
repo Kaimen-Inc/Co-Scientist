@@ -719,6 +719,32 @@ async def test_list_shows_no_running_session_after_a_bench(tmp_cfg, cli) -> None
 
 
 @pytest.mark.asyncio
+async def test_web_index_lists_a_finished_bench_session(tmp_cfg, conn) -> None:
+    """The README says so: a bench is not hidden from the session list."""
+    import asyncio
+
+    from fastapi.testclient import TestClient
+
+    from co_scientist.tests.fakes.net import LOCAL_UI
+    from co_scientist.web.app import create_app
+
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis)
+    [(session_id, _)] = await _bench_session(conn, outcome.bench_id)
+
+    def fetch_index() -> str:
+        # The app runs its own event loop, so it needs a thread of its own here.
+        with TestClient(create_app(tmp_cfg), base_url=LOCAL_UI) as client:
+            response = client.get("/")
+        assert response.status_code == 200
+        return response.text
+
+    page = await asyncio.to_thread(fetch_index)
+
+    assert session_id[-12:] in page
+    assert "status-done" in page
+
+
+@pytest.mark.asyncio
 async def test_a_healthy_bench_reports_no_errors(tmp_cfg, conn) -> None:
     outcome = await _run_bench(tmp_cfg, _insert_hypothesis)
 
