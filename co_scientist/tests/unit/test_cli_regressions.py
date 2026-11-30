@@ -998,6 +998,51 @@ def test_resume_unpauses_a_session_that_another_process_is_running(
     assert h.session_status(sid) == "running"
 
 
+def test_resume_does_not_overwrite_an_abort_that_lands_before_it_unpauses(
+    h: Harness, live_run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`resume` saw `paused`, an `abort` came in, and the unpause then wrote `running` over
+    `aborted` and said the run carries on. The write must itself check the status."""
+    sid = h.add_session(status="paused")
+    live_run(sid)
+    real_set_status = sess_repo.set_status
+
+    async def abort_lands_first(conn, session_id: str, status: str, **kwargs):
+        if status == "running":              # the unpause
+            await real_set_status(conn, session_id, "aborted")
+        return await real_set_status(conn, session_id, status, **kwargs)
+
+    monkeypatch.setattr(sess_repo, "set_status", abort_lands_first)
+
+    result = h.invoke("resume", sid)
+
+    assert h.session_status(sid) == "aborted"
+    assert_exit(result, 1)
+    assert "aborted" in flat(result.output)
+    assert "Resumed" not in result.output
+
+
+def test_resume_reports_a_session_that_is_gone_when_it_unpauses(
+    h: Harness, live_run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = h.add_session(status="paused")
+    live_run(sid)
+    real_set_status = sess_repo.set_status
+
+    async def deleted_first(conn, session_id: str, status: str, **kwargs):
+        await conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        await conn.commit()
+        return await real_set_status(conn, session_id, status, **kwargs)
+
+    monkeypatch.setattr(sess_repo, "set_status", deleted_first)
+
+    result = h.invoke("resume", sid)
+
+    assert_exit(result, 1)
+    assert f"No session {sid}" in result.output
+    assert "Resumed" not in result.output
+
+
 @pytest.mark.parametrize("status", ["running", "aborted"])
 def test_resume_refuses_a_session_another_process_is_still_running(
     h: Harness, live_run, status: SessionStatus

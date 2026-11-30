@@ -537,21 +537,28 @@ def resume(
         console.print(f"[red]{escape(str(e))}[/red]")
         raise typer.Exit(1) from e
     except SessionBusy as busy:
-        current = asyncio.run(_session_status(cfg, session_id))
-        if current != "paused":
-            console.print(f"[red]{escape(str(busy))}[/red] (status: {escape(str(current))}).")
-            console.print("[dim]Stop that process first, or wait for it to finish.[/dim]")
-            raise typer.Exit(1) from busy
-
-        # Paused, the live run only sleeps until the status changes.
-        async def _unpause() -> None:
+        # Paused, the live run only sleeps until the status changes. The UPDATE checks
+        # that it still is: an `abort` that came in since must not be written over.
+        async def _unpause() -> str | None:
+            """None if the session was unpaused, else the status it has instead."""
             conn = await db_mod.connect(cfg)
             try:
-                await sess_repo.set_status(conn, session_id, "running")
+                if await sess_repo.set_status(
+                    conn, session_id, "running", allowed_from=("paused",)
+                ):
+                    return None
+                current = await sess_repo.fetch(conn, session_id)
+                return "missing" if current is None else current.status
             finally:
                 await conn.close()
 
-        asyncio.run(_unpause())
+        current = asyncio.run(_unpause())
+        if current == "missing":
+            raise _no_such_session(session_id) from busy
+        if current is not None:
+            console.print(f"[red]{escape(str(busy))}[/red] (status: {escape(current)}).")
+            console.print("[dim]Stop that process first, or wait for it to finish.[/dim]")
+            raise typer.Exit(1) from busy
         console.print(
             f"[green]Resumed[/green] session={escape(session_id)}: "
             "the run in another process carries on."
