@@ -463,6 +463,54 @@ def test_the_list_of_problems_is_bounded_and_a_very_deep_payload_is_walked() -> 
     assert problem.startswith("x/0/0/0/")
 
 
+def test_a_payload_without_a_lone_surrogate_costs_a_few_times_its_size_not_a_walk() -> None:
+    """The reply to a call is checked before anything is written, so every call pays this.
+    Walking 5 MiB of numbers took 1.5 s and 295 MiB (a tuple and a step per element);
+    dumping it once and searching the text takes a fraction of both."""
+    import tracemalloc
+
+    from co_scientist.mcp.server import lone_surrogate_problems
+
+    payload = {"values": [i % 100 for i in range(300_000)]}        # 1.1 MiB as JSON
+    text_size = len(json.dumps(payload))
+    tracemalloc.start()
+    try:
+        assert lone_surrogate_problems(payload) == []
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 8 * text_size, f"allocated {peak / 2**20:.0f} MiB for {text_size / 2**20:.1f} MiB"
+
+
+def test_a_surrogate_after_a_large_payload_is_still_reported_with_its_path() -> None:
+    from co_scientist.mcp.server import lone_surrogate_problems
+
+    payload = {"values": [1] * 50_000, "note": "x" + HIGH_HALF}
+
+    (problem,) = lone_surrogate_problems(payload)
+
+    assert problem.startswith("note: lone surrogate U+D835 at character 1, near ")
+
+
+def test_a_payload_the_quick_check_cannot_dump_is_still_walked() -> None:
+    """Too deep to dump, or not JSON at all: the check gives way to the walk, and the call
+    is never failed by it."""
+    from co_scientist.mcp.server import lone_surrogate_problems
+
+    deep: Any = "fine"
+    holding: Any = HIGH_HALF
+    for _ in range(100_000):                 # more than `json.dumps` takes on any supported Python
+        deep, holding = [deep], [holding]
+    assert lone_surrogate_problems({"x": deep}) == []
+    (problem,) = lone_surrogate_problems({"x": holding})
+    assert problem.startswith("x/0/0/0/")
+
+    (problem,) = lone_surrogate_problems({"blob": b"\xff", "s": {1, 2}, "t": "a" + LOW_HALF})
+    assert problem.startswith("t: lone surrogate U+DC00 at character 1")
+    assert lone_surrogate_problems({"n": 10**5000}) == []          # past the integer-to-text limit
+
+
 def test_a_write_that_fails_leaves_no_temp_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
