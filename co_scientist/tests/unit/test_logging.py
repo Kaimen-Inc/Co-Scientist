@@ -12,13 +12,16 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
 import sys
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
 import structlog
 
+import co_scientist
 from co_scientist.logging import get_logger, setup_logging
 
 
@@ -98,3 +101,28 @@ def test_a_log_line_goes_to_stderr_and_leaves_stdout_to_what_a_command_prints(
 
     assert out.getvalue() == ""
     assert json.loads(err.getvalue())["event"] == "something_happened"
+
+
+def test_the_mcp_server_logs_to_stderr_because_its_stdout_is_the_protocol() -> None:
+    """The CLI that launched the server reads JSON-RPC from its stdout. The tools' loggers
+    print to stdout until logging is set up, so a warning from `web_fetch` (it cannot pin a
+    name, it cannot write its cache) landed in the middle of the stream."""
+    code = (
+        "from co_scientist.mcp import server\n"
+        "from co_scientist.tools import web_fetch\n"
+        "async def amain():\n"
+        "    web_fetch.log.warning('probe_event', n=1)\n"
+        "server._amain = amain\n"
+        "server.main()\n"
+    )
+    root = Path(co_scientist.__file__).resolve().parent.parent
+
+    done = subprocess.run(
+        [sys.executable, "-c", code], cwd=root, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=120,
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == ""
+    events = [json.loads(line)["event"] for line in done.stderr.splitlines() if line.startswith("{")]
+    assert "probe_event" in events
