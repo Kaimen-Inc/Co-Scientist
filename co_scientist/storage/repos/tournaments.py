@@ -55,6 +55,10 @@ async def apply_elo_update(
     values let the second overwrite the first and ratings stopped being
     zero-sum; adding each delta keeps every match's effect.
 
+    The match row then records the ratings the hypotheses really had before and
+    after it, which differ from the caller's when matches overlapped. The journal
+    keeps what the caller worked out.
+
     Returns True if the update was newly applied; False if the journal already
     has this match_id (re-run; we skip).
     """
@@ -81,12 +85,26 @@ async def apply_elo_update(
                 WHERE id=?""",
             (elo_b_before, elo_b_after - elo_b_before, hyp_b),
         )
-        # also reflect the after-Elo back into tournament_matches row if it exists
+        # The match row records the ratings the hypotheses really had. The
+        # before/after the caller worked out may be stale: another match can have
+        # moved a hypothesis since. A missing hypothesis keeps the worked-out values.
+        async with conn.execute(
+            "SELECT id, elo FROM hypotheses WHERE id IN (?, ?)", (hyp_a, hyp_b)
+        ) as cur:
+            now = {row["id"]: row["elo"] for row in await cur.fetchall()}
+        a_now = now.get(hyp_a, elo_a_after)
+        b_now = now.get(hyp_b, elo_b_after)
         await conn.execute(
             """UPDATE tournament_matches
-                  SET elo_a_after=?, elo_b_after=?
+                  SET elo_a_before=?, elo_b_before=?, elo_a_after=?, elo_b_after=?
                 WHERE id=?""",
-            (elo_a_after, elo_b_after, match_id),
+            (
+                a_now - (elo_a_after - elo_a_before),
+                b_now - (elo_b_after - elo_b_before),
+                a_now,
+                b_now,
+                match_id,
+            ),
         )
         await conn.commit()
         return True
