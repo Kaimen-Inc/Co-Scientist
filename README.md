@@ -181,6 +181,7 @@ co-scientist tools list       # show every registered tool the agents can call
 `pause` lets the running process finish the tasks it has started and then wait.
 `abort` cancels the tasks in flight and ends the run, and the session keeps the `aborted` status.
 Both leave a finished session as it is: `pause` applies to a running session and `abort` to a running or paused one, in the dashboard as on the command line.
+The dashboard shows only the buttons that apply to the session's status.
 `resume` picks a session up again, whatever stopped it: a pause, an abort, a crash, or a run that reached its wall-clock or budget limit.
 It takes the session back from a run that is gone, requeues the tasks that stop cancelled or left half done, and gives the run a fresh wall clock.
 The spend limits still apply to the whole session.
@@ -564,6 +565,8 @@ The auto-generated [`docs/BENCH_RESULTS.md`](docs/BENCH_RESULTS.md) (rebuild wit
 - Bench runs do not write to `tournament_matches` or affect any session's leaderboard.
   They are not fully isolated from regular sessions, though: each bench leaves one private session row, marked `done` (`failed` if no candidate produced a hypothesis or, when matches were asked for, no match gave a valid verdict, `aborted` if it was interrupted).
   That row is visible in `co-scientist list` and the web index.
+  It is not a research run, so `pause`, `abort` and `resume` refuse it, on the command line and in the dashboard.
+  Stop a running bench with Ctrl-C.
 
 ## Repository layout
 

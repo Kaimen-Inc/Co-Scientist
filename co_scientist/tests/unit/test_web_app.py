@@ -38,12 +38,15 @@ async def _seed(conn) -> tuple[str, str]:
     return "ses_web", hid
 
 
-async def _session(conn, sid: str, status: SessionStatus = "running") -> None:
+async def _session(
+    conn, sid: str, status: SessionStatus = "running", *, bench: bool = False
+) -> None:
     now = datetime.now(UTC)
     await sess_repo.insert(conn, Session(
         id=sid, created_at=now, updated_at=now, status=status,
         research_goal="goal", research_plan=ResearchPlan(objective="x"),
-        config_snapshot={}, budget_tokens=1000, budget_usd=1.0,
+        config_snapshot={"bench_id": "bench_x"} if bench else {},
+        budget_tokens=1000, budget_usd=1.0,
     ))
 
 
@@ -200,6 +203,70 @@ async def test_session_controls_only_move_a_session_along_the_lifecycle(
 def test_session_controls_on_an_unknown_session_are_404(tmp_cfg, action) -> None:
     with TestClient(create_app(tmp_cfg), base_url=LOCAL_UI) as client:
         assert client.post(f"/api/sessions/ses_gone/{action}").status_code == 404
+
+
+_CONTROLS = ("pause", "resume", "abort")
+
+
+def _controls_on_the_page(html: str, sid: str) -> set[str]:
+    return {a for a in _CONTROLS if f'hx-post="/api/sessions/{sid}/{a}"' in html}
+
+
+@pytest.mark.parametrize(
+    ("status", "shown"),
+    [
+        ("running", {"pause", "abort"}),
+        ("paused", {"resume", "abort"}),
+        ("done", set()),
+        ("failed", set()),
+        ("aborted", set()),
+    ],
+)
+async def test_the_session_page_shows_the_controls_that_apply(
+    tmp_cfg, conn, status: SessionStatus, shown: set[str]
+) -> None:
+    """The buttons swap nothing when the answer is a 409, so a click on one that does not
+    apply did nothing and said nothing."""
+    await _session(conn, "ses_page", status)
+
+    with TestClient(create_app(tmp_cfg), base_url=LOCAL_UI) as client:
+        page = client.get("/sessions/ses_page")
+
+    assert page.status_code == 200
+    assert _controls_on_the_page(page.text, "ses_page") == shown
+
+
+@pytest.mark.parametrize("status", get_args(SessionStatus))
+async def test_the_session_page_shows_exactly_the_controls_the_api_accepts(
+    tmp_cfg, conn, status: SessionStatus
+) -> None:
+    """One rule, written once in the routes: a page that offered more or less would drift."""
+    shown: set[str] = set()
+    accepted: set[str] = set()
+    with TestClient(create_app(tmp_cfg), base_url=LOCAL_UI) as client:
+        for action in _CONTROLS:
+            sid = f"ses_{action}"
+            await _session(conn, sid, status)
+            if action in _controls_on_the_page(client.get(f"/sessions/{sid}").text, sid):
+                shown.add(action)
+            if client.post(f"/api/sessions/{sid}/{action}").status_code == 200:
+                accepted.add(action)
+
+    assert shown == accepted
+
+
+@pytest.mark.parametrize("status", ["running", "paused"])
+async def test_the_session_page_of_a_bench_shows_no_controls(
+    tmp_cfg, conn, status: SessionStatus
+) -> None:
+    """The routes refuse a bench's private session, whatever its status."""
+    await _session(conn, "ses_bench", status, bench=True)
+
+    with TestClient(create_app(tmp_cfg), base_url=LOCAL_UI) as client:
+        page = client.get("/sessions/ses_bench")
+
+    assert page.status_code == 200
+    assert _controls_on_the_page(page.text, "ses_bench") == set()
 
 
 async def test_set_status_can_be_conditional_on_the_current_status(conn) -> None:

@@ -478,6 +478,21 @@ def test_abort_also_applies_to_a_paused_session(h: Harness) -> None:
     assert h.session_status(sid) == "aborted"
 
 
+@pytest.mark.parametrize("command", ["pause", "abort"])
+def test_pause_and_abort_refuse_a_benchs_private_session(h: Harness, command: str) -> None:
+    """Nothing reads the status of a bench's private session: `abort` said "Aborted" while
+    the bench ran on and spent its budget, and the status was overwritten when it ended.
+    `resume` already refuses these sessions."""
+    sid = h.add_session("ses_bench", status="running", bench_id="bench_x")
+
+    result = h.invoke(command, sid)
+
+    assert_exit(result, 1)
+    assert f"Cannot {command} session {sid}" in flat(result.output)
+    assert "bench" in flat(result.output)
+    assert h.session_status(sid) == "running"
+
+
 def test_feedback_rejects_an_unknown_session(h: Harness) -> None:
     h.init_db()
 
@@ -549,7 +564,7 @@ def test_feedback_pin_and_rejection_need_a_target(h: Harness, kind: str) -> None
     result = h.invoke("feedback", sid, "this one", "--kind", kind)
 
     assert_exit(result, 2)
-    assert f"--kind {kind} needs --target" in flat(result.output)
+    assert f"a {kind} needs a target" in flat(result.output)
     assert h.feedback_for(sid) == []
 
 
@@ -560,6 +575,72 @@ def test_feedback_that_is_about_no_hypothesis_needs_no_target(h: Harness) -> Non
 
     assert_exit(result, 0)
     assert h.feedback_for(sid) == [("preference", None)]
+
+
+@pytest.mark.parametrize("text", ["", "   ", "\t\n"], ids=["empty", "spaces", "whitespace"])
+def test_feedback_refuses_a_text_of_nothing_but_whitespace(h: Harness, text: str) -> None:
+    """The dashboard answers such a form with a 422. The CLI stored it, and it reached the
+    agents' prompts as a directive that says nothing."""
+    sid = h.add_session()
+
+    result = h.invoke("feedback", sid, text)
+
+    assert_exit(result, 2)
+    assert "the text is empty" in flat(result.output)
+    assert h.feedback_for(sid) == []
+
+
+def test_feedback_text_is_stored_without_the_whitespace_around_it(h: Harness) -> None:
+    sid = h.add_session()
+
+    result = h.invoke("feedback", sid, "  focus on metabolic pathways \n")
+
+    assert_exit(result, 0)
+    recorded = h.query(lambda conn: fb_repo.active_for_session(conn, sid))
+    assert [f.text for f in recorded] == ["focus on metabolic pathways"]
+
+
+# What the CLI and the dashboard take as feedback is one rule: this table is run through both.
+# (kind, names a hypothesis, text, taken)
+FEEDBACK_RULE = [
+    pytest.param("directive", False, "focus on lipids", True, id="directive"),
+    pytest.param("preference", False, "prefer oral drugs", True, id="preference"),
+    pytest.param("pin", True, "this one", True, id="pin"),
+    pytest.param("rejection", True, "not this one", True, id="rejection"),
+    pytest.param("directive", True, "about this one", True, id="directive-with-target"),
+    pytest.param("pin", False, "this one", False, id="pin-without-target"),
+    pytest.param("rejection", False, "not this one", False, id="rejection-without-target"),
+    pytest.param("directive", False, "", False, id="empty-text"),
+    pytest.param("directive", False, "   ", False, id="blank-text"),
+    pytest.param("pin", True, "  ", False, id="pin-with-blank-text"),
+]
+
+
+@pytest.mark.parametrize(("kind", "names_one", "text", "taken"), FEEDBACK_RULE)
+def test_the_cli_and_the_dashboard_take_the_same_feedback(
+    h: Harness, kind: str, names_one: bool, text: str, taken: bool
+) -> None:
+    """A pin with no target was stored by the dashboard and pinned nothing, and blank text
+    was stored by the CLI. Each refused only what the other accepted."""
+    cli_sid, web_sid = h.add_session("ses_cli"), h.add_session("ses_web")
+    cli_hyp = h.add_hypothesis(cli_sid, "hyp_cli")
+    web_hyp = h.add_hypothesis(web_sid, "hyp_web")
+
+    cli_args = ["feedback", cli_sid, text, "--kind", kind]
+    cli = h.invoke(*cli_args, *(["--target", cli_hyp] if names_one else []))
+    with TestClient(create_app(h.cfg), base_url=LOCAL_UI) as client:
+        web = client.post(
+            f"/api/sessions/{web_sid}/feedback",
+            data={"text": text, "kind": kind, "target_id": web_hyp if names_one else ""},
+        )
+
+    assert (cli.exit_code == 0) == taken, cli.output
+    assert (web.status_code == 200) == taken, web.text
+    assert h.feedback_for(cli_sid) == ([(kind, cli_hyp if names_one else None)] if taken else [])
+    assert h.feedback_for(web_sid) == ([(kind, web_hyp if names_one else None)] if taken else [])
+    if not taken:
+        assert web.status_code == 422
+        assert cli.exit_code == 2
 
 
 def test_feedback_reports_an_unknown_session_before_an_unknown_target(h: Harness) -> None:
@@ -610,6 +691,25 @@ def test_web_status_endpoints_update_a_known_session(
 
     assert response.status_code == 200
     assert h.session_status(sid) == after
+
+
+@pytest.mark.parametrize(
+    ("action", "status"),
+    [("pause", "running"), ("abort", "running"), ("abort", "paused"), ("resume", "paused")],
+)
+def test_web_status_endpoints_refuse_a_benchs_private_session(
+    h: Harness, action: str, status: SessionStatus
+) -> None:
+    """The dashboard lists these sessions with the same buttons, and a click that is
+    answered with success would change a status that nothing acts on."""
+    sid = h.add_session("ses_bench", status=status, bench_id="bench_x")
+
+    with TestClient(create_app(h.cfg), base_url=LOCAL_UI) as client:
+        response = client.post(f"/api/sessions/{sid}/{action}")
+
+    assert response.status_code == 409
+    assert "bench" in response.json()["detail"]
+    assert h.session_status(sid) == status
 
 
 # --------------------------------------------------------------------------- #
@@ -1021,6 +1121,51 @@ def test_resume_unpauses_a_session_that_another_process_is_running(
     assert_exit(result, 0)
     assert "another process" in flat(result.output)
     assert h.session_status(sid) == "running"
+
+
+def test_resume_does_not_overwrite_an_abort_that_lands_before_it_unpauses(
+    h: Harness, live_run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`resume` saw `paused`, an `abort` came in, and the unpause then wrote `running` over
+    `aborted` and said the run carries on. The write must itself check the status."""
+    sid = h.add_session(status="paused")
+    live_run(sid)
+    real_set_status = sess_repo.set_status
+
+    async def abort_lands_first(conn, session_id: str, status: str, **kwargs):
+        if status == "running":              # the unpause
+            await real_set_status(conn, session_id, "aborted")
+        return await real_set_status(conn, session_id, status, **kwargs)
+
+    monkeypatch.setattr(sess_repo, "set_status", abort_lands_first)
+
+    result = h.invoke("resume", sid)
+
+    assert h.session_status(sid) == "aborted"
+    assert_exit(result, 1)
+    assert "aborted" in flat(result.output)
+    assert "Resumed" not in result.output
+
+
+def test_resume_reports_a_session_that_is_gone_when_it_unpauses(
+    h: Harness, live_run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = h.add_session(status="paused")
+    live_run(sid)
+    real_set_status = sess_repo.set_status
+
+    async def deleted_first(conn, session_id: str, status: str, **kwargs):
+        await conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        await conn.commit()
+        return await real_set_status(conn, session_id, status, **kwargs)
+
+    monkeypatch.setattr(sess_repo, "set_status", deleted_first)
+
+    result = h.invoke("resume", sid)
+
+    assert_exit(result, 1)
+    assert f"No session {sid}" in result.output
+    assert "Resumed" not in result.output
 
 
 @pytest.mark.parametrize("status", ["running", "aborted"])

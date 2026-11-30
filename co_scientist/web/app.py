@@ -30,7 +30,7 @@ from structlog.contextvars import get_contextvars
 from .. import ids
 from ..config import Config, load_config
 from ..logging import get_logger
-from ..models import FeedbackKind, SystemFeedback
+from ..models import FeedbackKind, SystemFeedback, human_feedback_problem
 from ..orchestrator.events import GLOBAL_BUS
 from ..storage import db as db_mod
 from ..storage.repos import events as events_repo
@@ -299,9 +299,18 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         "resumed" (no worker would pick it up, it would sit in `running`) or
         aborted (that would rewrite its outcome). The status check is part of the
         UPDATE, so a run that finishes while the click is in flight keeps its result.
+        A bench's private session is refused whatever its status: nothing reads it.
         """
         conn = await db_mod.connect(cfg)
         try:
+            session = await sess_repo.fetch(conn, session_id)
+            if session is None:
+                raise HTTPException(status_code=404, detail="session not found")
+            if session.is_bench_session:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"cannot {verb} the private session of a bench, not a research run",
+                )
             if not await sess_repo.set_status(conn, session_id, to, allowed_from=allowed_from):
                 current = await sess_repo.fetch(conn, session_id)
                 if current is None:
@@ -343,6 +352,10 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         kind: FeedbackKind = Form("directive"),
         target_id: str = Form("", max_length=MAX_ID_CHARS),
     ) -> JSONResponse:
+        if problem := human_feedback_problem(kind, target_id, text):
+            raise HTTPException(
+                status_code=422, detail=f"cannot record this feedback: {problem}"
+            )
         conn = await db_mod.connect(cfg)
         try:
             if await sess_repo.fetch(conn, session_id) is None:

@@ -538,21 +538,28 @@ def resume(
         console.print(f"[red]{escape(str(e))}[/red]")
         raise typer.Exit(1) from e
     except SessionBusy as busy:
-        current = asyncio.run(_session_status(cfg, session_id))
-        if current != "paused":
-            console.print(f"[red]{escape(str(busy))}[/red] (status: {escape(str(current))}).")
-            console.print("[dim]Stop that process first, or wait for it to finish.[/dim]")
-            raise typer.Exit(1) from busy
-
-        # Paused, the live run only sleeps until the status changes.
-        async def _unpause() -> None:
+        # Paused, the live run only sleeps until the status changes. The UPDATE checks
+        # that it still is: an `abort` that came in since must not be written over.
+        async def _unpause() -> str | None:
+            """None if the session was unpaused, else the status it has instead."""
             conn = await db_mod.connect(cfg)
             try:
-                await sess_repo.set_status(conn, session_id, "running")
+                if await sess_repo.set_status(
+                    conn, session_id, "running", allowed_from=("paused",)
+                ):
+                    return None
+                current = await sess_repo.fetch(conn, session_id)
+                return "missing" if current is None else current.status
             finally:
                 await conn.close()
 
-        asyncio.run(_unpause())
+        current = asyncio.run(_unpause())
+        if current == "missing":
+            raise _no_such_session(session_id) from busy
+        if current is not None:
+            console.print(f"[red]{escape(str(busy))}[/red] (status: {escape(current)}).")
+            console.print("[dim]Stop that process first, or wait for it to finish.[/dim]")
+            raise typer.Exit(1) from busy
         console.print(
             f"[green]Resumed[/green] session={escape(session_id)}: "
             "the run in another process carries on."
@@ -569,6 +576,7 @@ def _move_session(
     A finished session must not be paused, or have its outcome rewritten to
     `aborted`. The check is part of the UPDATE, so a run that finishes while the
     command is in flight keeps its result. The dashboard's buttons follow the same rule.
+    A bench's private session is refused whatever its status: nothing reads it.
     Exits 1 with the reason when nothing was changed.
     """
     from .storage.repos import sessions as sess_repo
@@ -577,6 +585,11 @@ def _move_session(
         """None if the move was made, else why it was not."""
         conn = await db_mod.connect(cfg)
         try:
+            session = await sess_repo.fetch(conn, session_id)
+            if session is None:
+                return "missing"
+            if session.is_bench_session:
+                return "the private session of a bench, not a research run (stop the bench with Ctrl-C)"
             if await sess_repo.set_status(conn, session_id, to, allowed_from=allowed_from):
                 return None
             current = await sess_repo.fetch(conn, session_id)
@@ -630,12 +643,14 @@ def feedback(
 ) -> None:
     """Inject researcher feedback into a running (or future) session."""
     cfg, _ = ctx.obj
-    if kind in ("pin", "rejection") and not target:
-        console.print(f"[red]--kind {kind} needs --target, the id of the hypothesis it is about.[/red]")
+    from .models import SystemFeedback, human_feedback_problem
+
+    if problem := human_feedback_problem(kind, target, text):
+        console.print(f"[red]Cannot record this feedback: {escape(problem)}.[/red]")
         raise typer.Exit(2)
+    text = text.strip()      # as the dashboard does: the whitespace around it is not part of it
     _ensure_db(cfg)
     from . import ids as _ids
-    from .models import SystemFeedback
     from .storage.repos import feedback as fb_repo
     from .storage.repos import hypotheses as hyp_repo
     from .storage.repos import sessions as sess_repo
