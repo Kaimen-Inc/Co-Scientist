@@ -72,6 +72,7 @@ class RankingCfg(BaseModel):
     elo_initial: int = 1200
     debate_when_matches_lt: int = 2
     debate_when_elo_delta_lt: int = 50
+    # The next two are not read by any code: BatchPool (llm/batch.py) is not wired.
     batch_below_decile: bool = True
     batch_submit_every_seconds: int = 1800
     p_new: float = 0.4
@@ -308,8 +309,8 @@ class LLMCfg(BaseModel):
       multi-vendor routing possible in a single session. Set OPENROUTER_API_KEY
       (or OPENAI_API_KEY). Optional attribution in [llm.openrouter].
     - "anthropic" — Claude via the official Anthropic SDK. Cache breakpoints,
-      extended thinking, and the Batch API are only available under this
-      provider.
+      extended thinking, and the Batch API client in `llm/batch.py` (not
+      wired yet: nothing calls it) are only available under this provider.
     - "openai" — OpenAI Chat Completions. Extended reasoning is translated
       to `reasoning_effort` for the o-series models; cache breakpoints are
       stripped.

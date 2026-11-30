@@ -31,7 +31,8 @@ Provider-specific features:
 - provider-owned tool-call fields: retained as opaque metadata by the
   OpenAI-compatible adapter; only provider-documented request fields are
   replayed (currently Gemini's thought-signature envelope).
-- batch API: Anthropic only; the BatchPool still talks to Anthropic directly.
+- batch API: not wired. `llm/batch.py`'s BatchPool talks to Anthropic directly,
+  but nothing instantiates it, so every match runs synchronously on every provider.
 
 Users select a backend in `[llm] provider = "..."` and per-agent models in
 `[models]`. Model strings are passed verbatim to the configured backend, so

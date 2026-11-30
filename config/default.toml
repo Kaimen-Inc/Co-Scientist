@@ -46,6 +46,9 @@ k_factor_warm = 16
 elo_initial = 1200
 debate_when_matches_lt = 2
 debate_when_elo_delta_lt = 50
+# The next two are not read by any code: nothing builds a BatchPool or sends
+# matches to the Anthropic Batch API (llm/batch.py is unit-tested but not wired),
+# so every match runs synchronously whatever they say.
 batch_below_decile = true
 batch_submit_every_seconds = 1800    # 30 min
 p_new = 0.4
@@ -204,7 +207,8 @@ classifier_warn_categories = ["dual_use_bio"]
 #                  OPENROUTER_API_KEY. Models: "anthropic/claude-opus-4-7",
 #                  "openai/gpt-5", "google/gemini-3-pro".
 #   "anthropic"  — Claude via the Anthropic SDK. The only backend with prompt
-#                  cache breakpoints and the Batch API. Set ANTHROPIC_API_KEY.
+#                  cache breakpoints. (llm/batch.py can drive its Batch API,
+#                  but nothing calls it yet.) Set ANTHROPIC_API_KEY.
 #                  Models: "claude-opus-4-7", "claude-sonnet-4-6".
 #   "openai"     — OpenAI Chat Completions. Set OPENAI_API_KEY.
 #   "gemini"     — Google Gemini via OpenAI-compat endpoint. Set
