@@ -17,12 +17,13 @@ import logging as stdlib_logging
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from pydantic import StringConstraints
 from sse_starlette.sse import EventSourceResponse
 from structlog.contextvars import get_contextvars
 
@@ -52,6 +53,18 @@ MAX_ID_CHARS = 200
 MAX_N_INITIAL = 50
 MAX_WALL_CLOCK_SECONDS = 7 * 24 * 3600
 MAX_BUDGET_FACTOR = 10
+
+# A required text field of a form. The whitespace around it is not part of it,
+# and a field of nothing but whitespace is as empty as one left blank: the form
+# refuses it with a 422 instead of starting a run or storing feedback on it.
+# `Form()` sits inside the Annotated on purpose: given as a default value
+# (`= Form(...)`) FastAPI drops the constraints that come with the annotation,
+# the length bound included.
+RequiredFormText = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_TEXT_CHARS),
+    Form(),
+]
 
 
 def create_app(cfg: Config | None = None) -> FastAPI:
@@ -95,7 +108,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.post("/sessions/new")
     async def create_session(
         request: Request,
-        goal: str = Form(..., max_length=MAX_TEXT_CHARS),
+        goal: RequiredFormText,
         preferences: str = Form("", max_length=MAX_TEXT_CHARS),
         budget_usd: float = Form(
             cfg.run.budget_usd, gt=0, le=max_budget_usd, allow_inf_nan=False
@@ -177,7 +190,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         try:
             h = await hyp_repo.fetch(conn, hid)
             session = await sess_repo.fetch(conn, session_id)
-            if h is None or session is None:
+            if h is None or session is None or h.session_id != session_id:
                 raise HTTPException(status_code=404, detail="not found")
             reviews = await rev_repo.list_for_hypothesis(conn, hid)
             return TEMPLATES.TemplateResponse(
@@ -277,48 +290,72 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
         return EventSourceResponse(_stream())
 
-    @app.post("/api/sessions/{session_id}/pause")
-    async def api_pause(session_id: str) -> JSONResponse:
+    async def _control(
+        session_id: str, *, verb: str, to: str, allowed_from: tuple[str, ...], event: str
+    ) -> JSONResponse:
+        """Move a session along its lifecycle, only from a status the move makes sense in.
+
+        Only a running session is worked on, so a finished one must not be paused,
+        "resumed" (no worker would pick it up, it would sit in `running`) or
+        aborted (that would rewrite its outcome). The status check is part of the
+        UPDATE, so a run that finishes while the click is in flight keeps its result.
+        """
         conn = await db_mod.connect(cfg)
         try:
-            if not await sess_repo.set_status(conn, session_id, "paused"):
-                raise HTTPException(status_code=404, detail="session not found")
-            await GLOBAL_BUS.publish(session_id, "session_paused", {})
+            if not await sess_repo.set_status(conn, session_id, to, allowed_from=allowed_from):
+                current = await sess_repo.fetch(conn, session_id)
+                if current is None:
+                    raise HTTPException(status_code=404, detail="session not found")
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"cannot {verb} a session that is {current.status}",
+                )
+            await GLOBAL_BUS.publish(session_id, event, {})
             return JSONResponse({"ok": True})
         finally:
             await conn.close()
+
+    @app.post("/api/sessions/{session_id}/pause")
+    async def api_pause(session_id: str) -> JSONResponse:
+        return await _control(
+            session_id, verb="pause", to="paused", allowed_from=("running",),
+            event="session_paused",
+        )
 
     @app.post("/api/sessions/{session_id}/resume")
     async def api_resume(session_id: str) -> JSONResponse:
-        conn = await db_mod.connect(cfg)
-        try:
-            if not await sess_repo.set_status(conn, session_id, "running"):
-                raise HTTPException(status_code=404, detail="session not found")
-            await GLOBAL_BUS.publish(session_id, "session_resumed", {})
-            return JSONResponse({"ok": True})
-        finally:
-            await conn.close()
+        return await _control(
+            session_id, verb="resume", to="running", allowed_from=("paused",),
+            event="session_resumed",
+        )
 
     @app.post("/api/sessions/{session_id}/abort")
     async def api_abort(session_id: str) -> JSONResponse:
-        conn = await db_mod.connect(cfg)
-        try:
-            if not await sess_repo.set_status(conn, session_id, "aborted"):
-                raise HTTPException(status_code=404, detail="session not found")
-            await GLOBAL_BUS.publish(session_id, "session_aborted", {})
-            return JSONResponse({"ok": True})
-        finally:
-            await conn.close()
+        return await _control(
+            session_id, verb="abort", to="aborted", allowed_from=("running", "paused"),
+            event="session_aborted",
+        )
 
     @app.post("/api/sessions/{session_id}/feedback")
     async def api_feedback(
         session_id: str,
-        text: str = Form(..., max_length=MAX_TEXT_CHARS),
+        text: RequiredFormText,
         kind: FeedbackKind = Form("directive"),
         target_id: str = Form("", max_length=MAX_ID_CHARS),
     ) -> JSONResponse:
         conn = await db_mod.connect(cfg)
         try:
+            if await sess_repo.fetch(conn, session_id) is None:
+                raise HTTPException(status_code=404, detail="session not found")
+            # Hypothesis ids are global, so a pin or rejection sent to this URL
+            # could otherwise change another session's idea. A target that does
+            # not exist and one that belongs elsewhere get the same answer.
+            if target_id:
+                target = await hyp_repo.fetch(conn, target_id)
+                if target is None or target.session_id != session_id:
+                    raise HTTPException(
+                        status_code=422, detail="target_id is not a hypothesis of this session"
+                    )
             fb = SystemFeedback(
                 id=ids.feedback_id(), session_id=session_id,
                 created_at=datetime.now(UTC),

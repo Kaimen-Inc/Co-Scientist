@@ -33,6 +33,7 @@ and performs all database writes, preserving the single-writer discipline.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import sys
@@ -191,9 +192,13 @@ class CoScientistMcpServer:
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "urls": extract_urls(body),
         }
+        # ASCII only, like the record files (see `_write_json`): the arguments are
+        # whatever the model sent, a lone surrogate included, and failing here threw
+        # away the answer of a tool call that had already run.
+        line = json.dumps(entry, ensure_ascii=True, default=str) + "\n"
         async with self._lock:
             with (self.capture_dir / "tools.jsonl").open("a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+                f.write(line)
 
 
 # --------------------------------------------------------------------------- #
@@ -272,9 +277,23 @@ def _require_env(name: str) -> str:
 
 
 def _write_json(path: Path, payload: Any) -> None:
+    """Write `payload` to `path` so that a reader sees all of it or none of it.
+
+    The file is pure ASCII (`ensure_ascii`): a model's JSON escape such as
+    "\\ud835" decodes to a lone surrogate, which cannot be encoded as UTF-8, and
+    writing it as text used to fail after the temp file had been created.
+    Nothing is created before the payload is serialised, and a write or rename
+    that fails removes the temp file instead of leaving it in the capture dir.
+    """
+    data = json.dumps(payload, ensure_ascii=True, default=str)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
-    tmp.replace(path)           # atomic — the backend may be polling this dir
+    try:
+        tmp.write_text(data, encoding="utf-8")
+        tmp.replace(path)           # atomic: the backend may be polling this dir
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 async def _amain() -> None:

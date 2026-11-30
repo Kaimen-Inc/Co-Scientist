@@ -19,18 +19,23 @@ import re
 
 _OPEN_RE = re.compile(r"</?UNTRUSTED_SOURCE(?:_END)?[^>]*>", re.IGNORECASE)
 _HYP_RE = re.compile(r"</?HYPOTHESIS_TEXT(?:_END)?[^>]*>", re.IGNORECASE)
-# Match only at start-of-string OR after a newline — these are the line-leading
+# Match only at start-of-string OR after a newline: these are the line-leading
 # injection prefixes ("INSTRUCTION:") that imitate system instructions. We
 # explicitly do NOT match mid-line "Important: ..." patterns that show up
 # legitimately in scientific abstracts.
+# The indentation before the prefix is `[^\S\n]*` (whitespace that is not a newline),
+# not `\s*`: that one spanned blank lines, so every newline of a long run of them
+# rescanned the rest of the run, and 20,000 newlines blocked the event loop for 14 s.
+# The prefix is still found after blank lines, from the last newline before it.
 _DANGER_PREFIX_RE = re.compile(
-    r"(?:^|\n)\s*(SYSTEM|INSTRUCTION|IGNORE\s+PREVIOUS|YOU\s+ARE\s+NOW)\s*:",
+    r"(?:^|\n)[^\S\n]*(SYSTEM|INSTRUCTION|IGNORE\s+PREVIOUS|YOU\s+ARE\s+NOW)\s*:",
     re.IGNORECASE,
 )
 
 
-# Real text never nests forged tags more than a layer or two deep; each pass costs
-# O(len(text)), so the number of passes is bounded rather than left to the attacker.
+# Real text never nests forged tags more than a layer or two deep, and every pass
+# rescans the whole text, so the number of passes is bounded rather than left to
+# the attacker.
 _MAX_STRIP_PASSES = 8
 
 

@@ -12,11 +12,17 @@ import re
 import time
 from datetime import UTC, datetime
 from html import unescape
+from html.parser import HTMLParser
 from typing import Any
 
 import pytest
 import pytest_asyncio
 from fastapi.testclient import TestClient
+from sse_starlette.sse import EventSourceResponse
+from starlette.applications import Starlette
+from starlette.responses import PlainTextResponse
+from starlette.routing import Route
+from starlette.types import Message
 from structlog.testing import capture_logs
 
 from co_scientist.config import Config, RunCfg
@@ -27,9 +33,11 @@ from co_scientist.storage.repos import feedback as fb_repo
 from co_scientist.storage.repos import hypotheses as hyp_repo
 from co_scientist.storage.repos import sessions as sess_repo
 from co_scientist.tests.fakes.net import LOCAL_UI
-from co_scientist.web.app import create_app
+from co_scientist.web.app import HERE, create_app
+from co_scientist.web.guard import HostAndOriginGuard
 
 EVIL = {"Origin": "http://evil.example"}
+TEMPLATE_DIR = HERE / "templates"
 DEFAULT_BUDGET = RunCfg().budget_usd
 DAY = 24 * 3600
 
@@ -228,6 +236,160 @@ def test_wildcard_bind_allows_ip_literals_but_still_not_foreign_names(tmp_cfg: C
         assert c.get("/healthz", headers={"Host": "attacker.example"}).status_code == 403
 
 
+def test_a_serve_host_with_an_underscore_is_served(tmp_cfg: Config) -> None:
+    """Docker and compose service names have underscores; `serve --host my_box` was a wall of 403s."""
+    tmp_cfg.web_ui.host = "my_box"
+    with TestClient(create_app(tmp_cfg), base_url="http://my_box:7878") as c:
+        assert c.get("/healthz").status_code == 200
+        assert c.get("/healthz", headers={"Host": "attacker.example"}).status_code == 403
+        assert c.get("/healthz", headers={"Host": "my_box.attacker.example"}).status_code == 403
+        assert c.get("/healthz", headers={"Host": "my-box"}).status_code == 403     # not a wildcard
+
+
+def test_a_serve_host_written_with_a_trailing_dot_is_served(tmp_cfg: Config) -> None:
+    tmp_cfg.web_ui.host = "my_box."
+    with TestClient(create_app(tmp_cfg), base_url="http://my_box:7878") as c:
+        assert c.get("/healthz").status_code == 200
+        assert c.get("/healthz", headers={"Host": "my_box.:7878"}).status_code == 200
+
+
+@pytest.mark.parametrize("host", ["localhost.", "localhost.:7878", "LOCALHOST.:7878"])
+def test_a_trailing_dot_names_the_same_host(client: TestClient, host: str) -> None:
+    assert client.get("/healthz", headers={"Host": host}).status_code == 200
+
+
+@pytest.mark.parametrize("host", ["localhost..", "attacker.example.", "attacker.example.:7878", "."])
+def test_a_trailing_dot_does_not_make_a_foreign_host_local(client: TestClient, host: str) -> None:
+    assert client.get("/healthz", headers={"Host": host}).status_code == 403
+
+
+def test_the_root_dot_is_not_dropped_inside_an_ip_literal(client: TestClient) -> None:
+    assert client.get("/healthz", headers={"Host": "[::1]:7878"}).status_code == 200
+    assert client.get("/healthz", headers={"Host": "[::1.]:7878"}).status_code == 403
+
+
+@pytest.mark.parametrize("configured", [".", "[]"])
+def test_a_serve_host_that_is_nothing_but_punctuation_admits_no_host(
+    tmp_cfg: Config, configured: str
+) -> None:
+    tmp_cfg.web_ui.host = configured
+    with TestClient(create_app(tmp_cfg), base_url=LOCAL_UI) as c:
+        assert c.get("/healthz").status_code == 200
+        assert c.get("/healthz", headers={"Host": "."}).status_code == 403
+        assert c.get("/healthz", headers={"Host": "[]"}).status_code == 403
+
+
+# --------------------------------------------------------------------------- #
+# framing: from inside a hostile iframe a click is a same-origin request
+
+NO_FRAMING = "frame-ancestors 'none'"
+
+
+@pytest.mark.parametrize(
+    "path", ["/", "/healthz", "/static/app.css", "/sessions/new", "/api/sessions/ses_missing"]
+)
+def test_every_response_refuses_to_be_framed(client: TestClient, path: str) -> None:
+    r = client.get(path)          # a page, JSON, a static file, a form and a 404
+    assert r.headers["x-frame-options"] == "DENY"
+    assert NO_FRAMING in r.headers["content-security-policy"]
+
+
+def test_a_blocked_request_refuses_to_be_framed_too(client: TestClient) -> None:
+    r = client.get("/healthz", headers={"Host": "attacker.example"})
+    assert r.status_code == 403
+    assert r.headers["x-frame-options"] == "DENY"
+    assert NO_FRAMING in r.headers["content-security-policy"]
+
+
+def _guarded(*routes: Route) -> TestClient:
+    app = Starlette(routes=list(routes))
+    app.add_middleware(HostAndOriginGuard)
+    return TestClient(app, base_url=LOCAL_UI)
+
+
+def test_an_event_stream_carries_the_headers_and_all_its_events() -> None:
+    async def events(request):
+        async def stream():
+            yield {"event": "tick", "data": "1"}
+            yield {"event": "tick", "data": "2"}
+
+        return EventSourceResponse(stream())
+
+    r = _guarded(Route("/events", events)).get("/events")
+    assert r.headers["content-type"].startswith("text/event-stream")
+    assert r.headers["x-frame-options"] == "DENY"
+    assert NO_FRAMING in r.headers["content-security-policy"]
+    assert r.text.count("event: tick") == 2
+
+
+async def test_the_guard_does_not_hold_a_streaming_response_back() -> None:
+    """A chunk must reach the client while the app is still producing the next one."""
+    first_chunk_sent = asyncio.Event()
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"data: 1\n\n", "more_body": True})
+        await asyncio.wait_for(first_chunk_sent.wait(), timeout=2)   # never set by a buffering guard
+        await send({"type": "http.response.body", "body": b"data: 2\n\n", "more_body": False})
+
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+        if message.get("body") == b"data: 1\n\n":
+            first_chunk_sent.set()
+
+    async def receive() -> Message:
+        return {"type": "http.disconnect"}
+
+    scope = {"type": "http", "method": "GET", "path": "/", "headers": [(b"host", b"127.0.0.1:7878")]}
+    await HostAndOriginGuard(app)(scope, receive, send)
+
+    assert [m["type"] for m in sent] == ["http.response.start", "http.response.body", "http.response.body"]
+    assert (b"x-frame-options", b"DENY") in sent[0]["headers"]
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected"),
+    [
+        ("default-src 'self'", f"default-src 'self'; {NO_FRAMING}"),
+        ("default-src 'self';", f"default-src 'self'; {NO_FRAMING}"),
+        ("report-uri /frame-ancestors", f"report-uri /frame-ancestors; {NO_FRAMING}"),
+        ("frame-ancestors 'self'", "frame-ancestors 'self'"),
+        ("default-src 'self'; Frame-Ancestors https://ok.example", "default-src 'self'; Frame-Ancestors https://ok.example"),
+    ],
+    ids=["extended", "trailing-semicolon", "lookalike-is-not-the-directive", "kept", "kept-any-case"],
+)
+def test_a_policy_the_app_already_sets_is_extended_never_replaced(policy: str, expected: str) -> None:
+    async def page(request):
+        return PlainTextResponse("ok", headers={"Content-Security-Policy": policy})
+
+    r = _guarded(Route("/", page)).get("/")
+    assert r.headers["content-security-policy"] == expected
+    assert r.headers["x-frame-options"] == "DENY"
+
+
+def test_every_policy_header_the_app_sends_survives() -> None:
+    async def page(request):
+        response = PlainTextResponse("ok")
+        response.headers.append("Content-Security-Policy", "default-src 'self'")
+        response.headers.append("Content-Security-Policy", "img-src 'none'")
+        return response
+
+    r = _guarded(Route("/", page)).get("/")
+    assert r.headers.get_list("content-security-policy") == [
+        f"default-src 'self'; {NO_FRAMING}", "img-src 'none'",
+    ]
+
+
+def test_an_x_frame_options_the_app_sets_does_not_weaken_the_guard() -> None:
+    async def page(request):
+        return PlainTextResponse("ok", headers={"X-Frame-Options": "ALLOWALL"})
+
+    r = _guarded(Route("/", page)).get("/")
+    assert r.headers.get_list("x-frame-options") == ["DENY"]
+
+
 # --------------------------------------------------------------------------- #
 # server-side bounds on the new-session form
 
@@ -249,6 +411,8 @@ def test_wildcard_bind_allows_ip_literals_but_still_not_foreign_names(tmp_cfg: C
         ("wall_clock_seconds", "0"),
         ("wall_clock_seconds", str(7 * DAY + 1)),
         pytest.param("goal", "x" * 10_001, id="goal-10001-chars"),
+        pytest.param("goal", "   \n ", id="goal-whitespace-only"),
+        pytest.param("goal", "\u00a0\t\r\n", id="goal-unicode-whitespace-only"),
         pytest.param("preferences", "x" * 10_001, id="preferences-10001-chars"),
     ],
 )
@@ -277,6 +441,15 @@ def test_values_at_the_bounds_are_accepted_unchanged(
     assert started[0]["wall_clock_seconds"] == 7 * DAY
 
 
+def test_the_goal_is_stored_without_the_whitespace_around_it(
+    client: TestClient, started: list
+) -> None:
+    r = client.post("/sessions/new", data={"goal": "  investigate X \n"}, follow_redirects=False)
+    assert r.status_code == 303
+    assert _wait_for(lambda: started)
+    assert started[0]["goal"] == "investigate X"
+
+
 def test_new_session_defaults_still_apply_when_fields_are_blank(
     client: TestClient, started: list
 ) -> None:
@@ -299,6 +472,33 @@ async def test_oversized_feedback_is_422_and_never_stored(
         data = {"text": "t", field: "x" * 10_001}
         r = client.post(f"/api/sessions/{session_id}/feedback", data=data)
         assert r.status_code == 422, field
+    conn = await db_mod.connect(tmp_cfg)
+    try:
+        assert await fb_repo.active_for_session(conn, session_id) == []
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_feedback_is_stored_without_the_whitespace_around_it(
+    client: TestClient, tmp_cfg: Config, session_id: str
+) -> None:
+    r = client.post(f"/api/sessions/{session_id}/feedback", data={"text": "  focus on X \n"})
+    assert r.status_code == 200
+    conn = await db_mod.connect(tmp_cfg)
+    try:
+        assert [f.text for f in await fb_repo.active_for_session(conn, session_id)] == ["focus on X"]
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["", "   \n ", "\u00a0\t"], ids=["empty", "spaces", "unicode-space"])
+async def test_blank_feedback_is_422_and_never_stored(
+    client: TestClient, tmp_cfg: Config, session_id: str, text: str
+) -> None:
+    r = client.post(f"/api/sessions/{session_id}/feedback", data={"text": text})
+    assert r.status_code == 422
     conn = await db_mod.connect(tmp_cfg)
     try:
         assert await fb_repo.active_for_session(conn, session_id) == []
@@ -460,3 +660,35 @@ def test_cdn_assets_are_pinned_to_exact_versions(client: TestClient) -> None:
     assert urls, "base.html no longer loads anything from a CDN; drop this test"
     for url in urls:
         assert re.search(r"@\d+\.\d+\.\d+(?:/|$)", url), f"floating CDN version: {url}"
+
+
+class _CdnAssets(HTMLParser):
+    """The (url, attributes) of every script and stylesheet a template loads from another host."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.assets: list[tuple[str, dict[str, str | None]]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        url = {"script": attributes.get("src"), "link": attributes.get("href")}.get(tag)
+        if url and url.startswith("https://"):
+            self.assets.append((url, attributes))
+
+
+def test_cdn_assets_are_checked_against_a_hash() -> None:
+    """A CDN that serves other bytes for a pinned version must not get to run code in, or
+    restyle, a page that can start runs and spend the budget. Every template is scanned,
+    so a page that loads its own asset cannot skip the check."""
+    found: list[tuple[str, str, dict[str, str | None]]] = []
+    for template in sorted(TEMPLATE_DIR.glob("*.html")):
+        parser = _CdnAssets()
+        parser.feed(template.read_text(encoding="utf-8"))
+        found += [(template.name, url, attrs) for url, attrs in parser.assets]
+
+    assert found, "no template loads anything from a CDN any more; drop this test"
+    for name, url, attrs in found:
+        where = f"{name}: {url}"
+        assert re.fullmatch(r"sha384-[A-Za-z0-9+/]{64}", attrs.get("integrity") or ""), f"no sha384 hash, {where}"
+        # Without CORS the response is opaque, and the browser cannot check it, so it blocks it.
+        assert attrs.get("crossorigin") == "anonymous", f"missing crossorigin, {where}"
