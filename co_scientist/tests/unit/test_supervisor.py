@@ -7,6 +7,7 @@ happens around them, so nothing here makes a model call.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -400,6 +401,119 @@ async def test_a_bookkeeping_failure_does_not_strand_the_task(
     async with conn.execute("SELECT status, attempts FROM tasks") as cur:
         row = await cur.fetchone()
     assert (row["status"], row["attempts"]) == ("dead", tmp_cfg.lease.max_attempts)
+
+
+@pytest.fixture
+def spawned(monkeypatch) -> list[asyncio.Task]:
+    """The asyncio tasks started during a test, to ask how each one ended."""
+    tasks: list[asyncio.Task] = []
+    real = asyncio.create_task
+
+    def create_task(coro: Any, **kwargs: Any) -> asyncio.Task:
+        task = real(coro, **kwargs)
+        tasks.append(task)
+        return task
+
+    monkeypatch.setattr(asyncio, "create_task", create_task)
+    return tasks
+
+
+def _errors(tasks: list[asyncio.Task]) -> list[BaseException]:
+    """What the finished tasks died of. Nothing reads these: they go unretrieved."""
+    return [e for t in tasks if t.done() and not t.cancelled() and (e := t.exception())]
+
+
+async def _run_loop(cfg, conn, session: Session) -> StopReason | None:
+    deps = AgentDeps(cfg=cfg, db=conn, llm=MagicMock(), tools=MagicMock())
+    tracker = StabilityTracker(k=5, n=3, eps=0.0, min_ideas=1, min_matches=1)
+    return await Supervisor(cfg)._main_loop(conn, deps, session, tracker)
+
+
+async def test_a_task_whose_connection_will_not_open_is_failed_not_stranded(
+    tmp_cfg, conn, monkeypatch, spawned
+) -> None:
+    """The task's own connection was opened outside the `try`. When that failed (a
+    locked database, too many open files) the asyncio task died with an error
+    nobody reads and the row stayed `leased`: the task never ran, was never
+    retried, and nothing said why."""
+    session = await _session(conn)
+    await _task(conn, "k1")
+    agent = _QuickAgent()
+    monkeypatch.setattr(Supervisor, "_build_agents", lambda self, deps: {"generation": agent})
+    real_connect = db_mod.connect
+    refused = 0
+
+    async def connect(cfg):
+        nonlocal refused
+        if not refused:
+            refused += 1
+            raise sqlite3.OperationalError("database is locked")
+        return await real_connect(cfg)
+
+    monkeypatch.setattr(db_mod, "connect", connect)
+
+    assert await _run_loop(tmp_cfg, conn, session) == StopReason.IDLE
+
+    assert agent.ran == 1, "the task is put back and runs on the next claim"
+    async with conn.execute("SELECT status, attempts, last_error FROM tasks") as cur:
+        row = await cur.fetchone()
+    assert (row["status"], row["attempts"]) == ("done", 1)
+    assert "database is locked" in row["last_error"], "the failure is on record"
+    assert _errors(spawned) == []
+
+
+async def test_a_task_whose_connection_never_opens_ends_dead_with_the_reason(
+    tmp_cfg, conn, monkeypatch, spawned
+) -> None:
+    session = await _session(conn)
+    await _task(conn, "k1")
+    agent = _QuickAgent()
+    monkeypatch.setattr(Supervisor, "_build_agents", lambda self, deps: {"generation": agent})
+
+    async def connect(cfg):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(db_mod, "connect", connect)
+
+    assert await _run_loop(tmp_cfg, conn, session) == StopReason.IDLE
+
+    assert agent.ran == 0
+    async with conn.execute("SELECT status, attempts, last_error FROM tasks") as cur:
+        row = await cur.fetchone()
+    assert (row["status"], row["attempts"]) == ("dead", tmp_cfg.lease.max_attempts)
+    assert "unable to open database file" in row["last_error"]
+    assert _errors(spawned) == []
+
+
+async def test_a_connection_that_will_not_close_does_not_end_the_task_in_error(
+    tmp_cfg, conn, monkeypatch, spawned
+) -> None:
+    """`close()` ran in a bare `finally`. When it raised, the error escaped the
+    asyncio task, where nobody reads it, in place of the outcome being handled."""
+    session = await _session(conn)
+    await _task(conn, "k1")
+    agent = _QuickAgent()
+    monkeypatch.setattr(Supervisor, "_build_agents", lambda self, deps: {"generation": agent})
+    real_connect = db_mod.connect
+
+    async def connect(cfg):
+        opened = await real_connect(cfg)
+        real_close = opened.close
+
+        async def close() -> None:
+            await real_close()
+            raise sqlite3.OperationalError("cannot close")
+
+        monkeypatch.setattr(opened, "close", close)
+        return opened
+
+    monkeypatch.setattr(db_mod, "connect", connect)
+
+    assert await _run_loop(tmp_cfg, conn, session) == StopReason.IDLE
+
+    assert agent.ran == 1
+    assert await task_repo.count_by_status(conn, SID) == {"done": 1}
+    assert _errors(spawned) == []
 
 
 # --------------------------------------------------------------------------- #

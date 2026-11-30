@@ -380,7 +380,21 @@ class Supervisor:
                 # inside another's multi-statement write, and BEGIN IMMEDIATE
                 # fails with "cannot start a transaction within a transaction".
                 # Separate connections queue on SQLite's write lock instead.
-                task_conn = await db_mod.connect(self.cfg)
+                try:
+                    task_conn = await db_mod.connect(self.cfg)
+                except Exception as e:
+                    # No connection (a locked database, too many open files).
+                    # Left alone this ends the asyncio task, strands the row as
+                    # `leased` until its lease runs out, and nobody sees why.
+                    # The main connection records the failure, so the task is
+                    # retried or dead-lettered like any other.
+                    log.exception("task_connect_failed", err=str(e), task_id=t.id)
+                    with contextlib.suppress(Exception):
+                        await task_repo.fail(
+                            conn, t.id, error=f"connect failed: {e}",
+                            max_attempts=self.cfg.lease.max_attempts,
+                        )
+                    return
                 try:
                     await _execute(task_conn, t)
                 except Exception as e:
@@ -394,7 +408,13 @@ class Supervisor:
                             max_attempts=self.cfg.lease.max_attempts,
                         )
                 finally:
-                    await task_conn.close()
+                    # Nothing is left to do for the task, so a failure to close
+                    # must not end the asyncio task in error or replace the
+                    # outcome that is being handled.
+                    try:
+                        await task_conn.close()
+                    except Exception as e:
+                        log.warning("task_connection_close_failed", err=str(e), task_id=t.id)
 
         async def _cancel_inflight() -> None:
             nonlocal inflight
