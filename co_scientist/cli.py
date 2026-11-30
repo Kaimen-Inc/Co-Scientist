@@ -15,6 +15,7 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from .config import load_config
@@ -779,6 +780,15 @@ def bench_cmd(
     console.print(f"[dim]Total cost: ${outcome.total_cost_usd:.4f}[/dim]")
     console.print(f"[dim]Artifact: {outcome.artifact_path}[/dim]")
 
+    # Generation carries on after a failed call, so a candidate can have both
+    # hypotheses and errors: say how many calls failed, and the last reason.
+    for row in outcome.candidates:
+        if row.get("error"):
+            console.print(
+                f"[red]  {escape(row['label'])}: {row.get('n_errors') or 0} failed, "
+                f"last error: {escape(row['error'])}[/red]"
+            )
+
     if has_gold:
         # Per-candidate hit detail so you can see which specific entities surfaced.
         for row in outcome.candidates:
@@ -787,6 +797,12 @@ def bench_cmd(
                 console.print(
                     f"[dim]  {row['label']} surfaced: {', '.join(hits)}[/dim]"
                 )
+
+    if not any(row["n_hypotheses"] for row in outcome.candidates):
+        console.print(
+            "[red]No candidate produced a hypothesis, so there is nothing to compare.[/red]"
+        )
+        raise typer.Exit(1)
 
 
 @tools_app.command("list")

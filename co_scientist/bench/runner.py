@@ -109,7 +109,25 @@ class _CandidateState:
     output_tok: int = 0
     latencies_ms: list[int] = field(default_factory=list)
     gold_hits: dict[str, list[HitRecord]] = field(default_factory=dict)
+    n_errors: int = 0
     error: str | None = None
+    """The most recent failure. Generation loops carry on after one, so a
+    candidate can have produced hypotheses and still have an error."""
+
+
+# Bounds what a candidate keeps of an exception, which can carry a whole HTTP body.
+_ERROR_MAX_CHARS = 500
+
+
+def _record_failure(st: _CandidateState, err: object) -> None:
+    """Keep a failure on the candidate so it reaches the table, the DB and the report.
+
+    A generation loop must survive one bad call, but if the failure is only
+    logged, a candidate that failed every time is stored exactly like one that
+    was never asked: zero hypotheses and no error.
+    """
+    st.n_errors += 1
+    st.error = str(err)[:_ERROR_MAX_CHARS]
 
 
 @dataclass
@@ -240,15 +258,18 @@ async def run_bench(
         artifact_path = await write_json(
             base_cfg, ses.id, "bench", bench_id_, summary
         )
+        # A bench in which no candidate produced a hypothesis compared nothing,
+        # so it is not a success. The artifact is still written: it holds the errors.
+        status = "done" if any(st.hypotheses for st in states) else "failed"
         await conn.execute(
-            "UPDATE bench_runs SET status='done', artifact_path=?, updated_at=? WHERE id=?",
-            (artifact_path, datetime.now(UTC).isoformat(), bench_id_),
+            "UPDATE bench_runs SET status=?, artifact_path=?, updated_at=? WHERE id=?",
+            (status, artifact_path, datetime.now(UTC).isoformat(), bench_id_),
         )
         await conn.commit()
 
         log.info(
             "bench_done",
-            bench_id=bench_id_, n_matches=n_matches,
+            bench_id=bench_id_, status=status, n_matches=n_matches,
             total_cost_usd=round(total_cost, 4),
         )
 
@@ -302,7 +323,7 @@ async def _generate_for_all_candidates(
                 base_cfg, conn, ses, st, n_hyps_per_candidate, per_candidate_budget_usd
             )
         except Exception as e:
-            st.error = str(e)
+            _record_failure(st, e)
             log.exception("candidate_generation_failed",
                           candidate=st.spec.label, err=str(e))
 
@@ -369,6 +390,7 @@ async def _generate_for_candidate(
             )
             log.warning("bench_generation_failed",
                         candidate=st.spec.label, idx=i, err=str(e))
+            _record_failure(st, e)
             continue
         latency = int((time.monotonic() - t0) * 1000)
         st.latencies_ms.append(latency)
@@ -491,6 +513,7 @@ async def _generate_direct_for_candidate(
             )
             log.warning("bench_direct_failed",
                         candidate=st.spec.label, idx=i, err=str(e))
+            _record_failure(st, e)
             continue
 
         latency = int((time.monotonic() - t0) * 1000)
@@ -521,6 +544,7 @@ async def _generate_direct_for_candidate(
             )
             log.warning("bench_direct_no_record",
                         candidate=st.spec.label, idx=i, reason=reason)
+            _record_failure(st, reason)
             continue
 
         statement = record.get("statement") or record.get("title") or ""
@@ -531,6 +555,7 @@ async def _generate_direct_for_candidate(
             )
             log.warning("bench_direct_invalid_record",
                         candidate=st.spec.label, idx=i)
+            _record_failure(st, "record_hypothesis missing statement")
             continue
 
         origin = f"generation/direct/{st.candidate_id}"
@@ -912,6 +937,7 @@ def _build_summary(
             "gold_recall": (len(hit_names) / goldset_size) if goldset_size else None,
             "gold_hit_names": hit_names,
             "gold_hit_detail": hit_detail,
+            "n_errors": st.n_errors,
             "error": st.error,
         })
     # Primary sort: gold recall (more hits = better) when a gold set was

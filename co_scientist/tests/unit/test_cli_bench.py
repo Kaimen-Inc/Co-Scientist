@@ -26,7 +26,7 @@ def _row(label: str, **overrides: Any) -> dict[str, Any]:
     row: dict[str, Any] = {
         "label": label, "mode": "pipeline", "model": f"model-{label}",
         "n_hypotheses": 1, "wins": 1, "losses": 0, "mean_elo": 1216.0,
-        "cost_usd": 0.01, "mean_latency_ms": 900, "error": None,
+        "cost_usd": 0.01, "mean_latency_ms": 900, "n_errors": 0, "error": None,
     }
     return row | overrides
 
@@ -121,6 +121,76 @@ def test_bench_checks_each_backend_once_and_skips_an_unused_judge(
     assert result.exit_code == 0
     assert checked == ["openrouter"]
     assert run_bench.await_count == 2
+
+
+def _failed(label: str, error: str) -> dict[str, Any]:
+    return _row(
+        label, n_hypotheses=0, wins=0, losses=0, mean_elo=None, cost_usd=0.0,
+        mean_latency_ms=None, n_errors=2, error=error,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Reporting: a bench that produced nothing must not look like a result.
+
+
+def test_bench_exits_nonzero_when_no_candidate_produced_a_hypothesis(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    """Every generation raising 401 used to print a table of zeros and exit 0."""
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+    run_bench.return_value = _outcome(
+        _failed("a", "401 Unauthorized: invalid API key"),
+        _failed("b", "401 Unauthorized: invalid API key"),
+    )
+
+    result = cli("bench", "G", *CANDIDATES, "--judge", "openrouter:openai/gpt-5")
+
+    assert result.exit_code == 1
+    assert "No candidate produced a hypothesis" in result.output
+    # The evidence is still on screen: what failed, how often, and where it was saved.
+    assert "401 Unauthorized: invalid API key" in result.output
+    assert "bnc_test" in result.output
+    assert "bnc_test.json" in result.output
+
+
+def test_bench_shows_errors_but_succeeds_when_only_some_candidates_failed(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+    run_bench.return_value = _outcome(_row("a"), _failed("b", "429 rate limited"))
+
+    result = cli("bench", "G", *CANDIDATES, "--judge", "openrouter:openai/gpt-5")
+
+    assert result.exit_code == 0
+    assert "  b: 2 failed, last error: 429 rate limited" in result.output
+    assert "  a: " not in result.output         # the healthy candidate gets no note
+    assert "No candidate produced" not in result.output
+
+
+def test_bench_error_text_is_printed_literally_not_as_markup(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    """Error text often carries brackets; Rich would swallow `[red]` as a style."""
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+    run_bench.return_value = _outcome(_row("a"), _failed("b", "bad request [red] in body"))
+
+    result = cli("bench", "G", *CANDIDATES, "--judge", "openrouter:openai/gpt-5")
+
+    assert "bad request [red] in body" in result.output
+
+
+def test_bench_without_errors_prints_no_error_notes(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+    run_bench.return_value = _outcome(_row("a"), _row("b"))
+
+    result = cli("bench", "G", *CANDIDATES, "--judge", "openrouter:openai/gpt-5")
+
+    assert result.exit_code == 0
+    assert "failed" not in result.output
+    assert "last error" not in result.output
 
 
 def test_bench_does_not_touch_the_configured_backend_when_probing_candidates(
