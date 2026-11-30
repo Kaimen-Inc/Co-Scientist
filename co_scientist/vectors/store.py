@@ -38,7 +38,7 @@ class FaissStore:
         self.cfg = cfg
         self.session_id = session_id
         self.dim = dim
-        self.index: faiss.IndexFlatIP | None = None
+        self._index: faiss.Index | None = None
         self._dir = cfg.session_vector_dir(session_id)
         self._index_path = self._dir / "index.faiss"
         self._meta_path = self._dir / "index.meta.json"
@@ -48,6 +48,13 @@ class FaissStore:
         # loaded index from worker threads; this keeps them from overlapping the
         # swap in `add`.
         self._lock = asyncio.Lock()
+
+    @property
+    def index(self) -> faiss.Index:
+        """The live FAISS index. Raises until `load_or_create()` has run."""
+        if self._index is None:
+            raise RuntimeError("FaissStore.load_or_create() must be awaited before use")
+        return self._index
 
     # ------------------------- lifecycle -------------------------------- #
 
@@ -62,14 +69,14 @@ class FaissStore:
         """
         self._dir.mkdir(parents=True, exist_ok=True)
 
-        def _do() -> tuple[faiss.IndexFlatIP, list[str]]:
+        def _do() -> tuple[faiss.Index, list[str]]:
             with _file_lock(self._index_path):
                 return self._read()
 
-        self.index, self._ordered_ids = await asyncio.to_thread(_do)
+        self._index, self._ordered_ids = await asyncio.to_thread(_do)
         self._offset_by_id = {hid: i for i, hid in enumerate(self._ordered_ids)}
 
-    def _read(self) -> tuple[faiss.IndexFlatIP, list[str]]:
+    def _read(self) -> tuple[faiss.Index, list[str]]:
         """The persisted index and its ids, or an empty index. Hold the file lock."""
         if self._index_path.exists() and self._meta_path.exists():
             idx = faiss.read_index(str(self._index_path))
@@ -88,7 +95,7 @@ class FaissStore:
             )
         return faiss.IndexFlatIP(self.dim), []
 
-    def _write(self, index: faiss.IndexFlatIP, ordered_ids: list[str]) -> None:
+    def _write(self, index: faiss.Index, ordered_ids: list[str]) -> None:
         """Replace the persisted files. Hold the file lock."""
         self._dir.mkdir(parents=True, exist_ok=True)
         # Write to *.tmp then os.replace so a crash mid-write doesn't leave a
@@ -104,7 +111,7 @@ class FaissStore:
 
     @property
     def n(self) -> int:
-        return self.index.ntotal if self.index is not None else 0
+        return self._index.ntotal if self._index is not None else 0
 
     async def add(self, hypothesis_id: str, vec: np.ndarray) -> int:
         """Append one vector and write it to disk. Returns its FAISS offset.
@@ -120,7 +127,7 @@ class FaissStore:
         if vec.ndim == 1:
             vec = vec[None, :]
 
-        def _do() -> tuple[faiss.IndexFlatIP, list[str], int]:
+        def _do() -> tuple[faiss.Index, list[str], int]:
             with _file_lock(self._index_path):
                 index, ordered_ids = self._read()
                 if hypothesis_id in ordered_ids:
@@ -133,7 +140,7 @@ class FaissStore:
 
         index, ordered_ids, offset = await asyncio.to_thread(_do)
         async with self._lock:
-            self.index, self._ordered_ids = index, ordered_ids
+            self._index, self._ordered_ids = index, ordered_ids
             self._offset_by_id = {hid: i for i, hid in enumerate(ordered_ids)}
         return offset
 
@@ -144,8 +151,7 @@ class FaissStore:
 
         Vectors are L2-normalized so inner product == cosine.
         """
-        assert self.index is not None
-        if self.n == 0:
+        if self.index.ntotal == 0:
             return []
         if query.ndim == 1:
             query = query[None, :]
@@ -167,8 +173,7 @@ class FaissStore:
 
     async def cosine_matrix(self) -> np.ndarray:
         """Full N×N cosine similarity matrix. Used for clustering."""
-        assert self.index is not None
-        if self.n == 0:
+        if self.index.ntotal == 0:
             return np.zeros((0, 0), dtype="float32")
 
         def _do() -> np.ndarray:

@@ -10,10 +10,19 @@ that, and the rule that nothing unverified can sneak in.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from unittest.mock import MagicMock
 
+from co_scientist.agents.base import AgentDeps
 from co_scientist.agents.metareview import MetaReviewAgent
 from co_scientist.models import CitedPaper, Hypothesis, Review
 from co_scientist.models.review import Evidence, ReviewScores
+
+
+def _agent(cfg) -> MetaReviewAgent:
+    """An agent whose collaborators the code under test never reaches."""
+    return MetaReviewAgent(
+        AgentDeps(cfg=cfg, db=MagicMock(), llm=MagicMock(), tools=MagicMock())
+    )
 
 
 def _hyp(hid: str, citations: list[CitedPaper]) -> Hypothesis:
@@ -109,8 +118,6 @@ async def test_sources_are_hydrated_from_artifacts_not_db_rows(tmp_cfg) -> None:
     """
     import json
 
-    from co_scientist.agents.base import AgentDeps
-
     hyp_rel = "artifacts/s/hypotheses/hyp_a.json"
     rev_rel = "artifacts/s/reviews/rev_a.json"
     for rel, record in (
@@ -126,7 +133,7 @@ async def test_sources_are_hydrated_from_artifacts_not_db_rows(tmp_cfg) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"record": record}), encoding="utf-8")
 
-    agent = MetaReviewAgent(AgentDeps(cfg=tmp_cfg, db=None, llm=None, tools=None))
+    agent = _agent(tmp_cfg)
 
     hyp = _hyp("hyp_a", [])
     hyp = hyp.model_copy(update={"artifact_path": hyp_rel})
@@ -145,9 +152,7 @@ async def test_sources_are_hydrated_from_artifacts_not_db_rows(tmp_cfg) -> None:
 
 
 async def test_hydration_refuses_paths_outside_the_data_dir(tmp_cfg) -> None:
-    from co_scientist.agents.base import AgentDeps
-
-    agent = MetaReviewAgent(AgentDeps(cfg=tmp_cfg, db=None, llm=None, tools=None))
+    agent = _agent(tmp_cfg)
 
     assert await agent._read_record("../../etc/passwd") == {}
     assert await agent._read_record(None) == {}

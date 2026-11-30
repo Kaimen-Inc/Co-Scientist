@@ -102,7 +102,8 @@ async def _capture(cfg, conn, provider: str, spec) -> dict:
             session_id="ses_x", task_id=None, agent="generation", action="t",
         )
         await client.call(spec, ctx)
-    return create.await_args.kwargs
+    assert create.await_args is not None
+    return dict(create.await_args.kwargs)
 
 
 @pytest.mark.asyncio

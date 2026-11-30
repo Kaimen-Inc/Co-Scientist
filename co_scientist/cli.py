@@ -12,6 +12,7 @@ import json
 import os
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast, get_args
 
 import click
 import typer
@@ -21,6 +22,7 @@ from rich.table import Table
 
 from .config import ConfigError, load_config
 from .logging import get_logger, setup_logging
+from .models import FeedbackKind
 from .storage import db as db_mod
 
 VERSION = "0.1.0"
@@ -475,8 +477,8 @@ def feedback(
     session_id: str = typer.Argument(...),
     text: str = typer.Argument(..., help="Free-text feedback to inject."),
     kind: str = typer.Option(
-        "directive", "--kind",
-        help="directive | preference | rejection | pin",
+        "directive", "--kind", click_type=click.Choice(get_args(FeedbackKind)),
+        help="What the feedback is.",
     ),
     target: str | None = typer.Option(
         None, "--target", help="Hypothesis ID this feedback is about (optional)."
@@ -501,7 +503,7 @@ def feedback(
             fb = SystemFeedback(
                 id=_ids.feedback_id(), session_id=session_id,
                 created_at=datetime.now(UTC),
-                source="human", kind=kind,
+                source="human", kind=cast(FeedbackKind, kind),  # click.Choice vetted it
                 target_id=target, text=text, active=True,
             )
             await fb_repo.insert(conn, fb)
@@ -773,9 +775,8 @@ def bench_cmd(
         )
     )
 
-    has_gold = goldset is not None
     title = f"Bench {outcome.bench_id} — {outcome.matches_played} matches"
-    if has_gold:
+    if goldset is not None:
         title += f" • gold-set {goldset.label} (recall / {len(goldset.entities)})"
     tbl = Table(title=title)
     tbl.add_column("rank", justify="right")
@@ -785,7 +786,7 @@ def bench_cmd(
     tbl.add_column("n_hyps", justify="right")
     tbl.add_column("W-L", justify="right")
     tbl.add_column("mean_elo", justify="right")
-    if has_gold:
+    if goldset is not None:
         tbl.add_column("gold hits", justify="right")
     tbl.add_column("$ spent", justify="right")
     tbl.add_column("mean_ms", justify="right")
@@ -798,7 +799,7 @@ def bench_cmd(
             f"{row['wins']}-{row['losses']}",
             f"{row['mean_elo']:.0f}" if row["mean_elo"] is not None else "—",
         ]
-        if has_gold:
+        if goldset is not None:
             n_hit = row.get("gold_hits") or 0
             row_cells.append(f"{n_hit}/{len(goldset.entities)}")
         row_cells.extend([
@@ -810,7 +811,7 @@ def bench_cmd(
     console.print(f"[dim]Total cost: ${outcome.total_cost_usd:.4f}[/dim]")
     console.print(f"[dim]Artifact: {outcome.artifact_path}[/dim]")
 
-    if has_gold:
+    if goldset is not None:
         # Per-candidate hit detail so you can see which specific entities surfaced.
         for row in outcome.candidates:
             hits = row.get("gold_hit_names") or []

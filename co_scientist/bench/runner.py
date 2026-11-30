@@ -880,7 +880,7 @@ def _build_summary(
     *,
     goldset: GoldSet | None = None,
 ) -> dict[str, Any]:
-    rows = []
+    rows: list[dict[str, Any]] = []
     goldset_size = len(goldset.entities) if goldset else 0
     for st in states:
         elos = list(st.elos.values())

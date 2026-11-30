@@ -104,8 +104,7 @@ class ProximityAgent(BaseAgent):
 
         from sklearn.cluster import AgglomerativeClustering
 
-        n = store.n
-        if n < 2 or store.index is None:
+        if store.n < 2:
             return None
         sim = await store.cosine_matrix()    # locked + threaded
         dist = 1.0 - sim

@@ -77,6 +77,28 @@ async def test_index_of_a_different_dim_is_rebuilt_not_reused(tmp_cfg) -> None:
     assert reopened.n == 1
 
 
+@pytest.mark.asyncio
+async def test_searching_the_store_before_loading_it_fails_with_a_clear_error(tmp_cfg) -> None:
+    store = FaissStore(tmp_cfg, "ses_unloaded", dim=4)
+
+    assert store.n == 0
+    with pytest.raises(RuntimeError, match="load_or_create"):
+        await store.search(_vec(1, 4))
+    with pytest.raises(RuntimeError, match="load_or_create"):
+        await store.cosine_matrix()
+
+
+@pytest.mark.asyncio
+async def test_adding_to_a_store_that_was_never_loaded_loads_it(tmp_cfg) -> None:
+    """`add` re-reads the files itself, so it needs no `load_or_create` first."""
+    store = FaissStore(tmp_cfg, "ses_unloaded_add", dim=4)
+
+    assert await store.add("a", _vec(1, 4)) == 0
+
+    assert store.n == 1
+    assert (await store.search(_vec(1, 4), k=1))[0][0] == "a"
+
+
 # ----------------------------- embedder fallback ----------------------------- #
 
 

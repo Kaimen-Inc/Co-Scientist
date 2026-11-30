@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, Request
+from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -28,7 +28,7 @@ from sse_starlette.sse import EventSourceResponse
 from .. import ids
 from ..config import Config, load_config
 from ..logging import get_logger
-from ..models import SystemFeedback
+from ..models import FeedbackKind, SystemFeedback
 from ..orchestrator.events import GLOBAL_BUS
 from ..storage import db as db_mod
 from ..storage.repos import events as events_repo
@@ -56,7 +56,10 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     app = FastAPI(title="AI Co-Scientist", lifespan=lifespan)
     app.state.cfg = cfg
-    app.state.background_runs: dict[str, asyncio.Task] = {}
+    # The event loop keeps only a weak reference to a task, so a run started
+    # from a request handler must be held here until it finishes.
+    background_runs: set[asyncio.Task[None]] = set()
+    app.state.background_runs = background_runs
 
     # Static
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
@@ -79,7 +82,6 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.post("/sessions/new")
     async def create_session(
         request: Request,
-        background_tasks: BackgroundTasks,
         goal: str = Form(...),
         preferences: str = Form(""),
         budget_usd: float = Form(cfg.run.budget_usd),
@@ -103,10 +105,11 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             except Exception:
                 log.exception("background_run_failed")
 
+        # No durable session id exists yet; the run inserts the row, and the
+        # user finds it in the listing the redirect lands on.
         task = asyncio.create_task(_run())
-        # No durable session id at this point — give the run a chance to insert
-        # the row, then redirect to /. The user can find it in the listing.
-        _ = task
+        background_runs.add(task)
+        task.add_done_callback(background_runs.discard)
         return RedirectResponse(url="/", status_code=303)
 
     @app.get("/sessions/{session_id}", response_class=HTMLResponse)
@@ -228,10 +231,10 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                     "data": json.dumps({"payload": ev["payload"], "ts": ev["ts"]}),
                 }
             async with contextlib.aclosing(GLOBAL_BUS.subscribe(session_id)) as gen:
-                async for ev in gen:
+                async for live in gen:
                     yield {
-                        "event": ev.name,
-                        "data": ev.to_json(),
+                        "event": live.name,
+                        "data": live.to_json(),
                     }
 
         return EventSourceResponse(_stream())
@@ -273,7 +276,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     async def api_feedback(
         session_id: str,
         text: str = Form(...),
-        kind: str = Form("directive"),
+        kind: FeedbackKind = Form("directive"),
         target_id: str = Form(""),
     ) -> JSONResponse:
         conn = await db_mod.connect(cfg)

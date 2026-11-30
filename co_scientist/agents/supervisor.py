@@ -55,8 +55,11 @@ from ..storage.repos import reviews as rev_repo
 from ..storage.repos import sessions as sess_repo
 from ..storage.repos import tasks as task_repo
 from ..tools.registry import ToolRegistry
-from .base import AgentDeps
+from .base import AgentDeps, BaseAgent
+from .evolution import EvolutionAgent
 from .generation import GenerationAgent
+from .metareview import MetaReviewAgent
+from .proximity import ProximityAgent
 from .ranking import RankingAgent
 from .reflection import ReflectionAgent
 from .schemas import RECORD_RESEARCH_PLAN_TOOL
@@ -72,6 +75,13 @@ _MAX_IDLE_ATTEMPTS = 3
 _POLL_SECONDS = 2.0
 # How long cancelled tasks get to clean up (kill a CLI child, close a connection).
 _CANCEL_GRACE_SECONDS = 30.0
+
+
+async def _require_session(conn: aiosqlite.Connection, session_id: str) -> Session:
+    session = await sess_repo.fetch(conn, session_id)
+    if session is None:
+        raise RuntimeError(f"no such session: {session_id}")
+    return session
 
 
 # ----------------------------- public API ----------------------------- #
@@ -119,8 +129,7 @@ class Supervisor:
 
                 plan = await self._parse_goal(deps, session, goal, preferences_text)
                 await self._apply_plan(conn, session, plan)
-                session = await sess_repo.fetch(conn, session.id)
-                assert session is not None
+                session = await _require_session(conn, session.id)
 
                 await self._enqueue_initial_tasks(conn, session.id, n_initial)
             else:
@@ -447,10 +456,10 @@ class Supervisor:
                     await asyncio.sleep(0.1)
                     continue
 
-                _done, pending = await asyncio.wait(
+                _done, still_running = await asyncio.wait(
                     inflight, timeout=_POLL_SECONDS, return_when=asyncio.FIRST_COMPLETED
                 )
-                inflight = set(pending)
+                inflight = set(still_running)
         except asyncio.CancelledError:
             # The first Ctrl-C lands here. Running tasks are let finish below, so
             # say why nothing seems to happen.
@@ -701,32 +710,15 @@ class Supervisor:
 
     # ----------------------------- helpers ----------------------------- #
 
-    def _build_agents(self, deps: AgentDeps) -> dict[str, object]:
-        out: dict[str, object] = {
+    def _build_agents(self, deps: AgentDeps) -> dict[str, BaseAgent]:
+        return {
             "generation": GenerationAgent(deps),
             "reflection": ReflectionAgent(deps),
             "ranking": RankingAgent(deps),
+            "evolution": EvolutionAgent(deps),
+            "proximity": ProximityAgent(deps),
+            "metareview": MetaReviewAgent(deps),
         }
-        # Evolution / Proximity / Meta-review register if importable.
-        try:
-            from .evolution import EvolutionAgent
-
-            out["evolution"] = EvolutionAgent(deps)
-        except ImportError:
-            pass
-        try:
-            from .proximity import ProximityAgent
-
-            out["proximity"] = ProximityAgent(deps)
-        except ImportError:
-            pass
-        try:
-            from .metareview import MetaReviewAgent
-
-            out["metareview"] = MetaReviewAgent(deps)
-        except ImportError:
-            pass
-        return out
 
     async def _emit(
         self,

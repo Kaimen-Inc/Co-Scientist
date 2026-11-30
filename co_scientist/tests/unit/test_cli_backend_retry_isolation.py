@@ -118,6 +118,7 @@ async def test_retry_does_not_inherit_records_from_the_failed_attempt(
 
     resp = await provider.call(spec, ctx)
 
+    assert resp.capture is not None
     titles = [p.get("title") for _, p in resp.capture.records]
     assert titles == ["the-real-answer"], (
         f"retry inherited records from the abandoned attempt: {titles}"

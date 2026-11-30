@@ -118,7 +118,7 @@ class ReflectionAgent(BaseAgent):
             session_id=session.id,
             created_at=datetime.now(UTC),
             kind="full",
-            verdict=record.get("verdict"),       # type: ignore[arg-type]
+            verdict=record.get("verdict"),
             scores=ReviewScores(
                 novelty=record.get("novelty"),
                 correctness=record.get("correctness"),
