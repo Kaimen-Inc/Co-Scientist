@@ -169,30 +169,26 @@ class AgentCliProvider(ABC):
             outcome, invocation, capture = await self._run_with_retry(
                 spec, ctx, capture_root
             )
+            cost_usd = (
+                outcome.reported_cost_usd
+                if outcome.reported_cost_usd is not None
+                else estimate_cost_usd(
+                    model=spec.route.model,
+                    input_tokens=outcome.input_tokens,
+                    output_tokens=outcome.output_tokens,
+                    cache_read=outcome.cache_read,
+                    cache_write=outcome.cache_write,
+                )
+            )
         except BaseException:
             # Release the reservation; otherwise a failed call permanently
             # shrinks the agent's share of the budget.
-            await self._budget.settle(
-                ctx.agent,
-                est_tokens=est_in + est_out, est_usd=est_cost,
-                actual_input_tokens=0, actual_output_tokens=0, actual_usd=0.0,
-            )
+            await self._budget.release(ctx.agent, est_tokens=est_in + est_out, est_usd=est_cost)
             raise
         finally:
             shutil.rmtree(capture_root, ignore_errors=True)
 
         finished = datetime.now(UTC)
-        cost_usd = (
-            outcome.reported_cost_usd
-            if outcome.reported_cost_usd is not None
-            else estimate_cost_usd(
-                model=spec.route.model,
-                input_tokens=outcome.input_tokens,
-                output_tokens=outcome.output_tokens,
-                cache_read=outcome.cache_read,
-                cache_write=outcome.cache_write,
-            )
-        )
 
         await self._budget.settle(
             ctx.agent,

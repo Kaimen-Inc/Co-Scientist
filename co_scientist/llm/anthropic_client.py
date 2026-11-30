@@ -137,34 +137,27 @@ class AnthropicClient:
         async def _do() -> Any:
             return await self._client.messages.create(**request)
 
-        # The retry loop can raise after exhausting attempts; if we don't release
-        # the reservation in that case it leaks for the remainder of the session.
+        # Anything that goes wrong before the usage is known must give the
+        # reservation back, or it counts against the session for good.
         try:
             resp = await with_retry(_do, policy=self._retry)
-        except BaseException:
-            await self._budget.settle(
-                ctx.agent,
-                est_tokens=est_in + est_out,
-                est_usd=est_cost,
-                actual_input_tokens=0,
-                actual_output_tokens=0,
-                actual_usd=0.0,
-            )
-            raise
-        finished = datetime.now(UTC)
+            finished = datetime.now(UTC)
 
-        usage = resp.usage
-        in_tok = getattr(usage, "input_tokens", 0) or 0
-        out_tok = getattr(usage, "output_tokens", 0) or 0
-        cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
-        cache_write = getattr(usage, "cache_creation_input_tokens", 0) or 0
-        cost_usd = estimate_cost_usd(
-            model=spec.route.model,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            cache_read=cache_read,
-            cache_write=cache_write,
-        )
+            usage = resp.usage
+            in_tok = getattr(usage, "input_tokens", 0) or 0
+            out_tok = getattr(usage, "output_tokens", 0) or 0
+            cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
+            cache_write = getattr(usage, "cache_creation_input_tokens", 0) or 0
+            cost_usd = estimate_cost_usd(
+                model=spec.route.model,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read=cache_read,
+                cache_write=cache_write,
+            )
+        except BaseException:
+            await self._budget.release(ctx.agent, est_tokens=est_in + est_out, est_usd=est_cost)
+            raise
 
         await self._budget.settle(
             ctx.agent,
