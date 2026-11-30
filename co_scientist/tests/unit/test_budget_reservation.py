@@ -24,7 +24,7 @@ from co_scientist.llm.anthropic_client import AnthropicClient
 from co_scientist.llm.budgets import TokenBudget
 from co_scientist.llm.cli_backend.claude_code import ClaudeCliProvider
 from co_scientist.llm.openai_client import OpenAIClient, _adapt_response
-from co_scientist.llm.routing import ModelRoute
+from co_scientist.llm.routing import ModelRoute, estimate_cost_usd
 from co_scientist.llm.types import AgentCallSpec, CachedBlock, CallContext
 from co_scientist.models import ResearchPlan, Session
 from co_scientist.storage.repos import sessions as sess_repo
@@ -170,6 +170,55 @@ async def test_anthropic_client_releases_when_the_usage_cannot_be_priced(
         await client.call(_spec(), _ctx())
 
     assert _reserved(budget) == (0.0, 0)
+
+
+@pytest.mark.parametrize(
+    ("model", "thinking_tokens", "sent_max_tokens"),
+    [
+        # Adaptive thinking (4.6 and later) is paid out of max_tokens, which
+        # build_request raises above what the agent asked for.
+        ("claude-opus-4-7", 16_000, 21_000),
+        # A manual budget (before 4.6) sits inside max_tokens: nothing is added.
+        ("claude-opus-4-5", 4_000, 8_192),
+    ],
+)
+async def test_anthropic_admission_reserves_the_max_tokens_the_request_sends(
+    tmp_cfg, monkeypatch, model, thinking_tokens, sent_max_tokens
+) -> None:
+    """Admission checked `spec.max_output_tokens`, so a call whose request carried
+    more could overshoot the budget it was admitted under."""
+    tmp_cfg.secrets.ANTHROPIC_API_KEY = "fake"
+    budget = _budget(tmp_cfg)
+    admitted: list[tuple[int, float]] = []
+    real_admit = budget.admit
+
+    async def spy(agent, *, est_tokens, est_usd):
+        admitted.append((est_tokens, est_usd))
+        await real_admit(agent, est_tokens=est_tokens, est_usd=est_usd)
+
+    monkeypatch.setattr(budget, "admit", spy)
+    sent: dict[str, Any] = {}
+
+    async def create(**kwargs):
+        sent.update(kwargs)
+        return SimpleNamespace(usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+                               content=[], stop_reason="end_turn")
+
+    client = AnthropicClient(tmp_cfg, db=None, budget=budget)
+    client._client = cast(Any, SimpleNamespace(messages=SimpleNamespace(create=create)))
+    spec = AgentCallSpec(
+        route=ModelRoute(agent="metareview", mode="metareview.final", model=model,
+                         thinking_tokens=thinking_tokens),
+        user_blocks=[CachedBlock("hello")], max_output_tokens=8_192,
+    )
+
+    await client.call(spec, _ctx(), est_input_tokens=100)
+
+    assert sent["max_tokens"] == sent_max_tokens
+    assert admitted == [(
+        100 + sent_max_tokens,
+        estimate_cost_usd(model=model, input_tokens=100, output_tokens=sent_max_tokens),
+    )]
 
 
 async def test_cli_provider_releases_when_the_outcome_cannot_be_priced(

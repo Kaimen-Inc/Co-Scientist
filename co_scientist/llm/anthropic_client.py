@@ -92,9 +92,11 @@ class AnthropicClient:
         """Issue one messages.create with cache breakpoints, retries, accounting."""
         request = build_request(spec)
 
-        # Estimate cost upfront and admit
+        # Estimate cost upfront and admit. The worst case is what the request may
+        # spend: adaptive thinking is paid out of max_tokens, which build_request
+        # raises above the answer length the agent asked for.
         est_in = est_input_tokens or _rough_token_count(spec)
-        est_out = spec.max_output_tokens
+        est_out = request["max_tokens"]
         est_cost = estimate_cost_usd(
             model=spec.route.model, input_tokens=est_in, output_tokens=est_out
         )
