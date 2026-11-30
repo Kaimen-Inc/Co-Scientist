@@ -17,6 +17,11 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from fastapi.testclient import TestClient
+from sse_starlette.sse import EventSourceResponse
+from starlette.applications import Starlette
+from starlette.responses import PlainTextResponse
+from starlette.routing import Route
+from starlette.types import Message
 from structlog.testing import capture_logs
 
 from co_scientist.config import Config, RunCfg
@@ -28,6 +33,7 @@ from co_scientist.storage.repos import hypotheses as hyp_repo
 from co_scientist.storage.repos import sessions as sess_repo
 from co_scientist.tests.fakes.net import LOCAL_UI
 from co_scientist.web.app import create_app
+from co_scientist.web.guard import HostAndOriginGuard
 
 EVIL = {"Origin": "http://evil.example"}
 DEFAULT_BUDGET = RunCfg().budget_usd
@@ -269,6 +275,117 @@ def test_a_serve_host_that_is_nothing_but_punctuation_admits_no_host(
         assert c.get("/healthz").status_code == 200
         assert c.get("/healthz", headers={"Host": "."}).status_code == 403
         assert c.get("/healthz", headers={"Host": "[]"}).status_code == 403
+
+
+# --------------------------------------------------------------------------- #
+# framing: from inside a hostile iframe a click is a same-origin request
+
+NO_FRAMING = "frame-ancestors 'none'"
+
+
+@pytest.mark.parametrize(
+    "path", ["/", "/healthz", "/static/app.css", "/sessions/new", "/api/sessions/ses_missing"]
+)
+def test_every_response_refuses_to_be_framed(client: TestClient, path: str) -> None:
+    r = client.get(path)          # a page, JSON, a static file, a form and a 404
+    assert r.headers["x-frame-options"] == "DENY"
+    assert NO_FRAMING in r.headers["content-security-policy"]
+
+
+def test_a_blocked_request_refuses_to_be_framed_too(client: TestClient) -> None:
+    r = client.get("/healthz", headers={"Host": "attacker.example"})
+    assert r.status_code == 403
+    assert r.headers["x-frame-options"] == "DENY"
+    assert NO_FRAMING in r.headers["content-security-policy"]
+
+
+def _guarded(*routes: Route) -> TestClient:
+    app = Starlette(routes=list(routes))
+    app.add_middleware(HostAndOriginGuard)
+    return TestClient(app, base_url=LOCAL_UI)
+
+
+def test_an_event_stream_carries_the_headers_and_all_its_events() -> None:
+    async def events(request):
+        async def stream():
+            yield {"event": "tick", "data": "1"}
+            yield {"event": "tick", "data": "2"}
+
+        return EventSourceResponse(stream())
+
+    r = _guarded(Route("/events", events)).get("/events")
+    assert r.headers["content-type"].startswith("text/event-stream")
+    assert r.headers["x-frame-options"] == "DENY"
+    assert NO_FRAMING in r.headers["content-security-policy"]
+    assert r.text.count("event: tick") == 2
+
+
+async def test_the_guard_does_not_hold_a_streaming_response_back() -> None:
+    """A chunk must reach the client while the app is still producing the next one."""
+    first_chunk_sent = asyncio.Event()
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"data: 1\n\n", "more_body": True})
+        await asyncio.wait_for(first_chunk_sent.wait(), timeout=2)   # never set by a buffering guard
+        await send({"type": "http.response.body", "body": b"data: 2\n\n", "more_body": False})
+
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+        if message.get("body") == b"data: 1\n\n":
+            first_chunk_sent.set()
+
+    async def receive() -> Message:
+        return {"type": "http.disconnect"}
+
+    scope = {"type": "http", "method": "GET", "path": "/", "headers": [(b"host", b"127.0.0.1:7878")]}
+    await HostAndOriginGuard(app)(scope, receive, send)
+
+    assert [m["type"] for m in sent] == ["http.response.start", "http.response.body", "http.response.body"]
+    assert (b"x-frame-options", b"DENY") in sent[0]["headers"]
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected"),
+    [
+        ("default-src 'self'", f"default-src 'self'; {NO_FRAMING}"),
+        ("default-src 'self';", f"default-src 'self'; {NO_FRAMING}"),
+        ("report-uri /frame-ancestors", f"report-uri /frame-ancestors; {NO_FRAMING}"),
+        ("frame-ancestors 'self'", "frame-ancestors 'self'"),
+        ("default-src 'self'; Frame-Ancestors https://ok.example", "default-src 'self'; Frame-Ancestors https://ok.example"),
+    ],
+    ids=["extended", "trailing-semicolon", "lookalike-is-not-the-directive", "kept", "kept-any-case"],
+)
+def test_a_policy_the_app_already_sets_is_extended_never_replaced(policy: str, expected: str) -> None:
+    async def page(request):
+        return PlainTextResponse("ok", headers={"Content-Security-Policy": policy})
+
+    r = _guarded(Route("/", page)).get("/")
+    assert r.headers["content-security-policy"] == expected
+    assert r.headers["x-frame-options"] == "DENY"
+
+
+def test_every_policy_header_the_app_sends_survives() -> None:
+    async def page(request):
+        response = PlainTextResponse("ok")
+        response.headers.append("Content-Security-Policy", "default-src 'self'")
+        response.headers.append("Content-Security-Policy", "img-src 'none'")
+        return response
+
+    r = _guarded(Route("/", page)).get("/")
+    assert r.headers.get_list("content-security-policy") == [
+        f"default-src 'self'; {NO_FRAMING}", "img-src 'none'",
+    ]
+
+
+def test_an_x_frame_options_the_app_sets_does_not_weaken_the_guard() -> None:
+    async def page(request):
+        return PlainTextResponse("ok", headers={"X-Frame-Options": "ALLOWALL"})
+
+    r = _guarded(Route("/", page)).get("/")
+    assert r.headers.get_list("x-frame-options") == ["DENY"]
 
 
 # --------------------------------------------------------------------------- #

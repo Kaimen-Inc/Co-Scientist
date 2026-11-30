@@ -179,7 +179,7 @@ co-scientist tools list       # show every registered tool the agents can call
 ```
 
 The dashboard has no login, so it only answers requests addressed to `localhost`, to an IP address, or to the host name it was started with (`--host`).
-It also refuses form posts that come from another site.
+It also refuses form posts that come from another site, and every response forbids being shown inside another site's frame.
 A reverse proxy or tunnel that presents a different name gets a 403.
 
 ## LLM backend
