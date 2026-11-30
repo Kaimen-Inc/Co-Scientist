@@ -1,4 +1,4 @@
-"""Pin README claims that went stale once, so drifting again fails loudly."""
+"""Pin README and `.gitignore` claims that went stale once, so drifting again fails loudly."""
 
 from __future__ import annotations
 
@@ -97,6 +97,13 @@ def test_readme_names_the_commands_that_refuse_to_run_on_an_unusable_backend() -
 def test_readme_does_not_call_the_science_skills_clone_pinned() -> None:
     """`pinned_commit` is not read by the code, so the clone is neither pinned nor checked."""
     assert "pinned clone" not in _readme()
+
+
+def test_gitignore_does_not_call_the_vendor_clone_pinned() -> None:
+    """Nothing reads a pinned commit, so `vendor/` is a plain clone and the comment says no more."""
+    gitignore = (PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8")
+
+    assert "pinned" not in gitignore.lower()
 
 
 def test_readme_does_not_call_a_bench_isolated_from_regular_sessions() -> None:

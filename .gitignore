@@ -14,7 +14,7 @@ data/
 # The defaults it overrides are in co_scientist/resources/default.toml.
 co-scientist.toml
 
-# Vendor (large pinned external repos)
+# Vendor (large external repos)
 vendor/
 
 # Python
