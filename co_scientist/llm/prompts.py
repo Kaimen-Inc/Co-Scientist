@@ -19,6 +19,11 @@ PROMPTS_DIR = PROJECT_ROOT / "config" / "prompts"
 
 
 # Mapping is the source of truth for "what does each agent.mode call?"
+#
+# Designed, not yet wired: no agent renders generation.debate,
+# reflection.verification or reflection.observation today. GenerationAgent
+# raises NotImplementedError for any strategy but "literature", and
+# ReflectionAgent for any kind but "full". The templates are kept as the design.
 TEMPLATES = {
     "parse_goal": "parse_goal.md",
     "generation.literature": "generation_literature.md",

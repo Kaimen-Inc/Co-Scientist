@@ -4,7 +4,8 @@ An open source re-implementation of Google's **AI co-scientist** ([Gottweis et a
 
 **It runs on an LLM API key or on your Claude Code / Codex subscription.** The default routes everything through **OpenRouter**, so one key reaches 200+ models from every vendor and `[models]` can mix them per agent. You can also point `[llm] provider` at Anthropic, OpenAI, or Gemini directly, or at a local `claude -p` / `codex exec` CLI that authenticates with its own OAuth login and bills nothing per token. Under the CLI backends, structured output and citation provenance come back through a bundled MCP server. Either way the agents are identical — see [LLM backend](#llm-backend).
 
-The agent roster, prompts, and control flow follow the paper. Source materials that were used to instruct the coding agent (mainly Claude Code) include:
+The agent roster, prompts, and control flow follow the paper, except where marked "designed, not yet wired" below.
+Source materials that were used to instruct the coding agent (mainly Claude Code) include:
 
 - [`reference/8 Pseudocode of Co-Scientist agents`](reference/) — the supplementary pseudocode for Supervisor, Generation, Reflection, Ranking, Evolution, Proximity, Meta-review.
 - [`reference/9 Prompts for the specialized agents in .md`](reference/) — the per-agent prompts from the paper's supplement, used verbatim (modulo Jinja interpolation) in [`config/prompts/`](config/prompts/).
@@ -12,12 +13,17 @@ The agent roster, prompts, and control flow follow the paper. Source materials t
 
 The agents:
 
-- **Generation** — proposes hypotheses via literature review and simulated scientific debate.
-- **Reflection** — reviews hypotheses for novelty, correctness, and testability; deep-verifies the underlying assumptions.
-- **Ranking** — runs an Elo tournament with simulated debates between hypotheses.
-- **Evolution** — combines, simplifies, makes more feasible, or out-of-box-reimagines top-ranked hypotheses.
-- **Proximity** — embeds and clusters hypotheses to drive dedup and informative tournament pairings.
-- **Meta-review** — synthesizes system-wide feedback and the final research overview.
+- **Generation**: proposes hypotheses via tool-driven literature review.
+  The paper's simulated scientific debate (`generation.debate`) is designed, not yet wired.
+  Its prompt template exists, but the agent raises `NotImplementedError` for any strategy other than `literature`.
+- **Reflection**: reviews hypotheses for novelty, correctness, and testability (the `full` review).
+  Deep verification of the underlying assumptions (`reflection.verification`) and the `observation` review are designed, not yet wired.
+  Their prompt templates exist, but the Supervisor never schedules them and the agent raises `NotImplementedError` for any kind other than `full`.
+- **Ranking**: runs an Elo tournament with simulated debates between hypotheses.
+- **Evolution**: combines, simplifies, or out-of-box-reimagines top-ranked hypotheses.
+  A `feasibility` rewrite is implemented in the agent, but the Supervisor never schedules it.
+- **Proximity**: embeds and clusters hypotheses to drive dedup and informative tournament pairings.
+- **Meta-review**: synthesizes system-wide feedback and the final research overview.
 
 A **Supervisor** parses the goal into a research plan and schedules agent tasks through a durable SQLite-backed queue with bounded concurrency.
 
@@ -55,8 +61,8 @@ This is an independent re-implementation in Python on top of pluggable LLM provi
             ▼                     ▼                             ▼
    ┌──────────────┐      ┌──────────────┐              ┌──────────────┐
    │  Generation  │ hyp  │  Reflection  │ review       │   Ranking    │
-   │  literature  │─────►│  full +      │─────────────►│ pairwise vs  │──► Elo
-   │  + debate    │      │  verification│              │   debate     │
+   │  literature  │─────►│  full        │─────────────►│ pairwise vs  │──► Elo
+   │  (+ debate*) │      │ (+ verify.*) │              │   debate     │
    └──────────────┘      └──────────────┘              └──────────────┘
             ▲                     ▲                             │
             │                     │ informative pairings        ▼
@@ -64,12 +70,16 @@ This is an independent re-implementation in Python on top of pluggable LLM provi
    │  Evolution   │◄─────│ Meta-review  │              │  Proximity   │
    │ combine /    │ feed │ system fdbk  │              │ FAISS embed  │
    │ simplify /   │ back │ + final      │              │ + cluster /  │
-   │ feasibility /│      │ overview     │              │ dedup        │
+   │ feasibility*/│      │ overview     │              │ dedup        │
    │ out_of_box   │      └──────────────┘              └──────────────┘
    └──────────────┘
             │
             ▼
        new hypotheses re-enter the cycle
+
+   * Designed, not yet wired: Generation debate, Reflection verification and
+     observation. Their prompts exist, but the agents raise NotImplementedError.
+     Evolution feasibility is implemented, but the Supervisor never schedules it.
 
 
   Shared infrastructure
@@ -244,7 +254,7 @@ thinking_level = "medium"  # default | minimal | low | medium | high
 
 [llm.gemini.thinking_by_mode]
 "parse_goal" = "minimal"
-"reflection.verification" = "high"
+"reflection.full" = "high"
 "metareview.final" = "high"
 ```
 

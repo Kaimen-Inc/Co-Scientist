@@ -100,7 +100,7 @@ reflection          = "anthropic/claude-opus-4-7"
 evolution           = "anthropic/claude-opus-4-7"
 ranking_pairwise    = "anthropic/claude-sonnet-4-6"
 ranking_debate      = "anthropic/claude-sonnet-4-6"
-ranking_priority    = "anthropic/claude-opus-4-7"
+ranking_priority    = "anthropic/claude-opus-4-7"   # not used yet: no agent routes ranking.priority
 metareview_feedback = "anthropic/claude-sonnet-4-6"
 metareview_final    = "anthropic/claude-opus-4-7"
 classifier          = "anthropic/claude-haiku-4.5"
@@ -117,6 +117,8 @@ judge               = "anthropic/claude-sonnet-4-6"
 # Per agent.mode reasoning budgets; 0 = disabled. The CLIs take discrete
 # effort tiers rather than token budgets, so these map onto
 # --effort low/medium/high/xhigh/max (see cli_backend/claude_code.py).
+# generation_debate, reflection_verification and reflection_observation belong
+# to modes that are designed but not wired yet, so they have no effect today.
 generation_literature   = 4000
 generation_debate       = 8000
 reflection_full         = 0
