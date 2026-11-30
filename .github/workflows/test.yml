@@ -6,15 +6,29 @@ on:
   push:
     branches: [main]
 
+# Nothing here needs to write to the repository.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The range `requires-python` promises.
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - name: Install package + dev deps
         run: pip install -e ".[dev]"
+      - name: Lint
+        if: matrix.python-version == '3.12'
+        run: ruff check .
       - name: Run unit tests
         run: pytest co_scientist/tests/unit -q
