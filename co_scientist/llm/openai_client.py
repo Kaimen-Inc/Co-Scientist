@@ -249,25 +249,24 @@ class OpenAIClient:
         async def _do() -> Any:
             return await self._client.chat.completions.create(**request)
 
+        # Reading the response can fail as well (a 200 that is not a chat
+        # completion, a malformed tool call), and that must give the reservation
+        # back too, or it counts against the session for good.
         try:
             raw = await with_retry(_do, policy=self._retry)
-        except BaseException:
-            await self._budget.settle(
-                ctx.agent,
-                est_tokens=est_in + est_out, est_usd=est_cost,
-                actual_input_tokens=0, actual_output_tokens=0, actual_usd=0.0,
-            )
-            raise
-        finished = datetime.now(UTC)
+            finished = datetime.now(UTC)
 
-        message = _adapt_response(raw, spec.route.model)
-        in_tok = message.usage.input_tokens
-        out_tok = message.usage.output_tokens
-        cost_usd = estimate_cost_usd(
-            model=spec.route.model,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-        )
+            message = _adapt_response(raw, spec.route.model)
+            in_tok = message.usage.input_tokens
+            out_tok = message.usage.output_tokens
+            cost_usd = estimate_cost_usd(
+                model=spec.route.model,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+            )
+        except BaseException:
+            await self._budget.release(ctx.agent, est_tokens=est_in + est_out, est_usd=est_cost)
+            raise
 
         await self._budget.settle(
             ctx.agent,
@@ -520,6 +519,13 @@ _STOP_REASON_MAP = {
 }
 
 def _adapt_response(raw: Any, model: str) -> _Message:
+    if not hasattr(raw, "choices"):
+        # A 200 that is not JSON (a login page, a proxy error, a wrong base_url)
+        # comes back from the SDK as a plain string.
+        raise ValueError(
+            "the endpoint answered 200 with something that is not a chat completion "
+            f"(check llm.openai.base_url): {str(raw)[:200]!r}"
+        )
     choice = raw.choices[0] if raw.choices else None
     finish = (getattr(choice, "finish_reason", None) or "stop") if choice else "stop"
     stop_reason = _STOP_REASON_MAP.get(finish, "end_turn")
@@ -534,12 +540,16 @@ def _adapt_response(raw: Any, model: str) -> _Message:
         for tc in tool_calls:
             fn = getattr(tc, "function", None)
             name = getattr(fn, "name", "") if fn else ""
-            args_raw = getattr(fn, "arguments", "{}") if fn else "{}"
+            args_raw = getattr(fn, "arguments", None) if fn else None
             try:
-                args_obj = json.loads(args_raw) if isinstance(args_raw, str) else dict(args_raw)
+                if args_raw is None or args_raw == "":
+                    # A tool that takes no arguments: servers send null or "".
+                    args_obj = {}
+                else:
+                    args_obj = json.loads(args_raw) if isinstance(args_raw, str) else dict(args_raw)
                 if not isinstance(args_obj, dict):
                     args_obj = {"_args": args_obj}
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, TypeError, ValueError):
                 args_obj = {"_raw_arguments": args_raw}
             blocks.append(_Block(
                 type="tool_use",

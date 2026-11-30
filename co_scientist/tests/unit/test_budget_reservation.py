@@ -1,0 +1,195 @@
+"""A reservation taken for a model call is always given back.
+
+`admit` reserves the call's worst-case cost. Once the call returns, `settle`
+swaps the reservation for the real usage. When anything fails in between, the
+reservation used to stay counted against the session for good, so a few
+malformed responses could exhaust a budget that was barely spent.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+import httpx
+import openai
+import pytest
+
+from co_scientist.config import Config
+from co_scientist.llm import anthropic_client as anthropic_mod
+from co_scientist.llm.anthropic_client import AnthropicClient
+from co_scientist.llm.budgets import TokenBudget
+from co_scientist.llm.cli_backend.claude_code import ClaudeCliProvider
+from co_scientist.llm.openai_client import OpenAIClient, _adapt_response
+from co_scientist.llm.routing import ModelRoute
+from co_scientist.llm.types import AgentCallSpec, CachedBlock, CallContext
+from co_scientist.models import ResearchPlan, Session
+from co_scientist.storage.repos import sessions as sess_repo
+
+TOOLS = [{"name": "web_search", "description": "", "input_schema": {"type": "object"}}]
+
+
+def _spec() -> AgentCallSpec:
+    return AgentCallSpec(
+        route=ModelRoute(agent="generation", mode="literature",
+                         model="anthropic/claude-opus-4-7"),
+        user_blocks=[CachedBlock("hello")], tools=TOOLS, max_output_tokens=8192,
+    )
+
+
+def _ctx() -> CallContext:
+    return CallContext(session_id="s", task_id=None, agent="generation", action="a")
+
+
+def _budget(cfg: Config) -> TokenBudget:
+    return TokenBudget(cfg=cfg, budget_tokens=1_000_000, budget_usd=10.0)
+
+
+def _reserved(budget: TokenBudget) -> tuple[float, int]:
+    snap = budget.snapshot()["_global"]
+    return snap["reserved_usd"], snap["reserved_tokens"]
+
+
+def _openai_client(cfg: Config, budget: TokenBudget, handler, db=None) -> OpenAIClient:
+    cfg.secrets.OPENROUTER_API_KEY = "fake"
+    cfg.secrets.OPENAI_API_KEY = ""
+    client = OpenAIClient(
+        cfg, db=db, budget=budget, compat_mode=True, provider_name="openrouter",
+        preset_base_url="https://openrouter.ai/api/v1",
+        preset_api_key_env="OPENROUTER_API_KEY",
+    )
+    client._client = openai.AsyncOpenAI(
+        api_key="x", base_url="http://test/v1", max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    return client
+
+
+def _completion(tool_arguments) -> dict:
+    return {
+        "id": "x", "object": "chat.completion", "model": "m", "created": 0,
+        "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": None,
+            "tool_calls": [{"id": "c1", "type": "function", "function": {
+                "name": "web_search", "arguments": tool_arguments}}]}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+
+
+async def test_a_200_that_is_not_a_chat_completion_fails_clearly_and_releases(tmp_cfg) -> None:
+    """A login page or a wrong base_url answers 200 with HTML."""
+    budget = _budget(tmp_cfg)
+    client = _openai_client(tmp_cfg, budget, lambda request: httpx.Response(
+        200, headers={"content-type": "text/html"}, text="<html>login required</html>"))
+
+    with pytest.raises(ValueError, match="not a chat completion"):
+        await client.call(_spec(), _ctx())
+
+    assert _reserved(budget) == (0.0, 0)
+
+
+async def test_a_failure_reading_the_response_releases_the_reservation(
+    tmp_cfg, monkeypatch
+) -> None:
+    budget = _budget(tmp_cfg)
+    client = _openai_client(tmp_cfg, budget, lambda request: httpx.Response(
+        200, json=_completion("{}")))
+
+    def broken(raw, model):
+        raise RuntimeError("unreadable response")
+
+    monkeypatch.setattr("co_scientist.llm.openai_client._adapt_response", broken)
+
+    with pytest.raises(RuntimeError, match="unreadable"):
+        await client.call(_spec(), _ctx())
+
+    assert _reserved(budget) == (0.0, 0)
+
+
+@pytest.mark.parametrize("arguments", [None, ""])
+def test_a_tool_call_without_arguments_is_a_call_with_no_arguments(arguments) -> None:
+    """Servers send null or "" for a tool that takes none. `dict(None)` raised."""
+    raw = SimpleNamespace(
+        id="x", usage=None,
+        choices=[SimpleNamespace(finish_reason="tool_calls", message=SimpleNamespace(
+            content=None, tool_calls=[SimpleNamespace(
+                id="c1", function=SimpleNamespace(name="web_search", arguments=arguments))]))],
+    )
+
+    block = _adapt_response(raw, "m").content[0]
+
+    assert (block.name, block.input) == ("web_search", {})
+
+
+async def test_a_successful_call_still_settles_to_the_real_usage(tmp_cfg, conn) -> None:
+    now = datetime.now(UTC)
+    await sess_repo.insert(conn, Session(
+        id="s", created_at=now, updated_at=now, status="running", research_goal="g",
+        research_plan=ResearchPlan(objective="x"), config_snapshot={},
+        budget_tokens=1000, budget_usd=1.0,
+    ))
+    budget = _budget(tmp_cfg)
+    client = _openai_client(tmp_cfg, budget, lambda request: httpx.Response(
+        200, json=_completion(json.dumps({"q": "x"}))), db=conn)
+
+    response = await client.call(_spec(), _ctx())
+
+    assert response.input_tokens == 10
+    assert _reserved(budget) == (0.0, 0)
+    assert budget.snapshot()["_global"]["used_tokens"] == 15
+
+
+async def test_anthropic_client_releases_when_the_usage_cannot_be_priced(
+    tmp_cfg, monkeypatch
+) -> None:
+    budget = _budget(tmp_cfg)
+    tmp_cfg.secrets.ANTHROPIC_API_KEY = "fake"
+    client = AnthropicClient(tmp_cfg, db=None, budget=budget)
+    prices = iter([0.5])
+
+    def price_once_then_fail(**kwargs):
+        try:
+            return next(prices)       # the estimate taken before the call
+        except StopIteration:
+            raise RuntimeError("cannot price this usage") from None
+
+    async def create(**kwargs):
+        return SimpleNamespace(usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+                               content=[], stop_reason="end_turn")
+
+    monkeypatch.setattr(anthropic_mod, "estimate_cost_usd", price_once_then_fail)
+    client._client = SimpleNamespace(messages=SimpleNamespace(create=create))
+
+    with pytest.raises(RuntimeError, match="cannot price"):
+        await client.call(_spec(), _ctx())
+
+    assert _reserved(budget) == (0.0, 0)
+
+
+async def test_cli_provider_releases_when_the_outcome_cannot_be_priced(
+    tmp_cfg, monkeypatch
+) -> None:
+    budget = _budget(tmp_cfg)
+    provider = ClaudeCliProvider(tmp_cfg, db=None, budget=budget)
+
+    async def malformed_outcome(self, spec, ctx, capture_root):
+        return object(), None, None        # no usage attributes at all
+
+    monkeypatch.setattr(ClaudeCliProvider, "_run_with_retry", malformed_outcome)
+
+    with pytest.raises(AttributeError):
+        await provider.call(_spec(), _ctx())
+
+    assert _reserved(budget) == (0.0, 0)
+
+
+async def test_release_returns_exactly_what_admit_took() -> None:
+    budget = _budget(Config())
+    await budget.admit("generation", est_tokens=1000, est_usd=0.5)
+    assert _reserved(budget) == (0.5, 1000)
+
+    await budget.release("generation", est_tokens=1000, est_usd=0.5)
+
+    assert _reserved(budget) == (0.0, 0)
+    assert budget.snapshot()["_global"]["used_usd"] == 0.0

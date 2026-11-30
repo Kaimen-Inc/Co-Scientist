@@ -127,6 +127,14 @@ class TokenBudget:
             self._global.used_output_tokens += actual_output_tokens
             self._global.used_usd += actual_usd
 
+    async def release(self, agent: str, *, est_tokens: int, est_usd: float) -> None:
+        """Give a reservation back without crediting any usage: the call failed.
+
+        Every `admit` must end in exactly one `settle` or `release`, or the
+        reservation stays counted against the session for good.
+        """
+        await self.settle(agent, est_tokens=est_tokens, est_usd=est_usd, actual_usd=0.0)
+
     def snapshot(self) -> dict[str, dict[str, float | int]]:
         out: dict[str, dict[str, float | int]] = {
             "_global": {
