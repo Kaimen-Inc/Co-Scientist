@@ -9,6 +9,7 @@ The tests are synchronous because the commands call `asyncio.run` themselves.
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,7 +20,7 @@ from typer.testing import CliRunner
 
 from co_scientist import cli as cli_mod
 from co_scientist.bench import BenchOutcome
-from co_scientist.config import Config, StorageCfg
+from co_scientist.config import Config, ConfigError, StorageCfg, load_config
 from co_scientist.llm.provider import BackendStatus
 from co_scientist.models import ResearchPlan, Session
 from co_scientist.storage import db as db_mod
@@ -52,6 +53,10 @@ class Harness:
 
     def invoke(self, *args: str):
         return self.runner.invoke(cli_mod.app, ["--config", str(self.overlay), *args])
+
+    def invoke_raw(self, *argv: str):
+        """Invoke with exactly these arguments, without the isolating --config overlay."""
+        return self.runner.invoke(cli_mod.app, list(argv))
 
     def init_db(self) -> None:
         asyncio.run(db_mod.init_db(self.cfg))
@@ -124,6 +129,11 @@ def assert_exit(result, code: int) -> None:
     assert result.exception is None or isinstance(result.exception, SystemExit), (
         f"uncaught {result.exception!r}\n{result.output}"
     )
+
+
+def flat(text: str) -> str:
+    """Drop Rich panel borders and line wrapping so a message can be matched as one line."""
+    return " ".join(re.sub(r"[│╭╮╰╯─┃┏┓┗┛━]", " ", text).split())
 
 
 # --------------------------------------------------------------------------- #
@@ -341,3 +351,75 @@ def test_web_status_endpoints_update_a_known_session(
 
     assert response.status_code == 200
     assert h.session_status(sid) == after
+
+
+# --------------------------------------------------------------------------- #
+# Config files: a named file must exist, and a broken one is reported cleanly.
+
+
+@pytest.mark.parametrize("flag", ["--config", "-c"])
+def test_explicit_config_that_does_not_exist_is_a_usage_error(h: Harness, flag: str) -> None:
+    result = h.invoke_raw(flag, "does-not-exist.toml", "estimate")
+
+    assert_exit(result, 2)
+    assert "does-not-exist.toml" in flat(result.output)
+
+
+def test_explicit_config_that_is_a_directory_is_a_usage_error(
+    h: Harness, tmp_path: Path
+) -> None:
+    result = h.invoke_raw("--config", str(tmp_path), "estimate")
+
+    assert_exit(result, 2)
+
+
+def test_malformed_config_names_the_file_and_the_problem(h: Harness) -> None:
+    Path("bad.toml").write_text("[storage\ndata_dir = 'x'\n", encoding="utf-8")
+
+    result = h.invoke_raw("--config", "bad.toml", "estimate")
+
+    assert_exit(result, 2)
+    output = flat(result.output)
+    assert "error: bad.toml:" in output
+    assert "line 1" in output
+
+
+def test_malformed_config_error_is_not_folded_mid_path(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli_mod.console, "_width", 30)
+    name = "a-rather-long-config-file-name.toml"
+    Path(name).write_text("[storage\n", encoding="utf-8")
+
+    result = h.invoke_raw("--config", name, "estimate")
+
+    assert_exit(result, 2)
+    assert f"error: {name}: " in result.output
+
+
+def test_malformed_config_is_reported_even_for_help(h: Harness) -> None:
+    Path("bad.toml").write_text("[storage\n", encoding="utf-8")
+
+    result = h.invoke_raw("--config", "bad.toml", "run", "--help")
+
+    assert_exit(result, 2)
+    assert "error: bad.toml:" in flat(result.output)
+
+
+def test_malformed_implicit_config_names_that_file(h: Harness) -> None:
+    Path("co-scientist.toml").write_text("not = [valid\n", encoding="utf-8")
+
+    result = h.invoke("estimate")
+
+    assert_exit(result, 2)
+    output = flat(result.output)
+    assert "error:" in output
+    assert "co-scientist.toml:" in output
+
+
+def test_load_config_names_the_malformed_file(tmp_path: Path) -> None:
+    bad = tmp_path / "bad.toml"
+    bad.write_text("[storage\n", encoding="utf-8")
+
+    with pytest.raises(ConfigError, match=r"bad\.toml: "):
+        load_config(bad)

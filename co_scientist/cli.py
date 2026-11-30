@@ -18,7 +18,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from .config import load_config
+from .config import ConfigError, load_config
 from .logging import get_logger, setup_logging
 from .storage import db as db_mod
 
@@ -43,7 +43,12 @@ log = get_logger("cli")
 
 def _common_setup(config_file: Path | None = None, verbose: bool = False) -> tuple:
     setup_logging("DEBUG" if verbose else "INFO")
-    cfg = load_config(config_file)
+    try:
+        cfg = load_config(config_file)
+    except ConfigError as e:
+        # soft_wrap: a long path must not be folded mid-name by Rich.
+        console.print(f"[red]error:[/red] {escape(str(e))}", soft_wrap=True)
+        raise typer.Exit(2) from e
     return cfg, log
 
 
@@ -51,7 +56,8 @@ def _common_setup(config_file: Path | None = None, verbose: bool = False) -> tup
 def _main(
     ctx: typer.Context,
     config_file: Path | None = typer.Option(
-        None, "--config", "-c", help="Path to an extra TOML config to overlay."
+        None, "--config", "-c", exists=True, dir_okay=False,
+        help="Path to an extra TOML config to overlay.",
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose (DEBUG) logging."),
 ) -> None:
