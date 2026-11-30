@@ -17,9 +17,10 @@ Responsibilities:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import aiosqlite
@@ -61,6 +62,9 @@ from .schemas import RECORD_RESEARCH_PLAN_TOOL
 
 log = get_logger("supervisor")
 
+# How often idle refinement may retry a state that did not change.
+_MAX_IDLE_ATTEMPTS = 3
+
 
 # ----------------------------- public API ----------------------------- #
 
@@ -81,9 +85,11 @@ class Supervisor:
         resume_session_id: str | None = None,
     ) -> str:
         conn = await db_mod.connect(self.cfg)
+        session_id: str | None = None
         try:
             if resume_session_id is None:
                 session = await self._create_session(conn, goal, preferences_text, wall_clock_seconds)
+                session_id = session.id
                 bind(session_id=session.id)
                 log.info(
                     "session_started",
@@ -108,27 +114,13 @@ class Supervisor:
                 session = await sess_repo.fetch(conn, session.id)
                 assert session is not None
 
-                for i in range(n_initial):
-                    await task_repo.enqueue(conn, Task(
-                        id=ids.task_id(), session_id=session.id,
-                        created_at=datetime.now(UTC),
-                        agent="generation", action="CreateInitialHypotheses",
-                        payload={"strategy": "literature", "n": 1},
-                        priority=100, status="pending",
-                        idempotency_key=f"{session.id}::generation::initial::{i}",
-                    ))
+                await self._enqueue_initial_tasks(conn, session.id, n_initial)
             else:
-                session = await sess_repo.fetch(conn, resume_session_id)
-                if session is None:
-                    raise RuntimeError(f"no such session: {resume_session_id}")
-                bind(session_id=session.id)
-                log.info("session_resumed", session_id=session.id, status=session.status)
-                reclaimed = await task_repo.reclaim_expired_leases(
-                    conn, session.id, max_attempts=self.cfg.lease.max_attempts,
+                session = await self._reopen_session(
+                    conn, resume_session_id, wall_clock_seconds, n_initial
                 )
-                log.info("leases_reclaimed", **reclaimed)
-                if session.status not in ("running", "paused"):
-                    await sess_repo.set_status(conn, session.id, "running")
+                session_id = session.id
+                bind(session_id=session.id)
                 budget = TokenBudget(
                     cfg=self.cfg,
                     budget_tokens=session.budget_tokens,
@@ -151,6 +143,13 @@ class Supervisor:
 
             await self._finalize(conn, deps, session, stop_reason)
             return session.id
+        except Exception:
+            # Not BaseException: Ctrl-C leaves the session `running`, which is
+            # exactly the state `resume` knows how to pick up.
+            if session_id is not None:
+                with contextlib.suppress(Exception):
+                    await sess_repo.set_status(conn, session_id, "failed")
+            raise
         finally:
             await conn.close()
 
@@ -166,7 +165,6 @@ class Supervisor:
         sid = ids.session_id()
         now = datetime.now(UTC)
         wall = wall_clock_seconds or self.cfg.run.wall_clock_seconds
-        from datetime import timedelta
 
         plan = ResearchPlan(objective=goal.strip(), preferences=[], idea_attributes=[])
         snap: dict[str, Any] = json.loads(json.dumps(self.cfg.model_dump(exclude={"secrets"})))
@@ -181,6 +179,64 @@ class Supervisor:
         if preferences_text:
             await fb_repo.insert(conn, _human_preference(s.id, preferences_text))
         return s
+
+    async def _enqueue_initial_tasks(
+        self, conn: aiosqlite.Connection, session_id: str, n: int
+    ) -> None:
+        # Idempotency keys make this safe to repeat.
+        for i in range(n):
+            await task_repo.enqueue(conn, Task(
+                id=ids.task_id(), session_id=session_id,
+                created_at=datetime.now(UTC),
+                agent="generation", action="CreateInitialHypotheses",
+                payload={"strategy": "literature", "n": 1},
+                priority=100, status="pending",
+                idempotency_key=f"{session_id}::generation::initial::{i}",
+            ))
+
+    async def _reopen_session(
+        self,
+        conn: aiosqlite.Connection,
+        session_id: str,
+        wall_clock_seconds: int | None,
+        n_initial: int,
+    ) -> Session:
+        """Make a paused, interrupted or finished session ready to run again.
+
+        Resuming means the run that owned the session is gone, so everything it
+        held is taken back: leases last minutes and would otherwise strand its
+        in-flight tasks, and a session with no pending work looks finished.
+        """
+        session = await sess_repo.fetch(conn, session_id)
+        if session is None:
+            raise RuntimeError(f"no such session: {session_id}")
+        log.info("session_resumed", session_id=session.id, status=session.status)
+
+        reclaimed = await task_repo.reclaim_expired_leases(
+            conn, session.id, max_attempts=self.cfg.lease.max_attempts, expired_only=False,
+        )
+        log.info("leases_reclaimed", **reclaimed)
+
+        # The CLI has no unpause, so `resume` is it. A paused status left in
+        # place would send the new loop straight back to sleep.
+        if session.status != "running":
+            await sess_repo.set_status(conn, session.id, "running")
+
+        # The deadline is absolute, so time spent paused or down would count
+        # against the run, and one resumed after it stopped at once and
+        # cancelled every pending task. The spend caps still bound the total.
+        wall = wall_clock_seconds or self.cfg.run.wall_clock_seconds
+        await sess_repo.set_wall_deadline(
+            conn, session.id, datetime.now(UTC) + timedelta(seconds=wall)
+        )
+
+        # Interrupted while parsing the goal, before any task was queued.
+        if not await task_repo.count_by_status(conn, session.id):
+            await self._enqueue_initial_tasks(conn, session.id, n_initial)
+
+        refreshed = await sess_repo.fetch(conn, session.id)
+        assert refreshed is not None
+        return refreshed
 
     async def _parse_goal(
         self,
@@ -251,7 +307,7 @@ class Supervisor:
         last_decide_at = 0.0
         last_snapshot_match_count = -1
 
-        async def _run_task(t: Task) -> None:
+        async def _execute(t: Task) -> None:
             bind(session_id=session.id, task_id=t.id, agent=t.agent)
             async with sem:
                 await task_repo.mark_in_progress(conn, t.id)
@@ -278,6 +334,20 @@ class Supervisor:
                 await self._emit(conn, session.id, "task_completed",
                                  {"task_id": t.id, "kind": result.kind,
                                   "follow_hypothesis_ids": result.hypothesis_ids[:5]})
+
+        async def _run_task(t: Task) -> None:
+            try:
+                await _execute(t)
+            except Exception as e:
+                # The bookkeeping around the agent failed (a busy database, say).
+                # Left alone this ends the asyncio task, strands the row as
+                # `in_progress`, and nobody ever sees the error.
+                log.exception("task_bookkeeping_failed", err=str(e), task_id=t.id)
+                with contextlib.suppress(Exception):
+                    await task_repo.fail(
+                        conn, t.id, error=f"bookkeeping failed: {e}",
+                        max_attempts=self.cfg.lease.max_attempts,
+                    )
 
         try:
             while True:
@@ -436,33 +506,31 @@ class Supervisor:
         in_tournament = await hyp_repo.list_for_session(
             conn, session.id, state="in_tournament"
         )
-        if len(in_tournament) >= 2:
-            await task_repo.enqueue(conn, Task(
-                id=ids.task_id(), session_id=session.id,
-                created_at=datetime.now(UTC),
-                agent="ranking", action="RunTournamentBatch",
-                target_id=None, payload={},
-                priority=150, status="pending",
-                idempotency_key=f"{session.id}::ranking::idle::{anchor_mc}",
-            ))
+        if len(in_tournament) >= 2 and await self._enqueue_refinement(conn, Task(
+            id=ids.task_id(), session_id=session.id,
+            created_at=datetime.now(UTC),
+            agent="ranking", action="RunTournamentBatch",
+            target_id=None, payload={},
+            priority=150, status="pending",
+            idempotency_key=f"{session.id}::ranking::idle::{anchor_mc}",
+        )):
             enqueued += 1
 
         # If the leaderboard has matured, evolve. The maturity gate and top_k are
         # config-driven so deep runs can lower the gate to grow the pool faster.
         mature = sum(1 for h in in_tournament if h.matches_played >= 3)
-        if mature >= self.cfg.evolution.min_mature:
-            await task_repo.enqueue(conn, Task(
-                id=ids.task_id(), session_id=session.id,
-                created_at=datetime.now(UTC),
-                agent="evolution", action="EvolveTopHypotheses",
-                target_id=None,
-                payload={
-                    "top_k": self.cfg.evolution.top_k,
-                    "strategies": ["combine", "simplify", "out_of_box"],
-                },
-                priority=140, status="pending",
-                idempotency_key=f"{session.id}::evolution::idle::{anchor_mc}",
-            ))
+        if mature >= self.cfg.evolution.min_mature and await self._enqueue_refinement(conn, Task(
+            id=ids.task_id(), session_id=session.id,
+            created_at=datetime.now(UTC),
+            agent="evolution", action="EvolveTopHypotheses",
+            target_id=None,
+            payload={
+                "top_k": self.cfg.evolution.top_k,
+                "strategies": ["combine", "simplify", "out_of_box"],
+            },
+            priority=140, status="pending",
+            idempotency_key=f"{session.id}::evolution::idle::{anchor_mc}",
+        )):
             enqueued += 1
 
         # Periodic meta-review (every ~5 minutes wall, approximated by match count).
@@ -474,18 +542,36 @@ class Supervisor:
         ) as cur:
             row = await cur.fetchone()
         feedback_count = row["n"] if row else 0
-        if mc >= (feedback_count + 1) * 50:
-            await task_repo.enqueue(conn, Task(
-                id=ids.task_id(), session_id=session.id,
-                created_at=datetime.now(UTC),
-                agent="metareview", action="GenerateSystemFeedback",
-                target_id=None, payload={},
-                priority=180, status="pending",
-                idempotency_key=f"{session.id}::metareview::feedback::{feedback_count + 1}",
-            ))
+        if mc >= (feedback_count + 1) * 50 and await self._enqueue_refinement(conn, Task(
+            id=ids.task_id(), session_id=session.id,
+            created_at=datetime.now(UTC),
+            agent="metareview", action="GenerateSystemFeedback",
+            target_id=None, payload={},
+            priority=180, status="pending",
+            idempotency_key=f"{session.id}::metareview::feedback::{feedback_count + 1}",
+        )):
             enqueued += 1
 
         return enqueued
+
+    async def _enqueue_refinement(self, conn: aiosqlite.Connection, task: Task) -> bool:
+        """Queue idle-time work keyed on the session's current state.
+
+        The key names that state (the match count, the feedback round), so a
+        task that finishes without changing it, a batch with no valid match,
+        would collide with itself forever. The collision used to be counted as
+        scheduled work, so the session never went idle and polled until the
+        wall clock ran out. Each retry of the same state gets its own suffix,
+        a bounded number of times; once those are spent this returns False.
+        """
+        for attempt in range(_MAX_IDLE_ATTEMPTS):
+            candidate = task.model_copy(update={
+                "id": ids.task_id(),
+                "idempotency_key": f"{task.idempotency_key}::{attempt}",
+            })
+            if await task_repo.enqueue(conn, candidate):
+                return True
+        return False
 
     # ----------------------------- finalize ----------------------------- #
 

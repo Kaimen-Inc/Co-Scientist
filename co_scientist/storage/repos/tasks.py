@@ -148,27 +148,36 @@ async def reclaim_expired_leases(
     session_id: str | None = None,
     *,
     max_attempts: int = 3,
+    expired_only: bool = True,
 ) -> dict[str, int]:
-    """On startup: reset expired-lease tasks; dead-letter those past max_attempts.
+    """Reset tasks a worker holds; dead-letter those past max_attempts.
+
+    With `expired_only` (the default) only tasks whose lease has run out are
+    taken back. A resume passes False: the run it replaces is gone, and its
+    leases last minutes, so honouring them would strand its in-flight tasks.
 
     Returns {"requeued": n, "dead": m}.
     """
     now_ms = _epoch_ms()
     sess_clause = " AND session_id=?" if session_id else ""
     base_args: tuple = (session_id,) if session_id else ()
+    lease_clause = (
+        " AND lease_expires_at IS NOT NULL AND lease_expires_at < ?" if expired_only else ""
+    )
+    lease_args: tuple = (now_ms,) if expired_only else ()
+    reason = "lease expired" if expired_only else "run interrupted"
 
     # First: those that would exceed max_attempts → dead-letter.
     sql_dead = f"""UPDATE tasks
                       SET status='dead',
                           attempts=attempts+1,
                           finished_at=?,
-                          last_error=COALESCE(last_error,'') || ' [lease expired; max attempts]'
+                          last_error=COALESCE(last_error,'') || ' [{reason}; max attempts]'
                     WHERE status IN ('leased','in_progress')
-                      AND lease_expires_at IS NOT NULL
-                      AND lease_expires_at < ?
                       AND attempts + 1 >= ?
+                      {lease_clause}
                       {sess_clause}"""
-    cur = await conn.execute(sql_dead, (_now(), now_ms, max_attempts, *base_args))
+    cur = await conn.execute(sql_dead, (_now(), max_attempts, *lease_args, *base_args))
     n_dead = cur.rowcount
 
     # Then: requeue the rest.
@@ -178,12 +187,11 @@ async def reclaim_expired_leases(
                          lease_expires_at=NULL,
                          started_at=NULL,
                          attempts=attempts+1,
-                         last_error=COALESCE(last_error,'') || ' [lease expired]'
+                         last_error=COALESCE(last_error,'') || ' [{reason}]'
                    WHERE status IN ('leased','in_progress')
-                     AND lease_expires_at IS NOT NULL
-                     AND lease_expires_at < ?
+                     {lease_clause}
                      {sess_clause}"""
-    cur = await conn.execute(sql_req, (now_ms, *base_args))
+    cur = await conn.execute(sql_req, (*lease_args, *base_args))
     n_req = cur.rowcount
     await conn.commit()
     return {"requeued": n_req, "dead": n_dead}

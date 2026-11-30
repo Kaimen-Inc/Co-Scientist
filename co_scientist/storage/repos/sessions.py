@@ -56,6 +56,16 @@ async def set_status(conn: aiosqlite.Connection, session_id: str, status: str) -
     await conn.commit()
 
 
+async def set_wall_deadline(
+    conn: aiosqlite.Connection, session_id: str, deadline: datetime
+) -> None:
+    await conn.execute(
+        "UPDATE sessions SET wall_deadline=?, updated_at=? WHERE id=?",
+        (deadline.isoformat(), _now(), session_id),
+    )
+    await conn.commit()
+
+
 async def add_usage(
     conn: aiosqlite.Connection, session_id: str, tokens: int, usd: float
 ) -> None:
