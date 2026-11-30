@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import itertools
 import tomllib
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from co_scientist.cli import app
 from co_scientist.config import (
     RESOURCES_DIR,
     ROUTE_KEYS,
+    WALL_CLOCK_CEILING_SECONDS,
     BudgetSharesCfg,
     Config,
     ConfigError,
@@ -187,7 +189,7 @@ _BAD_FLOATS = [
     ("ranking.p_close", "nan"),
     ("ranking.p_close", "-0.1"),
     ("ranking.p_close", "1.5"),
-    ("web_ui.port", "0"),
+    ("web_ui.port", "-1"),
     ("web_ui.port", "65536"),
     *(
         (f"budget_shares.{name}", value)
@@ -240,8 +242,10 @@ def test_a_float_that_makes_every_comparison_false_or_is_out_of_range_is_rejecte
         ("ranking.p_new", "0.0"),
         ("ranking.p_new", "1.0"),
         ("vectors.dedup_cosine_threshold", "1.0"),
+        ("web_ui.port", "0"),                    # the OS picks a free port, as `serve --port 0`
         ("web_ui.port", "1"),
         ("web_ui.port", "65535"),
+        ("run.wall_clock_seconds", str(WALL_CLOCK_CEILING_SECONDS)),
     ],
 )
 def test_the_limit_itself_is_allowed(tmp_path: Path, dotted: str, value: str) -> None:
@@ -250,6 +254,32 @@ def test_the_limit_itself_is_allowed(tmp_path: Path, dotted: str, value: str) ->
     cfg = load_config(_overlay(tmp_path, f"[{section}]\n{key} = {value}\n"))
 
     assert getattr(getattr(cfg, section), key) == tomllib.loads(f"v = {value}")["v"]
+
+
+@pytest.mark.parametrize("seconds", [WALL_CLOCK_CEILING_SECONDS + 1, 99999999999999])
+def test_a_wall_clock_too_long_for_a_deadline_is_rejected(tmp_path: Path, seconds: int) -> None:
+    """Past the ceiling `now + timedelta(seconds=...)` overflows where the run sets its
+    deadline, and the command ended in a traceback."""
+    _assert_rejected(tmp_path, "run.wall_clock_seconds", str(seconds))
+
+
+def test_the_longest_wall_clock_still_makes_a_deadline() -> None:
+    deadline = datetime.now(UTC) + timedelta(seconds=WALL_CLOCK_CEILING_SECONDS)
+
+    assert deadline.year < 9999
+
+
+@pytest.mark.parametrize("value", ['""', '"   "', '"\\t"'])
+def test_a_blank_web_ui_host_is_rejected(tmp_path: Path, value: str) -> None:
+    """An empty host is not "unset": handed to the server it binds every interface, and
+    the dashboard it serves has no login."""
+    _assert_rejected(tmp_path, "web_ui.host", value)
+
+
+def test_the_whitespace_around_the_web_ui_host_is_not_part_of_it(tmp_path: Path) -> None:
+    cfg = load_config(_overlay(tmp_path, '[web_ui]\nhost = " 0.0.0.0 "\n'))
+
+    assert cfg.web_ui.host == "0.0.0.0"
 
 
 def test_every_problem_in_one_file_is_reported_with_its_bound(tmp_path: Path) -> None:

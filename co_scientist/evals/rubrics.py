@@ -44,7 +44,8 @@ def _read_score(entry: Any) -> tuple[str, int]:
     raw: Any = entry.get("score")
     score: float | None = None
     if not isinstance(raw, bool):
-        with contextlib.suppress(TypeError, ValueError):
+        # OverflowError: a JSON integer of 309 digits or more is too big for a float.
+        with contextlib.suppress(TypeError, ValueError, OverflowError):
             score = float(raw)
     if score is None or not score.is_integer() or not 1 <= score <= 5:
         raise ValueError(f"score {raw!r} for {entry['name']!r} is not a whole number from 1 to 5")

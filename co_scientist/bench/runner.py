@@ -163,16 +163,19 @@ class BenchOutcome:
     invalid_verdicts: int = 0
     """Matches the judge answered without naming a winner. They are part of
     `matches_played`, and they move no Elo."""
+    matches_requested: bool = False
+    """Whether a tournament was asked for (`matches_per_pair` above 0). `run_bench` sets it."""
 
     @property
     def compared_nothing(self) -> bool:
-        """The judge was asked and gave no valid verdict, so no Elo moved.
+        """A tournament was asked for and no match gave a valid verdict, so no Elo moved.
 
-        False when it was never asked, which is the case when fewer than two
-        candidates produced a hypothesis: nothing was left to judge.
+        Either the judge was asked and gave nothing usable, or it was never asked,
+        because fewer than two candidates produced a hypothesis and no pair was left
+        to judge. False for a bench that only generates (`--matches 0`): it asked
+        for no comparison.
         """
-        asked = self.matches_played + self.match_failures
-        return asked > 0 and self.matches_played == self.invalid_verdicts
+        return self.matches_requested and self.matches_played == self.invalid_verdicts
 
 
 # --------------------------------------------------------------------------- #
@@ -305,11 +308,12 @@ async def run_bench(
             match_failures=tournament.n_failures,
             last_match_error=tournament.last_error,
             invalid_verdicts=tournament.n_invalid,
+            matches_requested=matches_per_pair > 0,
         )
         # A bench that compared nothing is not a success: no candidate produced a
-        # hypothesis, or the judge was asked and gave no valid verdict (it is only
-        # asked when two candidates have hypotheses). The artifact is still
-        # written: it holds the errors.
+        # hypothesis, or fewer than two did and the judge was never asked, or it was
+        # asked and gave no valid verdict. The artifact is still written: it holds
+        # the errors.
         produced = any(st.hypotheses for st in states)
         status = "done" if produced and not outcome.compared_nothing else "failed"
         await conn.execute(

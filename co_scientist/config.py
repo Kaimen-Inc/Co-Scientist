@@ -19,6 +19,7 @@ from pydantic import (
     Field,
     NonNegativeInt,
     PositiveInt,
+    StringConstraints,
     ValidationError,
     field_validator,
 )
@@ -60,6 +61,10 @@ class _Section(BaseModel):
 # (`full_recluster_every_matches`) or crashes on the first retry (a negative `cap_ms`).
 _Fraction = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 _NonNegativeFloat = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+# An empty host is not "unset": handed to the server it binds every interface, and the
+# dashboard it serves has no login. `serve --host` refuses a blank one on the option;
+# this is the same rule for the config file.
+_Host = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 def _lowered(value: Any) -> Any:
@@ -73,11 +78,17 @@ _EmbeddingsProvider = Annotated[Literal["voyage", "openai", "hash"], BeforeValid
 _SearchProvider = Annotated[Literal["tavily", "brave"], BeforeValidator(_lowered)]
 
 
+# The longest wall clock a run can be given. A year is far beyond any real run, and without
+# a ceiling a large enough number overflows `now + timedelta(seconds=...)`, where the
+# deadline is set, and ends the command in a traceback. The web form caps tighter still.
+WALL_CLOCK_CEILING_SECONDS = 365 * 24 * 3600
+
+
 class RunCfg(_Section):
     concurrency: PositiveInt = 4
     max_ideas: PositiveInt = 60
     max_matches_per_idea: PositiveInt = 12
-    wall_clock_seconds: PositiveInt = 7200
+    wall_clock_seconds: int = Field(default=7200, gt=0, le=WALL_CLOCK_CEILING_SECONDS)
     budget_tokens: PositiveInt = 5_000_000
     budget_usd: float = Field(default=25.0, gt=0, allow_inf_nan=False)
 
@@ -435,8 +446,10 @@ class LLMCfg(_Section):
 
 
 class WebUICfg(_Section):
-    host: str = "127.0.0.1"
-    port: int = Field(default=7878, ge=1, le=65535)
+    host: _Host = "127.0.0.1"
+    # 0 asks the OS for a free port, which is also what `serve --port 0` does. Nothing in
+    # the app reads the port back: the request guard matches names, not ports.
+    port: int = Field(default=7878, ge=0, le=65535)
 
 
 class Secrets(BaseSettings):

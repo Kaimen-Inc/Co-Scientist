@@ -400,7 +400,7 @@ def _iteration(task) -> int:
     return int(task.idempotency_key.rsplit("::", 1)[1])
 
 
-async def _run_bench(cfg, execute, *, n_hyps: int = 2, llm=None, judge=None):
+async def _run_bench(cfg, execute, *, n_hyps: int = 2, matches: int = 2, llm=None, judge=None):
     """run_bench over two candidates, with only generation and the judge stubbed."""
     from co_scientist.bench import run_bench
 
@@ -418,7 +418,7 @@ async def _run_bench(cfg, execute, *, n_hyps: int = 2, llm=None, judge=None):
                 BenchCandidate("a", "claude_cli", "opus"),
                 BenchCandidate("b", "claude_cli", "sonnet"),
             ],
-            n_hyps_per_candidate=n_hyps, matches_per_pair=2,
+            n_hyps_per_candidate=n_hyps, matches_per_pair=matches,
             judge_provider="claude_cli", judge_model="sonnet",
         )
 
@@ -571,10 +571,12 @@ async def test_judge_error_text_is_bounded(tmp_cfg) -> None:
 
 
 @pytest.mark.asyncio
-async def test_bench_that_never_reaches_the_tournament_is_not_failed_for_want_of_a_judge(
+async def test_a_bench_where_only_one_candidate_produced_anything_compared_nothing_and_failed(
     tmp_cfg, conn
 ) -> None:
-    """One productive candidate means no pair to judge, so the judge was never asked."""
+    """One productive candidate means no pair to judge, so the judge is never asked.
+    The tournament was asked for and no match was played, so nothing was compared:
+    `done` and exit 0 would read as a result."""
 
     async def only_opus_answers(self, task):
         if self.deps.cfg.models.generation == "sonnet":
@@ -584,8 +586,30 @@ async def test_bench_that_never_reaches_the_tournament_is_not_failed_for_want_of
     outcome = await _run_bench(tmp_cfg, only_opus_answers)
 
     assert outcome.matches_played == 0
-    assert outcome.match_failures == 0
+    assert outcome.match_failures == 0                      # the judge was not blamed
+    assert outcome.compared_nothing
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["failed"]
+    [(_, status)] = await _bench_session(conn, outcome.bench_id)
+    assert status == "failed"
+    # The evidence is in the artifact: which candidate produced nothing, and why.
+    from co_scientist.storage.artifacts import read_json
+
+    summary = await read_json(tmp_cfg, outcome.artifact_path)
+    by_label = {row["label"]: row for row in summary["candidates"]}
+    assert by_label["b"]["n_hypotheses"] == 0
+    assert "sonnet is down" in by_label["b"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_bench_that_only_generates_is_done_without_a_match(tmp_cfg, conn) -> None:
+    """`--matches 0` asks for no comparison, so having made none is not a failure."""
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis, matches=0)
+
+    assert outcome.matches_played == 0
+    assert not outcome.compared_nothing
     assert await _scalars(conn, "SELECT status FROM bench_runs") == ["done"]
+    [(_, status)] = await _bench_session(conn, outcome.bench_id)
+    assert status == "done"
 
 
 # ----------------------------- run_bench: invalid verdicts ----------------------------- #
@@ -687,25 +711,28 @@ async def test_bench_where_every_call_raised_or_named_no_winner_is_recorded_as_f
 
 
 @pytest.mark.parametrize(
-    ("played", "invalid", "failed", "compared_nothing"),
+    ("requested", "played", "invalid", "failed", "compared_nothing"),
     [
-        (0, 0, 0, False),   # the judge was never asked: fewer than two candidates had anything
-        (4, 0, 0, False),
-        (0, 0, 2, True),    # every call raised
-        (2, 2, 0, True),    # every answer named no winner
-        (2, 2, 1, True),    # a mix of the two, and nothing valid
-        (3, 2, 0, False),   # one valid verdict is a comparison
-        (3, 2, 5, False),
+        (True, 0, 0, 0, True),     # never asked: fewer than two candidates had anything
+        (False, 0, 0, 0, False),   # `--matches 0`: no comparison was wanted
+        (False, 0, 0, 2, False),
+        (True, 4, 0, 0, False),
+        (True, 0, 0, 2, True),     # every call raised
+        (True, 2, 2, 0, True),     # every answer named no winner
+        (True, 2, 2, 1, True),     # a mix of the two, and nothing valid
+        (True, 3, 2, 0, False),    # one valid verdict is a comparison
+        (True, 3, 2, 5, False),
     ],
 )
-def test_a_bench_compared_nothing_when_the_judge_was_asked_and_gave_no_valid_verdict(
-    played: int, invalid: int, failed: int, compared_nothing: bool
+def test_a_bench_compared_nothing_when_a_tournament_was_wanted_and_no_verdict_was_valid(
+    requested: bool, played: int, invalid: int, failed: int, compared_nothing: bool
 ) -> None:
     from co_scientist.bench import BenchOutcome
 
     outcome = BenchOutcome(
         bench_id="bnc", candidates=[], matches_played=played, total_cost_usd=0.0,
         artifact_path="x", match_failures=failed, invalid_verdicts=invalid,
+        matches_requested=requested,
     )
 
     assert outcome.compared_nothing is compared_nothing
