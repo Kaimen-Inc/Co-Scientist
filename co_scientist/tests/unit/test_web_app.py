@@ -313,7 +313,7 @@ def test_the_forms_offer_only_kinds_the_api_accepts() -> None:
     offered: set[str] = set()
     for page in templates.glob("*.html"):
         for select in re.findall(
-            r'<select name="kind">(.*?)</select>', page.read_text(), re.DOTALL
+            r'<select name="kind">(.*?)</select>', page.read_text(encoding="utf-8"), re.DOTALL
         ):
             offered |= set(re.findall(r'value="([^"]+)"', select))
 

@@ -53,7 +53,7 @@ def parse_skill_md(skill_dir: Path) -> SkillMeta | None:
     skill_md = skill_dir / "SKILL.md"
     if not skill_md.exists():
         return None
-    body = skill_md.read_text(errors="ignore")
+    body = skill_md.read_text(encoding="utf-8", errors="ignore")
 
     # Try YAML-ish front matter first; fall back to first-paragraph description.
     front: dict[str, Any] = {}
