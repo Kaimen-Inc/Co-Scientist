@@ -7,9 +7,11 @@
 
 [run]
 concurrency = 4
-# These two size the cost estimate (`co-scientist estimate`, and the line a run
-# starts with). No run stops at either: a run ends on wall_clock_seconds, the
-# budget, a stable ranking, or an empty queue.
+# `max_ideas` is the most hypotheses a session holds: past it no new one is created
+# (the initial --n is cut to it as well) and the run goes on ranking the ones it has.
+# `max_matches_per_idea` only sizes the cost estimate (`co-scientist estimate`, and
+# the line a run starts with): no run stops at it. A run ends on wall_clock_seconds,
+# the budget, a stable ranking, or an empty queue.
 max_ideas = 60
 max_matches_per_idea = 12
 wall_clock_seconds = 7200            # 2h default

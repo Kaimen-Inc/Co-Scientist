@@ -86,7 +86,8 @@ WALL_CLOCK_CEILING_SECONDS = 365 * 24 * 3600
 
 class RunCfg(_Section):
     concurrency: PositiveInt = 4
-    # The next two size the cost estimate (llm/estimator.py). No run stops at either.
+    # `max_ideas` caps the hypotheses a session holds. `max_matches_per_idea` only sizes
+    # the cost estimate (llm/estimator.py): no run stops at it.
     max_ideas: PositiveInt = 60
     max_matches_per_idea: PositiveInt = 12
     wall_clock_seconds: int = Field(default=7200, gt=0, le=WALL_CLOCK_CEILING_SECONDS)

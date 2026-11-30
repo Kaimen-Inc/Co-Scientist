@@ -539,6 +539,66 @@ async def test_idle_refinement_retries_a_no_op_batch_a_bounded_number_of_times(
     assert counts == {"done": 3}
 
 
+async def _mature_pool(conn, n: int) -> None:
+    """`n` hypotheses in the tournament, each with the matches that make it mature."""
+    await _hypotheses(conn, n)
+    await conn.execute("UPDATE hypotheses SET matches_played=3")
+    await conn.commit()
+
+
+async def _pending_agents(conn) -> list[str]:
+    async with conn.execute("SELECT agent FROM tasks WHERE status='pending'") as cur:
+        return sorted(row["agent"] for row in await cur.fetchall())
+
+
+async def test_idle_refinement_evolves_a_mature_pool_that_has_room(tmp_cfg, conn) -> None:
+    tmp_cfg.evolution.min_mature = 3
+    tmp_cfg.run.max_ideas = 4
+    session = await _session(conn)
+    await _mature_pool(conn, 3)
+
+    await Supervisor(tmp_cfg)._decide_next_steps(conn, session)
+
+    assert await _pending_agents(conn) == ["evolution", "ranking"]
+
+
+async def test_idle_refinement_creates_no_hypothesis_once_the_session_holds_max_ideas(
+    tmp_cfg, conn
+) -> None:
+    """`max_ideas` only sized the cost estimate, and a mature pool was evolved without end."""
+    tmp_cfg.evolution.min_mature = 3
+    tmp_cfg.run.max_ideas = 3
+    session = await _session(conn)
+    await _mature_pool(conn, 3)
+
+    await Supervisor(tmp_cfg)._decide_next_steps(conn, session)
+
+    assert await _pending_agents(conn) == ["ranking"], "the pool is still ranked, and not grown"
+
+
+async def test_the_initial_tasks_are_cut_to_max_ideas(tmp_cfg, conn) -> None:
+    """Each initial task creates one hypothesis, so `--n 100` would hold 100 ideas."""
+    tmp_cfg.run.max_ideas = 2
+    await _session(conn)
+
+    with capture_logs() as logs:
+        await Supervisor(tmp_cfg)._enqueue_initial_tasks(conn, SID, 5)
+
+    assert await task_repo.count_by_status(conn, SID) == {"pending": 2}
+    assert [e["requested"] for e in logs if e["event"] == "initial_tasks_capped"] == [5]
+
+
+async def test_as_many_initial_tasks_as_max_ideas_are_not_cut(tmp_cfg, conn) -> None:
+    tmp_cfg.run.max_ideas = 3
+    await _session(conn)
+
+    with capture_logs() as logs:
+        await Supervisor(tmp_cfg)._enqueue_initial_tasks(conn, SID, 3)
+
+    assert await task_repo.count_by_status(conn, SID) == {"pending": 3}
+    assert not [e for e in logs if e["event"] == "initial_tasks_capped"]
+
+
 async def test_idle_refinement_with_nothing_to_rank_schedules_nothing(tmp_cfg, conn) -> None:
     session = await _session(conn)
     await _hypotheses(conn, 1)

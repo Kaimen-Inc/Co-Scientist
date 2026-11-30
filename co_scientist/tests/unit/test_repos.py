@@ -170,6 +170,26 @@ async def test_a_hypothesis_taken_out_of_play_never_enters_the_tournament(conn, 
 
 
 @pytest.mark.asyncio
+async def test_count_for_session_counts_every_hypothesis_of_that_session_whatever_its_state(
+    conn,
+) -> None:
+    s = await _make_session(conn)
+    other = await _make_session(conn, "ses_other")
+    for state in ("draft", "in_tournament", "rejected", "retired"):
+        hid = ids.hypothesis_id(s.id, "generation/literature", f"h-{state}")
+        await hyp_repo.insert(conn, Hypothesis(
+            id=hid, session_id=s.id, created_at=_now(),
+            created_by="generation", strategy="literature",
+            title="t", summary="s", full_text="f",
+            artifact_path=f"artifacts/{s.id}/hypotheses/{hid}.json", state=state,
+        ))
+
+    assert await hyp_repo.count_for_session(conn, s.id) == 4
+    assert await hyp_repo.count_for_session(conn, other.id) == 0
+    assert await hyp_repo.count_for_session(conn, "ses_missing") == 0
+
+
+@pytest.mark.asyncio
 async def test_a_pin_survives_entering_the_tournament(conn) -> None:
     hid = await _hypothesis_in_state(conn, "pinned")
 

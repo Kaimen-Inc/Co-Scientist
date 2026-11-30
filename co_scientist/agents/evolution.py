@@ -54,6 +54,13 @@ class EvolutionAgent(BaseAgent):
         if session is None:
             raise RuntimeError(f"session {task.session_id} missing")
 
+        # One new hypothesis per strategy, and a session holds at most `max_ideas`.
+        held = await hyp_repo.count_for_session(self.deps.db, session.id)
+        room = self.deps.cfg.run.max_ideas - held
+        if room <= 0:
+            return TaskResult(kind="noop", extra={"reason": "max_ideas reached"})
+        strategies = strategies[:room]
+
         top = await hyp_repo.top_by_elo(self.deps.db, session.id, k=top_k)
         if len(top) < 2:
             return TaskResult(kind="noop", extra={"reason": "need at least 2 top hypotheses"})
