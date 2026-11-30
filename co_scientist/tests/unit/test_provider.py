@@ -743,6 +743,36 @@ def test_codex_cli_says_why_a_metered_login_is_refused(tmp_path: Path) -> None:
     assert "codex login" in status.detail
 
 
+def test_codex_login_is_read_under_the_environment_a_call_would_get(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With CODEX_ACCESS_TOKEN exported, `codex login status` reports that
+    token in place of the stored login (checked on codex-cli 0.167.0). Calls
+    never see the variable, so the status has to be read without it, or a user
+    who is signed in with ChatGPT is refused over a credential nothing uses."""
+    script = tmp_path / "codex"
+    script.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo "codex-cli 0.167.0"; exit 0; fi\n'
+        'if [ -n "$CODEX_ACCESS_TOKEN" ]; then\n'
+        '  echo "Logged in using access token" >&2\n'
+        "else\n"
+        '  echo "Logged in using ChatGPT" >&2\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    cfg = Config()
+    cfg.llm.provider = "codex_cli"
+    cfg.llm.codex_cli.binary = str(script)
+    monkeypatch.setenv("CODEX_ACCESS_TOKEN", "sentinel-should-not-reach-the-cli")
+
+    status = check_backend(cfg)
+
+    assert status.detail == "Logged in using ChatGPT"
+    assert status.authenticated
+
+
 def test_claude_cli_readiness_still_follows_its_login_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

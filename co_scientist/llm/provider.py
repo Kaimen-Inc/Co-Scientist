@@ -421,10 +421,19 @@ def _codex_login(code: int | None, status_text: str) -> tuple[bool, str]:
 
 
 def _probe(subprocess_mod, argv: list[str]) -> tuple[int | None, str]:
-    """Run a status command: (exit code, output), or (None, "") if it cannot run."""
+    """Run a status command: (exit code, output), or (None, "") if it cannot run.
+
+    It gets the same scrubbed environment as a real call. `codex login status`
+    reports an exported CODEX_ACCESS_TOKEN in place of the stored login, but a
+    call never sees that variable, so the unscrubbed answer would describe a
+    credential the backend does not use.
+    """
+    from .cli_backend.base import sanitized_env
+
     try:
         out = subprocess_mod.run(
             argv, capture_output=True, text=True, timeout=20, check=False,
+            env=sanitized_env(),
         )
     except (OSError, ValueError, subprocess_mod.SubprocessError):
         return None, ""
