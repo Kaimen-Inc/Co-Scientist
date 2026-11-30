@@ -97,6 +97,47 @@ async def test_init_tournament_only_runs_once(conn) -> None:
     assert h is not None and h.elo == 1200
 
 
+async def _hypothesis_in_state(conn, state: str) -> str:
+    s = await _make_session(conn)
+    hid = ids.hypothesis_id(s.id, "generation/literature", f"h-{state}")
+    await hyp_repo.insert(conn, Hypothesis(
+        id=hid, session_id=s.id, created_at=_now(),
+        created_by="generation", strategy="literature",
+        title="t", summary="s", full_text="f",
+        artifact_path=f"artifacts/{s.id}/hypotheses/{hid}.json", state=state,
+    ))
+    return hid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["rejected", "quarantined", "retired"])
+async def test_a_hypothesis_taken_out_of_play_never_enters_the_tournament(conn, state) -> None:
+    """A human rejects an idea while it is still unranked (Elo is NULL).
+
+    The AddToTournament task Reflection queued earlier then ran, flipped the
+    state back to `in_tournament`, and the rejected idea went on to be ranked,
+    evolved and reported.
+    """
+    hid = await _hypothesis_in_state(conn, state)
+
+    assert await hyp_repo.init_tournament(conn, hid, initial_elo=1200) is False
+
+    h = await hyp_repo.fetch(conn, hid)
+    assert h is not None
+    assert (h.state, h.elo) == (state, None)
+
+
+@pytest.mark.asyncio
+async def test_a_pin_survives_entering_the_tournament(conn) -> None:
+    hid = await _hypothesis_in_state(conn, "pinned")
+
+    await hyp_repo.init_tournament(conn, hid, initial_elo=1200)
+
+    h = await hyp_repo.fetch(conn, hid)
+    assert h is not None
+    assert (h.state, h.elo) == ("pinned", 1200)
+
+
 @pytest.mark.asyncio
 async def test_set_state_if_only_applies_when_expected(conn) -> None:
     """set_state_if must only transition from one of the expected source states."""
