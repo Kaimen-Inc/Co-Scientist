@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from co_scientist import cli as cli_mod
@@ -22,7 +23,25 @@ from co_scientist.config import Config, StorageCfg
 from co_scientist.llm.provider import BackendStatus
 from co_scientist.models import ResearchPlan, Session
 from co_scientist.storage import db as db_mod
+from co_scientist.storage.repos import feedback as fb_repo
 from co_scientist.storage.repos import sessions as sess_repo
+from co_scientist.web.app import create_app
+
+
+def make_session(
+    session_id: str,
+    *,
+    goal: str = "a goal",
+    status: str = "running",
+    final_overview: str | None = None,
+) -> Session:
+    now = datetime.now(UTC)
+    return Session(
+        id=session_id, created_at=now, updated_at=now, status=status,
+        research_goal=goal, research_plan=ResearchPlan(objective=goal),
+        config_snapshot={}, budget_tokens=1000, budget_usd=1.0,
+        final_overview=final_overview,
+    )
 
 
 @dataclass
@@ -36,6 +55,18 @@ class Harness:
 
     def init_db(self) -> None:
         asyncio.run(db_mod.init_db(self.cfg))
+
+    def query(self, fn):
+        """Run `await fn(conn)` against the database and return its result."""
+
+        async def _go():
+            conn = await db_mod.connect(self.cfg)
+            try:
+                return await fn(conn)
+            finally:
+                await conn.close()
+
+        return asyncio.run(_go())
 
     def add_session(
         self,
@@ -53,25 +84,14 @@ class Harness:
             path = self.cfg.data_dir / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(overview, encoding="utf-8")
-
-        async def _insert() -> None:
-            conn = await db_mod.connect(self.cfg)
-            try:
-                now = datetime.now(UTC)
-                await sess_repo.insert(
-                    conn,
-                    Session(
-                        id=session_id, created_at=now, updated_at=now, status=status,
-                        research_goal=goal, research_plan=ResearchPlan(objective=goal),
-                        config_snapshot={}, budget_tokens=1000, budget_usd=1.0,
-                        final_overview=rel,
-                    ),
-                )
-            finally:
-                await conn.close()
-
-        asyncio.run(_insert())
+        session = make_session(session_id, goal=goal, status=status, final_overview=rel)
+        self.query(lambda conn: sess_repo.insert(conn, session))
         return session_id
+
+    def session_status(self, session_id: str) -> str:
+        session = self.query(lambda conn: sess_repo.fetch(conn, session_id))
+        assert session is not None, f"no session {session_id}"
+        return session.status
 
 
 @pytest.fixture
@@ -239,3 +259,85 @@ def test_bench_shows_bracketed_labels_verbatim(
         # Once in the preset listing and once in the result table.
         assert result.output.count(c.label) >= 2, c.label
     assert result.output.count("[direct]") == len(direct)
+
+
+# --------------------------------------------------------------------------- #
+# An unknown session id is an error, not a silent success.
+
+
+@pytest.mark.parametrize("command", ["pause", "abort"])
+def test_pause_and_abort_reject_an_unknown_session(h: Harness, command: str) -> None:
+    h.init_db()
+
+    result = h.invoke(command, "ses_nope")
+
+    assert_exit(result, 1)
+    assert "No session ses_nope" in result.output
+    assert "Paused" not in result.output
+    assert "Aborted" not in result.output
+
+
+@pytest.mark.parametrize(("command", "expected"), [("pause", "paused"), ("abort", "aborted")])
+def test_pause_and_abort_update_a_known_session(h: Harness, command: str, expected: str) -> None:
+    sid = h.add_session(status="running")
+
+    result = h.invoke(command, sid)
+
+    assert_exit(result, 0)
+    assert h.session_status(sid) == expected
+
+
+def test_feedback_rejects_an_unknown_session(h: Harness) -> None:
+    h.init_db()
+
+    result = h.invoke("feedback", "ses_nope", "focus on metabolic pathways")
+
+    assert_exit(result, 1)
+    assert "No session ses_nope" in result.output
+
+
+def test_feedback_is_recorded_for_a_known_session(h: Harness) -> None:
+    sid = h.add_session()
+
+    result = h.invoke("feedback", sid, "focus on metabolic pathways")
+
+    assert_exit(result, 0)
+    recorded = h.query(lambda conn: fb_repo.active_for_session(conn, sid))
+    assert [f.text for f in recorded] == ["focus on metabolic pathways"]
+
+
+@pytest.mark.asyncio
+async def test_set_status_reports_whether_a_session_matched(conn) -> None:
+    await sess_repo.insert(conn, make_session("ses_known"))
+
+    assert await sess_repo.set_status(conn, "ses_known", "paused") is True
+    assert await sess_repo.set_status(conn, "ses_missing", "paused") is False
+    fetched = await sess_repo.fetch(conn, "ses_known")
+    assert fetched is not None
+    assert fetched.status == "paused"
+
+
+@pytest.mark.parametrize("action", ["pause", "resume", "abort"])
+def test_web_status_endpoints_return_404_for_an_unknown_session(h: Harness, action: str) -> None:
+    h.init_db()
+
+    with TestClient(create_app(h.cfg)) as client:
+        response = client.post(f"/api/sessions/ses_nope/{action}")
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("action", "before", "after"),
+    [("pause", "running", "paused"), ("resume", "paused", "running"), ("abort", "running", "aborted")],
+)
+def test_web_status_endpoints_update_a_known_session(
+    h: Harness, action: str, before: str, after: str
+) -> None:
+    sid = h.add_session(status=before)
+
+    with TestClient(create_app(h.cfg)) as client:
+        response = client.post(f"/api/sessions/{sid}/{action}")
+
+    assert response.status_code == 200
+    assert h.session_status(sid) == after

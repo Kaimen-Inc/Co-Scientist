@@ -79,6 +79,12 @@ def _require_backend(cfg) -> None:
     raise typer.Exit(1)
 
 
+def _no_such_session(session_id: str) -> typer.Exit:
+    """Report an unknown session id; the caller raises the returned exit."""
+    console.print(f"[red]No session {escape(session_id)}[/red]")
+    return typer.Exit(1)
+
+
 def _embeddings_row(cfg) -> str:
     from .config import has_embeddings_key
 
@@ -326,8 +332,7 @@ def status(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
 
     out = asyncio.run(_run())
     if not out:
-        console.print(f"[red]No session {escape(session_id)}[/red]")
-        raise typer.Exit(1)
+        raise _no_such_session(session_id)
     console.print_json(data=out)
 
 
@@ -405,16 +410,17 @@ def pause(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
     """Pause a running session. Workers drain; the loop sleeps until resume."""
     cfg, _ = ctx.obj
 
-    async def _do() -> None:
+    async def _do() -> bool:
         conn = await db_mod.connect(cfg)
         try:
             from .storage.repos import sessions as sess_repo
 
-            await sess_repo.set_status(conn, session_id, "paused")
+            return await sess_repo.set_status(conn, session_id, "paused")
         finally:
             await conn.close()
 
-    asyncio.run(_do())
+    if not asyncio.run(_do()):
+        raise _no_such_session(session_id)
     console.print(f"[yellow]Paused[/yellow] session={session_id}")
 
 
@@ -423,16 +429,17 @@ def abort(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
     """Abort a running session. The main loop exits at the next check."""
     cfg, _ = ctx.obj
 
-    async def _do() -> None:
+    async def _do() -> bool:
         conn = await db_mod.connect(cfg)
         try:
             from .storage.repos import sessions as sess_repo
 
-            await sess_repo.set_status(conn, session_id, "aborted")
+            return await sess_repo.set_status(conn, session_id, "aborted")
         finally:
             await conn.close()
 
-    asyncio.run(_do())
+    if not asyncio.run(_do()):
+        raise _no_such_session(session_id)
     console.print(f"[red]Aborted[/red] session={session_id}")
 
 
@@ -455,10 +462,15 @@ def feedback(
     from .models import SystemFeedback
     from .storage.repos import feedback as fb_repo
     from .storage.repos import hypotheses as hyp_repo
+    from .storage.repos import sessions as sess_repo
 
-    async def _do() -> None:
+    async def _do() -> bool:
         conn = await db_mod.connect(cfg)
         try:
+            # The feedback row has a foreign key on the session, so an unknown id
+            # would otherwise surface as a raw IntegrityError.
+            if await sess_repo.fetch(conn, session_id) is None:
+                return False
             fb = SystemFeedback(
                 id=_ids.feedback_id(), session_id=session_id,
                 created_at=datetime.now(UTC),
@@ -471,10 +483,12 @@ def feedback(
                 await hyp_repo.set_state(conn, target, "pinned")
             elif kind == "rejection" and target:
                 await hyp_repo.set_state(conn, target, "rejected")
+            return True
         finally:
             await conn.close()
 
-    asyncio.run(_do())
+    if not asyncio.run(_do()):
+        raise _no_such_session(session_id)
     console.print(f"[green]Feedback recorded[/green] for session={session_id}")
 
 

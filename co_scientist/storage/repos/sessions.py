@@ -48,12 +48,15 @@ async def fetch(conn: aiosqlite.Connection, session_id: str) -> Session | None:
     return _row_to_session(row)
 
 
-async def set_status(conn: aiosqlite.Connection, session_id: str, status: str) -> None:
-    await conn.execute(
+async def set_status(conn: aiosqlite.Connection, session_id: str, status: str) -> bool:
+    """Set a session's status. Returns False when no session has that id."""
+    cur = await conn.execute(
         "UPDATE sessions SET status=?, updated_at=? WHERE id=?",
         (status, _now(), session_id),
     )
+    changed = cur.rowcount > 0
     await conn.commit()
+    return changed
 
 
 async def add_usage(
