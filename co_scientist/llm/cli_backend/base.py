@@ -403,7 +403,9 @@ class AgentCliProvider(ABC):
                 f"{binary!r} is not on PATH. The {self.backend_name} backend drives "
                 f"that CLI directly; install it and sign in with your subscription."
             )
-        return resolved
+        # A call runs in its own directory, and a program named by a relative path
+        # (`bin/claude`, `./claude`) is looked up from there: `which` returns it as given.
+        return os.path.abspath(resolved)
 
     def mcp_config(
         self,

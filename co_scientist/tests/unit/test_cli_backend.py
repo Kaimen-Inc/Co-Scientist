@@ -10,6 +10,7 @@ precisely what this backend exists to avoid.
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -532,6 +533,34 @@ async def test_call_roundtrip_records_a_transcript_and_returns_the_record(
     assert len(rows) == 1
     assert rows[0]["agent"] == "generation"
     assert rows[0]["model"] == "opus"
+
+
+async def test_a_binary_named_by_a_relative_path_still_runs(
+    provider: ClaudeCliProvider,
+    cli_cfg: Config,
+    fake_claude: Path,
+    conn,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A call runs in its own empty directory, and a program named by a relative path is
+    looked up from there. `shutil.which` returns `bin/claude` as it was given, so
+    `doctor` found it from the person's directory and every call failed."""
+    launcher = tmp_path / "project" / "bin" / "claude"
+    launcher.parent.mkdir(parents=True)
+    shutil.copy(fake_claude, launcher)
+    monkeypatch.chdir(tmp_path / "project")
+    cli_cfg.llm.claude_cli.binary = "bin/claude"
+    relative = ClaudeCliProvider(
+        cli_cfg, db=conn, budget=TokenBudget(cfg=cli_cfg, budget_tokens=10**6, budget_usd=10.0)
+    )
+    _behave(monkeypatch, records=[["record_hypothesis", {"title": "T"}]])
+
+    response = await relative.call(_spec(), _ctx())
+
+    from co_scientist.agents.base import BaseAgent
+
+    assert BaseAgent._final_tool_use(response, "record_hypothesis") == {"title": "T"}
 
 
 async def test_the_token_budget_counts_uncached_input_plus_output_only(
