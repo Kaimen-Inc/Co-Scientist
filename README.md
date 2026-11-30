@@ -392,6 +392,11 @@ call and wires in via `--mcp-config`:
   keeps the citation verifier's "you may only cite what you actually saw" rule
   enforceable.
 
+The server starts in the directory you ran `co-scientist` from, although the call itself runs in an empty one.
+It reads the same `.env` and `co-scientist.toml` as the run.
+`web_search` is offered only when a search key is found.
+Claude Code passes your shell environment to the server and codex does not, so with the codex backend keep search keys in `.env`.
+
 `--tools ""` disables the CLI's built-in tools so every tool call flows through
 that server and lands in your transcripts.
 

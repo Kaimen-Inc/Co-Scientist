@@ -421,9 +421,14 @@ def _enter_launch_dir() -> None:
     registered only when a key is found.
     """
     launch_dir = os.environ.get("COSCI_LAUNCH_DIR")
-    if launch_dir:
-        with contextlib.suppress(OSError):
-            os.chdir(launch_dir)
+    if not launch_dir:
+        return
+    try:
+        os.chdir(launch_dir)
+    except OSError as e:
+        # The tools still run, without the `.env` that was meant to be read. Say so on stderr,
+        # which is where a missing `web_search` would send the person looking.
+        log(f"[mcp] could not enter COSCI_LAUNCH_DIR {launch_dir!r}: {e}")
 
 
 async def _amain() -> None:

@@ -149,6 +149,16 @@ def _toml_kv(key: str, value: Any) -> str:
     return f"{key}={_toml_value(value)}"
 
 
+def _toml_string(value: str) -> str:
+    """A TOML basic string.
+
+    JSON's escapes are TOML's, with two exceptions. `ensure_ascii` writes a character outside
+    the BMP (an emoji in a folder name) as a surrogate pair, which TOML rejects and codex then
+    refuses to start over. And TOML wants DEL escaped, which JSON leaves as it is.
+    """
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
 def _toml_value(value: Any) -> str:
     """Render a Python value as a TOML literal.
 
@@ -157,7 +167,7 @@ def _toml_value(value: Any) -> str:
     once keys are quoted).
     """
     if isinstance(value, str):
-        return json.dumps(value)
+        return _toml_string(value)
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
@@ -166,9 +176,9 @@ def _toml_value(value: Any) -> str:
         return "[" + ", ".join(_toml_value(v) for v in value) + "]"
     if isinstance(value, dict):
         return "{" + ", ".join(
-            f"{json.dumps(str(k))} = {_toml_value(v)}" for k, v in value.items()
+            f"{_toml_string(str(k))} = {_toml_value(v)}" for k, v in value.items()
         ) + "}"
-    return json.dumps(str(value))
+    return _toml_string(str(value))
 
 
 def _forced_record_tool(spec: AgentCallSpec, record_tools: list[str]) -> str | None:

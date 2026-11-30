@@ -418,10 +418,15 @@ class AgentCliProvider(ABC):
         """MCP server definition handed to the CLI.
 
         No `cwd`: Claude Code ignores it (measured on 2.1.332: the server starts in the
-        call's own directory, which is empty). The server is told where `co-scientist`
-        was started and goes there itself, so the `.env` and `co-scientist.toml` that the
-        rest of the run reads are the ones its tools read. `web_search` exists only when
-        a key is found.
+        call's own directory, which is empty), and codex would honor one. The server is
+        told where `co-scientist` was started and goes there itself, so the `.env` and
+        `co-scientist.toml` in that directory, which the rest of the run reads, are the
+        ones its tools read (a `--config` file is not). `web_search` exists only when a
+        key is found.
+
+        `-P` keeps the directory the CLI starts it in off the import path: codex starts
+        it in the person's project, and a `json.py` or `random.py` there would replace
+        the standard library module and stop the server.
         """
         import sys
 
@@ -440,7 +445,7 @@ class AgentCliProvider(ABC):
             "mcpServers": {
                 self.server_label: {
                     "command": sys.executable,
-                    "args": ["-m", "co_scientist.mcp.server"],
+                    "args": ["-P", "-m", "co_scientist.mcp.server"],
                     "env": env,
                 }
             }

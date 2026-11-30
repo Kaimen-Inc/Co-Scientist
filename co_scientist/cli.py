@@ -286,7 +286,7 @@ def _check_mcp() -> tuple[bool, str]:
         })
         try:
             proc = subprocess.run(
-                [sys.executable, "-m", "co_scientist.mcp.server"],
+                [sys.executable, "-P", "-m", "co_scientist.mcp.server"],
                 input=payload, capture_output=True, text=True,
                 timeout=60, env=env, check=False,
             )

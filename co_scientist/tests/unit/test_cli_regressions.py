@@ -342,6 +342,25 @@ def test_doctor_shows_cli_probe_output_verbatim(
         assert text in result.output
 
 
+def test_doctor_starts_the_server_from_a_directory_that_shadows_the_standard_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`doctor` starts the server in the directory it was run from, which is where codex starts
+    one for a call. A `json.py` there used to stop it."""
+    import co_scientist
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "json.py").write_text("raise SystemExit('the project json.py was imported')\n")
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PYTHONPATH", str(Path(co_scientist.__file__).resolve().parent.parent))
+
+    ok, detail = cli_mod._check_mcp()
+
+    assert ok, detail
+
+
 @pytest.mark.parametrize("model", ["anthropic/opus[/x]", "anthropic/opus[gene]"])
 def test_doctor_shows_the_model_name_verbatim(
     h: Harness, monkeypatch: pytest.MonkeyPatch, model: str

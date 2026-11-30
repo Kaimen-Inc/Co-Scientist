@@ -9,6 +9,7 @@ why a wrong translation shows up as a Codex session stopping early.
 from __future__ import annotations
 
 import json
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,7 @@ import pytest
 
 from co_scientist.config import Config
 from co_scientist.llm.budgets import TokenBudget
-from co_scientist.llm.cli_backend.codex import CodexCliProvider
+from co_scientist.llm.cli_backend.codex import CodexCliProvider, _toml_value
 from co_scientist.llm.routing import PRICE_TABLE, ModelRoute
 from co_scientist.llm.types import AgentCallSpec, CachedBlock, CallContext
 
@@ -57,11 +58,37 @@ def _provider(cfg: Config, budget: TokenBudget | None = None) -> CodexCliProvide
     return CodexCliProvider(cfg, db=None, budget=budget)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/Users/me/project",
+        "/Users/me/\U0001F9EA lab",          # outside the BMP: JSON writes it as a surrogate pair
+        "/Users/me/\u7814\u7a76",
+        'a "quoted" \\ name',
+        "line\nbreak\ttab",
+        "del\x7fchar",
+    ],
+)
+def test_a_toml_value_reads_back_as_what_was_written(text: str) -> None:
+    """Codex reads a `-c` value that is not TOML as a plain string and then refuses to start
+    (`invalid type: string, expected a map`), so every character has to survive the encoding."""
+    value = {text: [text, {"k": text}]}
+
+    assert tomllib.loads(f"x = {_toml_value(value)}")["x"] == value
+    assert tomllib.loads(f"x = {_toml_value(Path(text))}")["x"] == str(Path(text))   # any other type
+
+
 def test_the_codex_mcp_server_is_told_where_the_run_started(
-    codex_cfg: Config, tmp_path: Path
+    codex_cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Codex honors a `cwd` and Claude Code does not, so both servers are told through the
-    environment: the same `.env` and `co-scientist.toml` as the rest of the run."""
+    environment: the same `.env` and `co-scientist.toml` as the rest of the run. The directory
+    is in a TOML table codex parses, and a folder with an emoji in its name made it invalid."""
+    lab = tmp_path / 'lab \U0001F9EA "q"'
+    lab.mkdir()
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    monkeypatch.chdir(lab)
     record = {"name": "record_hypothesis", "description": "r", "input_schema": {"type": "object"}}
     spec = AgentCallSpec(
         route=ModelRoute(agent="generation", mode="literature", model=MODEL),
@@ -69,11 +96,15 @@ def test_the_codex_mcp_server_is_told_where_the_run_started(
     )
     ctx = CallContext(session_id="ses_x", task_id=None, agent="generation", action="Create")
 
-    inv = _provider(codex_cfg).build_invocation(spec, ctx, tmp_path)
+    inv = _provider(codex_cfg).build_invocation(spec, ctx, capture)
 
-    flags = " ".join(inv.argv)
-    assert f'"COSCI_LAUNCH_DIR" = {json.dumps(str(Path.cwd()))}' in flags
-    assert "mcp_servers.cosci.cwd" not in flags
+    mcp = {}
+    for flag, value in zip(inv.argv, inv.argv[1:], strict=False):
+        if flag == "-c" and value.startswith("mcp_servers."):
+            key, _, literal = value.partition("=")
+            mcp[key] = tomllib.loads(f"v = {literal}")["v"]
+    assert mcp["mcp_servers.cosci.env"]["COSCI_LAUNCH_DIR"] == str(Path.cwd())
+    assert "mcp_servers.cosci.cwd" not in mcp
 
 
 async def test_cached_input_is_priced_once_not_twice(codex_cfg: Config) -> None:

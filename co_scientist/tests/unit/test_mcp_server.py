@@ -19,6 +19,10 @@ from typing import Any
 import pytest
 
 import co_scientist
+from co_scientist.config import Config
+from co_scientist.llm.budgets import TokenBudget
+from co_scientist.llm.cli_backend.claude_code import ClaudeCliProvider
+from co_scientist.llm.types import CallContext
 from co_scientist.mcp.protocol import (
     INTERNAL_ERROR,
     METHOD_NOT_FOUND,
@@ -48,42 +52,61 @@ def _text(result: dict[str, Any]) -> str:
     return result["content"][0]["text"]
 
 
-def _tools_listed_when_started_in(
-    tmp_path: Path, cwd: Path, extra_env: dict[str, str]
-) -> list[str]:
-    """The tool names the real server lists when a CLI starts it in `cwd`."""
+def _the_servers_config(tmp_path: Path) -> dict[str, Any]:
+    """The server entry the provider hands to a CLI, built from the directory the test runs in."""
+    cfg = Config()
+    cfg.llm.provider = "claude_cli"
+    cfg.llm.claude_cli.binary = sys.executable      # it only has to exist: `mcp_config` never runs it
+    provider = ClaudeCliProvider(
+        cfg, db=None, budget=TokenBudget(cfg=cfg, budget_tokens=10**9, budget_usd=1e9)
+    )
+    capture = tmp_path / "capture"
+    capture.mkdir(exist_ok=True)
+    ctx = CallContext(session_id="ses_t", task_id=None, agent="generation", action="Create")
+    config = provider.mcp_config(
+        capture_dir=capture, record_tools=["record_hypothesis"], agent="generation", ctx=ctx
+    )
+    return config["mcpServers"][provider.server_label]
+
+
+def _start_like_a_cli(
+    server: dict[str, Any], cwd: Path, tmp_path: Path
+) -> tuple[list[str], str]:
+    """Start the real server as a CLI does; return the tool names it lists and its stderr.
+
+    A CLI runs the config's `command` and `args` in a directory of its own choosing (Claude Code
+    ignores the config's `cwd`, codex honors it), with the config's `env` on top of its own.
+    """
     frames = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize",
          "params": {"protocolVersion": "2025-06-18", "capabilities": {}}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
     ]
-    capture = tmp_path / "capture"
-    capture.mkdir(exist_ok=True)
     env = {
         "HOME": str(tmp_path / "home"),
         "PATH": os.environ.get("PATH", ""),
         "PYTHONPATH": str(Path(co_scientist.__file__).resolve().parent.parent),
-        "COSCI_CAPTURE_DIR": str(capture),
-        "COSCI_RECORD_TOOLS": "record_hypothesis",
-        "COSCI_AGENT": "generation",
-        **extra_env,
+        **server["env"],
     }
     done = subprocess.run(
-        [sys.executable, "-m", "co_scientist.mcp.server"],
+        [server["command"], *server["args"]],
         input="".join(json.dumps(f) + "\n" for f in frames),
         cwd=cwd, env=env, capture_output=True, text=True, timeout=120,
     )
+    names: list[str] = []
     for line in done.stdout.splitlines():
         try:
             listed = (json.loads(line).get("result") or {}).get("tools")
         except json.JSONDecodeError:
             continue
         if isinstance(listed, list):
-            return [t["name"] for t in listed]
-    raise AssertionError(f"no tools/list reply; stderr: {done.stderr[-500:]}")
+            names = [t["name"] for t in listed]
+    return names, done.stderr
 
 
-def test_the_server_runs_where_co_scientist_was_started(tmp_path: Path) -> None:
+def test_the_server_runs_where_co_scientist_was_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Claude Code ignores the `cwd` of an MCP server and a call runs in an empty directory, so
     a server left where it started never read the person's `.env`. `web_search` is offered only
     when a key is found, so it was missing from every research call."""
@@ -92,12 +115,44 @@ def test_the_server_runs_where_co_scientist_was_started(tmp_path: Path) -> None:
     (project / ".env").write_text("TAVILY_API_KEY=dummy-not-a-secret\n", encoding="utf-8")
     empty = tmp_path / "empty"
     empty.mkdir()
+    monkeypatch.chdir(project)                      # `co-scientist` is started in the project
+    server = _the_servers_config(tmp_path)
 
-    told = _tools_listed_when_started_in(tmp_path, empty, {"COSCI_LAUNCH_DIR": str(project)})
-    untold = _tools_listed_when_started_in(tmp_path, empty, {})
+    told, stderr = _start_like_a_cli(server, empty, tmp_path)
+    assert "web_search" in told, stderr
 
-    assert "web_search" in told
+    env = {k: v for k, v in server["env"].items() if k != "COSCI_LAUNCH_DIR"}
+    untold, stderr = _start_like_a_cli({**server, "env": env}, empty, tmp_path)
+    assert untold, stderr                           # it started, so the next line means something
     assert "web_search" not in untold, "the key is only in the project's .env"
+
+
+def test_a_project_file_named_like_a_standard_module_does_not_stop_the_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex starts the server in its own directory, which is the person's project. `python -m`
+    puts that directory first on the import path, so a `json.py` there replaced the standard
+    library's and the server died, with no research tools and no error the person would see."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "json.py").write_text("raise SystemExit('the project json.py was imported')\n")
+    monkeypatch.chdir(project)
+    server = _the_servers_config(tmp_path)
+
+    tools, stderr = _start_like_a_cli(server, project, tmp_path)
+
+    assert "record_hypothesis" in tools, stderr
+
+
+def test_a_launch_directory_that_cannot_be_entered_is_reported(tmp_path: Path) -> None:
+    """The tools still run without it, but `web_search` is gone again: the person is told why."""
+    server = _the_servers_config(tmp_path)
+    env = {**server["env"], "COSCI_LAUNCH_DIR": str(tmp_path / "gone")}
+
+    tools, stderr = _start_like_a_cli({**server, "env": env}, tmp_path, tmp_path)
+
+    assert "record_hypothesis" in tools, stderr
+    assert "could not enter COSCI_LAUNCH_DIR" in stderr and "gone" in stderr
 
 
 # --------------------------------------------------------------------------- #
