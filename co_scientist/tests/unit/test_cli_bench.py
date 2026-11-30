@@ -304,7 +304,7 @@ def test_bench_exits_nonzero_when_the_judge_failed_every_match(
 
     assert result.exit_code == 1
     assert "judge: 2 failed, last error: 401 Unauthorized: invalid judge key" in result.output
-    assert "The judge failed on every match" in result.output
+    assert "The judge gave no valid verdict on any match (2 failed, 0 invalid)" in result.output
     assert "2 judge calls failed" in result.output          # in the table title
     assert "bnc_test.json" in result.output                 # the evidence is still on screen
 
@@ -321,8 +321,53 @@ def test_bench_shows_judge_failures_but_succeeds_when_some_matches_were_judged(
 
     assert result.exit_code == 0
     assert "judge: 1 failed, last error: 429 rate limited [red]" in result.output
-    assert "1 judge calls failed" in result.output
-    assert "The judge failed on every match" not in result.output
+    assert "1 judge call failed" in result.output
+    assert "The judge gave no valid verdict" not in result.output
+
+
+def test_bench_exits_nonzero_when_the_judge_named_no_winner_on_any_match(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    """Every verdict invalid moves no Elo: a table of starting ratings, and it used to exit 0."""
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+    run_bench.return_value = _outcome(matches_played=2, invalid_verdicts=2)
+
+    result = cli("bench", "G", *CANDIDATES, "--judge", "openrouter:openai/gpt-5")
+
+    assert result.exit_code == 1
+    assert "The judge gave no valid verdict on any match (0 failed, 2 invalid)" in result.output
+    assert "2 invalid verdicts" in result.output            # in the table title
+    assert "judge: " not in result.output                   # no failed call, so no error note
+    assert "bnc_test.json" in result.output                 # the evidence is still on screen
+
+
+def test_bench_exits_nonzero_when_every_judge_call_raised_or_named_no_winner(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+    run_bench.return_value = _outcome(
+        matches_played=1, invalid_verdicts=1, match_failures=1, last_match_error="503 overloaded",
+    )
+
+    result = cli("bench", "G", *CANDIDATES, "--judge", "openrouter:openai/gpt-5")
+
+    assert result.exit_code == 1
+    assert "The judge gave no valid verdict on any match (1 failed, 1 invalid)" in result.output
+    assert "1 invalid verdict, 1 judge call failed" in result.output
+    assert "judge: 1 failed, last error: 503 overloaded" in result.output
+
+
+def test_bench_shows_invalid_verdicts_but_succeeds_when_some_verdicts_were_valid(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+    run_bench.return_value = _outcome(matches_played=3, invalid_verdicts=1)
+
+    result = cli("bench", "G", *CANDIDATES, "--judge", "openrouter:openai/gpt-5")
+
+    assert result.exit_code == 0
+    assert "3 matches (1 invalid verdict)" in result.output
+    assert "The judge gave no valid verdict" not in result.output
 
 
 def test_bench_prints_the_artifact_path_and_gold_hits_verbatim(
@@ -357,6 +402,7 @@ def test_bench_without_errors_prints_no_error_notes(
     assert result.exit_code == 0
     assert "failed" not in result.output
     assert "last error" not in result.output
+    assert "invalid" not in result.output
     assert "judge" not in result.output
 
 

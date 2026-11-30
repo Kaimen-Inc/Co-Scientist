@@ -136,9 +136,13 @@ class _TournamentResult:
 
     A judge call that raises is counted and its error kept, not just logged: a
     judge that failed every call must not look like a tournament nobody played.
+    The same goes for a judge that answered every match without naming a winner.
     """
 
     n_matches: int = 0
+    """Matches the judge answered, valid or not: the rows added to `bench_matches`."""
+    n_invalid: int = 0
+    """Those answers that named no winner. They are stored, and move no Elo."""
     n_failures: int = 0
     last_error: str | None = None
 
@@ -150,11 +154,25 @@ class BenchOutcome:
     bench_id: str
     candidates: list[dict[str, Any]]
     matches_played: int
+    """Matches the judge answered, valid or not: the rows in `bench_matches`."""
     total_cost_usd: float
     artifact_path: str
     match_failures: int = 0
-    """Judge calls that raised. Matches the judge answered are `matches_played`."""
+    """Judge calls that raised."""
     last_match_error: str | None = None
+    invalid_verdicts: int = 0
+    """Matches the judge answered without naming a winner. They are part of
+    `matches_played`, and they move no Elo."""
+
+    @property
+    def compared_nothing(self) -> bool:
+        """The judge was asked and gave no valid verdict, so no Elo moved.
+
+        False when it was never asked, which is the case when fewer than two
+        candidates produced a hypothesis: nothing was left to judge.
+        """
+        asked = self.matches_played + self.match_failures
+        return asked > 0 and self.matches_played == self.invalid_verdicts
 
 
 # --------------------------------------------------------------------------- #
@@ -273,17 +291,27 @@ async def run_bench(
             bench_id_, goal, states, judge_provider, judge_model, n_matches,
             goldset=goldset,
             match_failures=tournament.n_failures, match_error=tournament.last_error,
+            invalid_verdicts=tournament.n_invalid,
         )
         artifact_path = await write_json(
             base_cfg, ses.id, "bench", bench_id_, summary
         )
+        outcome = BenchOutcome(
+            bench_id=bench_id_,
+            candidates=summary["candidates"],
+            matches_played=n_matches,
+            total_cost_usd=total_cost,
+            artifact_path=artifact_path,
+            match_failures=tournament.n_failures,
+            last_match_error=tournament.last_error,
+            invalid_verdicts=tournament.n_invalid,
+        )
         # A bench that compared nothing is not a success: no candidate produced a
-        # hypothesis, or the judge failed every call it was asked to make (it is
-        # only asked when two candidates have hypotheses). The artifact is still
+        # hypothesis, or the judge was asked and gave no valid verdict (it is only
+        # asked when two candidates have hypotheses). The artifact is still
         # written: it holds the errors.
-        judge_failed_every_call = tournament.n_failures > 0 and n_matches == 0
         produced = any(st.hypotheses for st in states)
-        status = "done" if produced and not judge_failed_every_call else "failed"
+        status = "done" if produced and not outcome.compared_nothing else "failed"
         await conn.execute(
             "UPDATE bench_runs SET status=?, artifact_path=?, updated_at=? WHERE id=?",
             (status, artifact_path, datetime.now(UTC).isoformat(), bench_id_),
@@ -297,15 +325,7 @@ async def run_bench(
             total_cost_usd=round(total_cost, 4),
         )
 
-        return BenchOutcome(
-            bench_id=bench_id_,
-            candidates=summary["candidates"],
-            matches_played=n_matches,
-            total_cost_usd=total_cost,
-            artifact_path=artifact_path,
-            match_failures=tournament.n_failures,
-            last_match_error=tournament.last_error,
-        )
+        return outcome
     except Exception as e:
         await _close_out_bench(conn, bench_id_, session_id, "failed")
         log.exception("bench_failed", err=str(e))
@@ -709,6 +729,7 @@ async def _run_cross_tournament(
             result.n_matches += 1
             if winner is None:
                 # invalid verdict — record but don't update Elo
+                result.n_invalid += 1
                 await _insert_match(
                     conn, bench_id_,
                     a_st, b_st, a_hyp, b_hyp,
@@ -963,6 +984,7 @@ def _build_summary(
     goldset: GoldSet | None = None,
     match_failures: int = 0,
     match_error: str | None = None,
+    invalid_verdicts: int = 0,
 ) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     goldset_size = len(goldset.entities) if goldset else 0
@@ -1015,6 +1037,7 @@ def _build_summary(
         "judge": f"{judge_provider}:{judge_model}",
         "n_matches": n_matches,
         "n_match_failures": match_failures,
+        "n_invalid_verdicts": invalid_verdicts,
         "match_error": match_error,
         "goldset": {
             "label": goldset.label,

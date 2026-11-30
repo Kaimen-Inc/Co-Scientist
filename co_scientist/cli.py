@@ -925,8 +925,17 @@ def bench_cmd(
     )
 
     title = f"Bench {outcome.bench_id} — {outcome.matches_played} matches"
+    # `matches_played` counts every match the judge answered, so say how many of
+    # those named no winner, and how many calls never got an answer at all.
+    problems = []
+    if outcome.invalid_verdicts:
+        n = outcome.invalid_verdicts
+        problems.append(f"{n} invalid verdict{'s' if n != 1 else ''}")
     if outcome.match_failures:
-        title += f" ({outcome.match_failures} judge calls failed)"
+        n = outcome.match_failures
+        problems.append(f"{n} judge call{'s' if n != 1 else ''} failed")
+    if problems:
+        title += f" ({', '.join(problems)})"
     if goldset is not None:
         title += f" • gold-set {goldset.label} (recall / {len(goldset.entities)})"
     tbl = Table(title=title)
@@ -991,9 +1000,11 @@ def bench_cmd(
             "[red]No candidate produced a hypothesis, so there is nothing to compare.[/red]"
         )
         raise typer.Exit(1)
-    if outcome.match_failures and not outcome.matches_played:
+    if outcome.compared_nothing:
         console.print(
-            "[red]The judge failed on every match, so the candidates were not compared.[/red]"
+            "[red]The judge gave no valid verdict on any match "
+            f"({outcome.match_failures} failed, {outcome.invalid_verdicts} invalid), "
+            "so the candidates were not compared.[/red]"
         )
         raise typer.Exit(1)
 
