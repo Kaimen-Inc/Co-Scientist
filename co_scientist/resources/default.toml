@@ -7,6 +7,9 @@
 
 [run]
 concurrency = 4
+# These two size the cost estimate (`co-scientist estimate`, and the line a run
+# starts with). No run stops at either: a run ends on wall_clock_seconds, the
+# budget, a stable ranking, or an empty queue.
 max_ideas = 60
 max_matches_per_idea = 12
 wall_clock_seconds = 7200            # 2h default
@@ -16,7 +19,7 @@ budget_tokens = 5_000_000
 # Under claude_cli / codex_cli it is not a spend gate: a subscription has no
 # marginal per-call price. The CLI reports an equivalent API cost per call and
 # this caps that gauge, which still catches a runaway session. There the real
-# limits are wall_clock_seconds and max_ideas.
+# limit is wall_clock_seconds.
 budget_usd = 25.0
 
 [storage]
@@ -58,14 +61,14 @@ elo_stability_eps = 25.0
 match_snapshot_every = 10
 # Guards: elo_stable cannot fire until these thresholds are met.
 # Default 0 = disabled (preserves original behaviour).
-# Deep runs should set min_ideas_before_stable >= max_ideas / 2.
+# Deep runs should set min_ideas_before_stable to about half the ideas they expect to make.
 min_ideas_before_stable = 0
 min_matches_before_stable = 0
 
 [evolution]
 # Minimum number of *mature* hypotheses (>= 3 matches played) before the
 # supervisor schedules an evolution pass.  Lower this for deep runs where
-# the pool size is larger than the default 60-idea session.
+# the pool grows larger than a default run's.
 min_mature = 20
 # How many top hypotheses to evolve per idle pass.
 top_k = 5

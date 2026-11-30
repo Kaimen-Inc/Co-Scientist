@@ -20,6 +20,18 @@ def test_estimate_emits_warning_when_budget_too_low() -> None:
     assert est.warning is not None and "exceeds" in est.warning
 
 
+def test_the_over_budget_warning_names_what_a_run_obeys() -> None:
+    """No run stops at `max_ideas` or `max_matches_per_idea`, so lowering them only
+    lowers the estimate: the warning must not send the user to them."""
+    cfg = Config()
+    cfg.run.budget_usd = 1.0
+    warning = estimate(cfg).warning
+    assert warning is not None
+    assert "--budget-usd" in warning
+    assert "max_ideas" not in warning
+    assert "max_matches_per_idea" not in warning
+
+
 def test_estimate_no_warning_when_budget_generous() -> None:
     cfg = Config()
     cfg.run.budget_usd = 9999.0

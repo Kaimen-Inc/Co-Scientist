@@ -478,10 +478,9 @@ def run(
 
     est = _estimate(cfg)
     console.print(
-        f"[dim]Pre-flight estimate: ${est.total_usd:.2f} "
-        f"(budget ${cfg.run.budget_usd:.2f}, "
-        f"max_ideas={cfg.run.max_ideas}, "
-        f"max_matches_per_idea={cfg.run.max_matches_per_idea})[/dim]"
+        f"[dim]Pre-flight estimate: ${est.total_usd:.2f} for "
+        f"{cfg.run.max_ideas} ideas and {cfg.run.max_matches_per_idea} matches each "
+        f"(budget ${cfg.run.budget_usd:.2f})[/dim]"
     )
     if est.warning:
         console.print(f"[yellow]{est.warning}[/yellow]")

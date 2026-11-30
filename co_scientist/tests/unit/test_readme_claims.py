@@ -121,3 +121,21 @@ def test_cli_module_docstring_names_every_command() -> None:
     missing = [name for name in get_group(app).commands if name not in (cli.__doc__ or "")]
     assert not missing
     assert "M3" not in (cli.__doc__ or "")
+
+
+def test_nothing_calls_max_ideas_a_limit_of_a_run() -> None:
+    """No run stops at `max_ideas` or `max_matches_per_idea`: they size the cost estimate.
+    The README and default.toml said they were the real limits under a subscription."""
+    from co_scientist.config import RESOURCES_DIR
+
+    for name, text in (
+        ("README.md", _readme()),
+        ("default.toml", (RESOURCES_DIR / "default.toml").read_text(encoding="utf-8")),
+    ):
+        flat = " ".join(text.replace("#", " ").split())
+        assert "limits are `wall_clock_seconds` and `max_ideas`" not in flat, name
+        assert "limits are wall_clock_seconds and max_ideas" not in flat, name
+        # Comments that treated a run as having `max_ideas` ideas.
+        assert "max_ideas / 2" not in flat, name
+        assert "60-idea session" not in flat, name
+

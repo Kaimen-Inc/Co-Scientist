@@ -403,11 +403,12 @@ that server and lands in your transcripts.
   multi-hour window, so rate-limit backoff starts at 30s and grows to 10min
   ([`llm/retry.py`](co_scientist/llm/retry.py)) instead of the seconds an API
   429 deserves.
-- **`budget_usd` is not a spend gate here.** Nothing is billed per token under
-  a subscription. The CLI reports an equivalent API cost per call and
-  `budget_usd` caps that gauge, which still catches a runaway session. The real
-  limits are `wall_clock_seconds` and `max_ideas`. Under an API provider
-  `budget_usd` is real money again.
+- **`budget_usd` is not a spend gate here.**
+  Nothing is billed per token under a subscription.
+  The CLI reports an equivalent API cost per call and `budget_usd` caps that gauge, which still catches a runaway session.
+  The real limit is `wall_clock_seconds`.
+  Nothing stops a run at `max_ideas`, which only sizes what `co-scientist estimate` assumes.
+  Under an API provider `budget_usd` is real money again.
 - **Codex model entitlement is a real gate.** A ChatGPT account that is not
   entitled to the model you name fails the run with
   `"model is not supported when using Codex with a ChatGPT account"`. Check
