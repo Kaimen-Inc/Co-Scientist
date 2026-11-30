@@ -165,7 +165,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                     "session": session,
                     "h": h,
                     "reviews": reviews,
-                    "full_text_html": render_markdown(h.full_text or ""),
+                    "full_text_html": await asyncio.to_thread(
+                        render_markdown, h.full_text or ""
+                    ),
                 },
             )
         finally:
@@ -199,7 +201,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                 "overview.html",
                 {
                     "session": session,
-                    "overview_html": render_markdown(overview_md),
+                    "overview_html": await asyncio.to_thread(render_markdown, overview_md),
                     "overview_md": overview_md,
                 },
             )

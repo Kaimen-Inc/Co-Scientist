@@ -7,9 +7,11 @@ values. The Supervisor is stubbed so no session ever runs a model.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from datetime import UTC, datetime
+from html import unescape
 from typing import Any
 
 import pytest
@@ -19,9 +21,10 @@ from structlog.testing import capture_logs
 
 from co_scientist.config import Config, RunCfg
 from co_scientist.logging import bind
-from co_scientist.models import ResearchPlan, Session
+from co_scientist.models import Hypothesis, ResearchPlan, Session
 from co_scientist.storage import db as db_mod
 from co_scientist.storage.repos import feedback as fb_repo
+from co_scientist.storage.repos import hypotheses as hyp_repo
 from co_scientist.storage.repos import sessions as sess_repo
 from co_scientist.web.app import create_app
 
@@ -342,6 +345,93 @@ def test_run_that_fails_before_a_session_exists_is_only_logged(
         client.post("/sessions/new", data={"goal": "g"}, follow_redirects=False)
         assert _wait_for(lambda: any(e["event"] == "background_run_failed" for e in logs))
     assert bus.events == []
+
+
+# --------------------------------------------------------------------------- #
+# model-authored markdown reaches the browser through `| safe`
+
+HOSTILE_MD = (
+    "# Title\n\n"
+    "- [Primary source](JavaScript:fetch('/sessions/new',{method:'POST',body:'goal=x&budget_usd=1e9'}))\n"
+    '- <a href="java&#9;script:alert(document.domain)">second link</a>\n'
+    "- [fine](https://example.org/paper)\n"
+)
+COSTLY_MD = "`" * 5_000 + "\n<script>alert(1)</script>"
+
+
+@pytest_asyncio.fixture
+async def pages(tmp_cfg: Config) -> dict[str, str]:
+    """A session whose hypothesis and final overview carry hostile markdown."""
+    sid = "ses_pages"
+    rel = f"artifacts/{sid}/overview.md"
+    (tmp_cfg.data_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_cfg.data_dir / rel).write_text(HOSTILE_MD, encoding="utf-8")
+    now = datetime.now(UTC)
+    conn = await db_mod.connect(tmp_cfg)
+    try:
+        await sess_repo.insert(conn, Session(
+            id=sid, created_at=now, updated_at=now, status="done", research_goal="g",
+            research_plan=ResearchPlan(objective="g"), config_snapshot={},
+            budget_tokens=1000, budget_usd=1.0, final_overview=rel,
+        ))
+        for hid, text in (("hyp_hostile", HOSTILE_MD), ("hyp_costly", COSTLY_MD)):
+            await hyp_repo.insert(conn, Hypothesis(
+                id=hid, session_id=sid, created_at=now, created_by="generation",
+                strategy="literature", title="t", summary="s", full_text=text,
+                artifact_path="x",
+            ))
+    finally:
+        await conn.close()
+    return {
+        "hypothesis": f"/sessions/{sid}/hypotheses/hyp_hostile",
+        "overview": f"/sessions/{sid}/overview",
+        "costly": f"/sessions/{sid}/hypotheses/hyp_costly",
+    }
+
+
+def _scheme(href: str) -> str:
+    h = re.sub(r"[\t\r\n]", "", href).strip("".join(chr(i) for i in range(0x21)))
+    m = re.match(r"([a-z][a-z0-9+.\-]*):", h, re.IGNORECASE)
+    return m[1].lower() if m else ""
+
+
+@pytest.mark.parametrize("page", ["hypothesis", "overview"])
+def test_hostile_markdown_never_becomes_a_live_script_link(
+    client: TestClient, pages: dict[str, str], page: str
+) -> None:
+    html = client.get(pages[page]).text
+    hrefs = [unescape(h) for h in re.findall(r'<a [^>]*?href="([^"]*)"', html)]
+    assert "https://example.org/paper" in hrefs          # the honest link survives
+    assert [h for h in hrefs if _scheme(h) not in ("", "http", "https", "mailto")] == []
+
+
+@pytest.mark.parametrize("page", ["hypothesis", "overview"])
+def test_markdown_is_rendered_off_the_event_loop(
+    client: TestClient, pages: dict[str, str], monkeypatch: pytest.MonkeyPatch, page: str
+) -> None:
+    where: list[str] = []
+
+    def spy(text: str) -> str:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            where.append("worker thread")
+        else:
+            where.append("event loop")
+        return "<p>rendered</p>"
+
+    monkeypatch.setattr("co_scientist.web.app.render_markdown", spy)
+    assert client.get(pages[page]).status_code == 200
+    assert where == ["worker thread"]
+
+
+def test_a_pathological_hypothesis_page_is_served_as_escaped_text(
+    client: TestClient, pages: dict[str, str]
+) -> None:
+    r = client.get(pages["costly"])
+    assert r.status_code == 200
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in r.text
+    assert "<script>alert(1)" not in r.text
 
 
 # --------------------------------------------------------------------------- #
