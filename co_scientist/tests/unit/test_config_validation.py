@@ -252,6 +252,19 @@ def test_the_limit_itself_is_allowed(tmp_path: Path, dotted: str, value: str) ->
     assert getattr(getattr(cfg, section), key) == tomllib.loads(f"v = {value}")["v"]
 
 
+@pytest.mark.parametrize("value", ['""', '"   "', '"\\t"'])
+def test_a_blank_web_ui_host_is_rejected(tmp_path: Path, value: str) -> None:
+    """An empty host is not "unset": handed to the server it binds every interface, and
+    the dashboard it serves has no login."""
+    _assert_rejected(tmp_path, "web_ui.host", value)
+
+
+def test_the_whitespace_around_the_web_ui_host_is_not_part_of_it(tmp_path: Path) -> None:
+    cfg = load_config(_overlay(tmp_path, '[web_ui]\nhost = " 0.0.0.0 "\n'))
+
+    assert cfg.web_ui.host == "0.0.0.0"
+
+
 def test_every_problem_in_one_file_is_reported_with_its_bound(tmp_path: Path) -> None:
     overlay = _overlay(tmp_path, "[run]\nbudget_usd = nan\nconcurrency = 0\n")
 

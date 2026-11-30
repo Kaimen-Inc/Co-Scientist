@@ -19,6 +19,7 @@ from pydantic import (
     Field,
     NonNegativeInt,
     PositiveInt,
+    StringConstraints,
     ValidationError,
     field_validator,
 )
@@ -60,6 +61,10 @@ class _Section(BaseModel):
 # (`full_recluster_every_matches`) or crashes on the first retry (a negative `cap_ms`).
 _Fraction = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 _NonNegativeFloat = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+# An empty host is not "unset": handed to the server it binds every interface, and the
+# dashboard it serves has no login. `serve --host` refuses a blank one on the option;
+# this is the same rule for the config file.
+_Host = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 def _lowered(value: Any) -> Any:
@@ -435,7 +440,7 @@ class LLMCfg(_Section):
 
 
 class WebUICfg(_Section):
-    host: str = "127.0.0.1"
+    host: _Host = "127.0.0.1"
     port: int = Field(default=7878, ge=1, le=65535)
 
 

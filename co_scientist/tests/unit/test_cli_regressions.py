@@ -875,6 +875,24 @@ def test_serve_refuses_a_port_or_host_that_cannot_be_bound(
     assert served == {}
 
 
+@pytest.mark.parametrize("host", ['""', '"   "'])
+def test_serve_refuses_a_blank_host_from_the_config_file(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    """The `--host` check sits on the option, so a blank `[web_ui] host` went round it
+    and `serve` bound every interface of a dashboard that has no login."""
+    served = _spy_on_uvicorn(monkeypatch)
+    h.overlay.write_text(
+        h.overlay.read_text(encoding="utf-8") + f"\n[web_ui]\nhost = {host}\n", encoding="utf-8"
+    )
+
+    result = h.invoke("serve")
+
+    assert_exit(result, 2)
+    assert "web_ui.host" in flat(result.output)
+    assert served == {}
+
+
 def test_run_applies_migrations_before_the_supervisor_starts(
     h: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
