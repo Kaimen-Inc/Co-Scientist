@@ -709,8 +709,7 @@ async def test_abort_stops_running_tasks_without_waiting_for_them(
     tracker = StabilityTracker(k=5, n=3, eps=0.0, min_ideas=1, min_matches=1)
 
     loop = asyncio.create_task(Supervisor(tmp_cfg)._main_loop(conn, deps, session, tracker))
-    while agent.started < tmp_cfg.run.concurrency:
-        await asyncio.sleep(0.01)
+    await _until(lambda: agent.started >= tmp_cfg.run.concurrency)
     cli = await db_mod.connect(tmp_cfg)       # `co-scientist abort` is another process
     try:
         await sess_repo.set_status(cli, SID, "aborted")
