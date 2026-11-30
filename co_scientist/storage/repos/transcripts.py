@@ -37,3 +37,26 @@ async def usage_summary(conn: aiosqlite.Connection, session_id: str) -> dict[str
     ) as cur:
         row = await cur.fetchone()
     return dict(row) if row else {}
+
+
+async def usage_by_agent(
+    conn: aiosqlite.Connection, session_id: str
+) -> dict[str, dict[str, float | int]]:
+    """What each agent has spent in the session, summed over its calls' transcripts."""
+    async with conn.execute(
+        """SELECT agent,
+                  COALESCE(SUM(input_tokens),0)  AS input_tokens,
+                  COALESCE(SUM(output_tokens),0) AS output_tokens,
+                  COALESCE(SUM(cost_usd),0.0)    AS cost_usd
+             FROM transcripts WHERE session_id=? GROUP BY agent""",
+        (session_id,),
+    ) as cur:
+        rows = await cur.fetchall()
+    return {
+        r["agent"]: {
+            "input_tokens": r["input_tokens"],
+            "output_tokens": r["output_tokens"],
+            "cost_usd": r["cost_usd"],
+        }
+        for r in rows
+    }

@@ -163,6 +163,26 @@ async def cancel_unfinished_for_session(conn: aiosqlite.Connection, session_id: 
     return n
 
 
+async def dead_letter_unfinished(
+    conn: aiosqlite.Connection, session_id: str, action: str, error: str
+) -> int:
+    """End the session's unfinished tasks of one action `dead`, with `error` as the reason.
+
+    For work that must not be picked up again. Unlike `cancel_unfinished_for_session`
+    this is final: `requeue_cancelled` leaves a dead task alone, and so does a lease
+    reclaim. Returns how many were settled.
+    """
+    cur = await conn.execute(
+        """UPDATE tasks SET status='dead', last_error=?, finished_at=?
+            WHERE session_id=? AND action=?
+              AND status IN ('pending','leased','in_progress','cancelled')""",
+        (error[:4000], _now(), session_id, action),
+    )
+    n = cur.rowcount
+    await conn.commit()
+    return n
+
+
 async def requeue_cancelled(conn: aiosqlite.Connection, session_id: str) -> int:
     """Put back the tasks finalizing cancelled, so a resumed session runs them.
 

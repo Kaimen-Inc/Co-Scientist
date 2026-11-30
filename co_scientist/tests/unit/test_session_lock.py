@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from structlog.testing import capture_logs
 
 from co_scientist.config import Config, StorageCfg
 from co_scientist.storage import session_lock
@@ -95,15 +96,28 @@ def test_a_file_system_without_flock_runs_unfenced_instead_of_not_at_all(
     monkeypatch.setattr(session_lock.fcntl, "flock", no_locks)
     first, second = SessionLock(cfg, "ses_a"), SessionLock(cfg, "ses_a")
 
-    assert first.acquire() is True
-    assert second.acquire() is True
+    with capture_logs() as logs:
+        assert first.acquire() is True
+        assert second.acquire() is True
+
+    assert [e["event"] for e in logs] == ["session_lock_unavailable"] * 2
+    assert "No locks available" in logs[0]["err"]
 
 
-def test_a_platform_without_fcntl_runs_unfenced(
+def test_a_platform_without_fcntl_runs_unfenced_and_says_so(
     cfg: Config, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Two loops on one queue run, and pay for, every task twice, which is what the lock
+    is for. Without a word in the log nobody running `resume` on such a platform knows
+    that nothing stops them."""
     monkeypatch.setattr(session_lock, "fcntl", None)
     first, second = SessionLock(cfg, "ses_a"), SessionLock(cfg, "ses_a")
 
-    assert first.acquire() is True
-    assert second.acquire() is True
+    with capture_logs() as logs:
+        assert first.acquire() is True
+        assert second.acquire() is True
+
+    assert [e["event"] for e in logs] == ["session_lock_unavailable"] * 2
+    assert logs[0]["session_id"] == "ses_a"
+    assert logs[0]["log_level"] == "warning"
+    assert "no flock" in logs[0]["err"]

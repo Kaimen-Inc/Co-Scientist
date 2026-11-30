@@ -15,11 +15,13 @@ from typing import Any, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
+from structlog.testing import capture_logs
 
 from co_scientist import ids
 from co_scientist.agents import supervisor as supervisor_mod
 from co_scientist.agents.base import AgentDeps
 from co_scientist.agents.supervisor import NotResumable, Supervisor
+from co_scientist.llm.budgets import BudgetExceeded, TokenBudget
 from co_scientist.models import (
     Hypothesis,
     ResearchPlan,
@@ -255,6 +257,110 @@ async def test_a_benchs_private_session_cannot_be_resumed(conn, at_loop_entry) -
     assert await task_repo.count_by_status(conn, SID) == {"cancelled": 1}
     session = await sess_repo.fetch(conn, SID)
     assert session is not None and session.status == "done"
+
+
+async def _spent(conn, agent: str, usd: float, *, tokens: int = 1_500) -> None:
+    """One paid call by `agent`, recorded the way the model clients do."""
+    await transcripts_repo.insert(conn, Transcript(
+        id=ids.transcript_id(), session_id=SID, task_id=None, agent=agent, action="a",
+        model="m", input_tokens=tokens - 500, output_tokens=500, cost_usd=usd,
+        started_at=_now(), finished_at=_now(), artifact_path="t.json",
+    ))
+    await sess_repo.add_usage(conn, SID, tokens, usd)
+
+
+class _AdmittingLLM:
+    """A model client that asks the budget first, as the real ones do."""
+
+    def __init__(self, budget: TokenBudget) -> None:
+        self.budget = budget
+        self.paid_calls = 0
+
+    async def call(self, spec: Any, ctx: Any) -> Any:
+        await self.budget.admit(ctx.agent, est_tokens=1_000, est_usd=10.0)
+        self.paid_calls += 1
+        return MagicMock()
+
+
+class _PaidMetaReview:
+    """The final overview, reduced to the model call it makes."""
+
+    def __init__(self, deps: AgentDeps) -> None:
+        self.deps = deps
+
+    async def execute(self, task: Task) -> TaskResult:
+        ctx = MagicMock(agent="metareview")
+        await self.deps.llm.call(MagicMock(), ctx)
+        return TaskResult(kind="final_overview_generated", extra={"overview_path": "o.md"})
+
+
+async def test_a_resumed_run_starts_from_what_the_session_already_spent(
+    tmp_cfg, conn, monkeypatch
+) -> None:
+    """The spend caps are counted in memory, so a new process began with an empty
+    ledger: a session resumed at 99 of 100 USD admitted every call as if nothing had
+    been spent, and each agent's share began again from nothing."""
+    await _session(conn)
+    await _task(conn, "k1")
+    await _spent(conn, "generation", 60.0)
+    await _spent(conn, "ranking", 39.0)
+    budgets: list[TokenBudget] = []
+
+    def provider(cfg: Any, *, db: Any, budget: TokenBudget) -> Any:
+        budgets.append(budget)
+        return MagicMock()
+
+    monkeypatch.setattr(supervisor_mod, "get_provider", provider)
+
+    async def idle_loop(self, *args: Any, **kwargs: Any) -> StopReason:
+        return StopReason.IDLE
+
+    async def no_finalize(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(Supervisor, "_main_loop", idle_loop)
+    monkeypatch.setattr(Supervisor, "_finalize", no_finalize)
+
+    await Supervisor(tmp_cfg).run_session("", resume_session_id=SID)
+
+    (budget,) = budgets
+    snap = budget.snapshot()
+    assert snap["_global"]["used_usd"] == pytest.approx(99.0)
+    assert snap["_global"]["used_tokens"] == 3_000
+    assert snap["generation"]["used_usd"] == pytest.approx(60.0)
+    assert snap["ranking"]["used_usd"] == pytest.approx(39.0)
+    with pytest.raises(BudgetExceeded, match="session budget exhausted"):
+        await budget.admit("evolution", est_tokens=1_000, est_usd=2.0)
+    with pytest.raises(BudgetExceeded, match="share exhausted"):
+        await budget.admit("generation", est_tokens=1, est_usd=0.01)
+
+
+async def test_a_session_resumed_out_of_budget_makes_no_paid_overview_call(
+    tmp_cfg, conn, monkeypatch
+) -> None:
+    """`should_stop` reads the spend from the database, so the loop ended at once, but
+    the final overview was admitted against an empty ledger and paid for, over the limit.
+    It ends as it does in a run that hits its budget: the plain overview stands in."""
+    await _session(conn)
+    await _task(conn, "k1")
+    await _spent(conn, "generation", 100.0)
+    llms: list[_AdmittingLLM] = []
+
+    def provider(cfg: Any, *, db: Any, budget: TokenBudget) -> _AdmittingLLM:
+        llms.append(_AdmittingLLM(budget))
+        return llms[-1]
+
+    monkeypatch.setattr(supervisor_mod, "get_provider", provider)
+    monkeypatch.setattr(supervisor_mod, "MetaReviewAgent", _PaidMetaReview)
+
+    await asyncio.wait_for(Supervisor(tmp_cfg).run_session("", resume_session_id=SID), timeout=10)
+
+    (llm,) = llms
+    assert llm.paid_calls == 0, "a call was paid for over the session's limit"
+    final = await sess_repo.fetch(conn, SID)
+    assert final is not None and final.status == "done"
+    assert final.final_overview, "the plain overview stands in"
+    assert final.budget_used_usd == pytest.approx(100.0)
 
 
 async def test_a_resumed_session_is_locked_while_it_runs_and_free_after(
@@ -502,6 +608,64 @@ async def test_a_task_whose_connection_never_opens_ends_dead_with_the_reason(
     assert _errors(spawned) == []
 
 
+async def test_a_failure_the_main_connection_cannot_record_is_logged(
+    tmp_cfg, conn, monkeypatch, spawned
+) -> None:
+    """The task's connection would not open, and the main one cannot record the failure
+    either. The failure used to be swallowed: the row stays `leased` (nothing in a running
+    loop takes it back, only `resume` does) and no line says why."""
+    session = await _session(conn)
+    await _task(conn, "k1")
+    agent = _QuickAgent()
+    monkeypatch.setattr(Supervisor, "_build_agents", lambda self, deps: {"generation": agent})
+
+    async def connect(cfg):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    async def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db_mod, "connect", connect)
+    monkeypatch.setattr(task_repo, "fail", fail)
+
+    with capture_logs() as logs:
+        assert await _run_loop(tmp_cfg, conn, session) == StopReason.IDLE
+
+    assert agent.ran == 0
+    assert await task_repo.count_by_status(conn, SID) == {"leased": 1}
+    (lost,) = [entry for entry in logs if entry["event"] == "task_failure_not_recorded"]
+    assert "database is locked" in lost["err"]
+    assert "unable to open database file" in lost["failure"]
+    assert lost["task_id"]
+    assert _errors(spawned) == []
+
+
+async def test_a_bookkeeping_failure_the_task_connection_cannot_record_is_logged(
+    tmp_cfg, conn, monkeypatch, spawned
+) -> None:
+    session = await _session(conn)
+    await _task(conn, "k1")
+    monkeypatch.setattr(Supervisor, "_build_agents", lambda self, deps: {"generation": _QuickAgent()})
+
+    async def broken_follow_ups(self, *args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    async def fail(*args, **kwargs):
+        raise OSError("disk I/O error")
+
+    monkeypatch.setattr(Supervisor, "_apply_follow_ups", broken_follow_ups)
+    monkeypatch.setattr(task_repo, "fail", fail)
+
+    with capture_logs() as logs:
+        assert await _run_loop(tmp_cfg, conn, session) == StopReason.IDLE
+
+    assert await task_repo.count_by_status(conn, SID) == {"in_progress": 1}
+    (lost,) = [entry for entry in logs if entry["event"] == "task_failure_not_recorded"]
+    assert "disk I/O error" in lost["err"]
+    assert "database is locked" in lost["failure"]
+    assert _errors(spawned) == []
+
+
 async def test_a_connection_that_will_not_close_does_not_end_the_task_in_error(
     tmp_cfg, conn, monkeypatch, spawned
 ) -> None:
@@ -617,6 +781,60 @@ async def test_a_failed_final_overview_is_dead_lettered_not_requeued(
         row = await cur.fetchone()
     assert row["attempts"] == 1
     assert "model unavailable" in row["last_error"]
+
+
+class _InterruptedMetaReview:
+    """Ctrl-C while the overview is written: the model call is cancelled."""
+
+    def __init__(self, deps: AgentDeps) -> None:
+        self.deps = deps
+
+    async def execute(self, task: Task) -> TaskResult:
+        raise asyncio.CancelledError
+
+
+class _SpyAgent:
+    """The agent the main loop runs tasks on; records the actions it is given."""
+
+    def __init__(self) -> None:
+        self.actions: list[str] = []
+
+    async def execute(self, task: Task) -> TaskResult:
+        self.actions.append(task.action)
+        return TaskResult(kind="noop")
+
+
+async def test_an_overview_interrupted_by_ctrl_c_is_not_run_again_by_the_next_resume(
+    tmp_cfg, conn, monkeypatch
+) -> None:
+    """`_finalize` settles the overview task when the call raises an Exception, but
+    Ctrl-C (CancelledError) or a kill leaves it `in_progress`. `resume` took it back
+    as a pending task at priority 1, so the new loop claimed it before any research:
+    a paid high-thinking call whose result is dropped, as the run writes its own
+    overview when it ends."""
+    monkeypatch.setattr(supervisor_mod, "_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(supervisor_mod, "get_provider", lambda *a, **k: MagicMock())
+    await _session(conn)
+    generated = await _task(conn, "generated")
+    await task_repo.complete(conn, generated)
+    session = await sess_repo.fetch(conn, SID)
+    assert session is not None
+    deps = AgentDeps(cfg=tmp_cfg, db=conn, llm=MagicMock(), tools=MagicMock())
+    monkeypatch.setattr(supervisor_mod, "MetaReviewAgent", _InterruptedMetaReview)
+    with pytest.raises(asyncio.CancelledError):
+        await Supervisor(tmp_cfg)._finalize(conn, deps, session, StopReason.ELO_STABLE)
+    assert await task_repo.count_by_status(conn, SID) == {"done": 1, "in_progress": 1}
+
+    spy = _SpyAgent()
+    _FakeMetaReview.runs = []
+    monkeypatch.setattr(supervisor_mod, "MetaReviewAgent", _FakeMetaReview)
+    monkeypatch.setattr(Supervisor, "_build_agents", lambda self, deps: {"metareview": spy})
+    await asyncio.wait_for(Supervisor(tmp_cfg).run_session("", resume_session_id=SID), timeout=10)
+
+    assert spy.actions == [], "the loop ran the overview task the interrupted run left"
+    assert len(_FakeMetaReview.runs) == 1, "one overview, written when the resumed run ends"
+    final = await sess_repo.fetch(conn, SID)
+    assert final is not None and final.status == "done" and final.final_overview
 
 
 class _AbortedWhileWriting(_FakeMetaReview):

@@ -46,6 +46,11 @@ class SessionLock:
         if self._fd is not None:
             return True
         if fcntl is None:
+            # Windows: nothing stops `resume` from starting a second loop beside a live run.
+            log.warning(
+                "session_lock_unavailable", session_id=self.session_id,
+                err="no flock on this platform",
+            )
             return True
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # The descriptor is not inherited by child processes (Python's default), so

@@ -16,6 +16,7 @@ from co_scientist.models import (
     Session,
     SystemFeedback,
     Task,
+    Transcript,
 )
 from co_scientist.models.hypothesis import HypothesisState
 from co_scientist.storage import db as db_mod
@@ -33,6 +34,9 @@ from co_scientist.storage.repos import (
 )
 from co_scientist.storage.repos import (
     tasks as task_repo,
+)
+from co_scientist.storage.repos import (
+    transcripts as transcripts_repo,
 )
 
 
@@ -78,6 +82,23 @@ async def test_mark_done_ends_a_session_but_never_undoes_an_abort(
     session = await sess_repo.fetch(conn, s.id)
     assert session is not None and session.status == after
     assert await sess_repo.mark_done(conn, "ses_missing") is False
+
+
+@pytest.mark.asyncio
+async def test_set_status_takes_a_collection_of_statuses_not_a_bare_string(conn) -> None:
+    """`tuple("aborted")` is eight one-letter statuses, so a bare string matched nothing
+    and the call returned False, as if the session were in another status or absent."""
+    s = await _make_session(conn)
+    await sess_repo.set_status(conn, s.id, "aborted")
+
+    with pytest.raises(TypeError, match="allowed_from"):
+        await sess_repo.set_status(conn, s.id, "paused", allowed_from="aborted")
+
+    assert await sess_repo.set_status(conn, s.id, "paused", allowed_from=("aborted",)) is True
+    assert await sess_repo.set_status(conn, s.id, "done", allowed_from=["running"]) is False
+    assert await sess_repo.set_status(conn, s.id, "done", allowed_from=()) is False
+    session = await sess_repo.fetch(conn, s.id)
+    assert session is not None and session.status == "paused"
 
 
 @pytest.mark.asyncio
@@ -266,6 +287,69 @@ async def test_a_task_for_an_unknown_session_is_an_error_not_a_duplicate(conn) -
     that could not be stored at all was reported as already queued."""
     with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
         await task_repo.enqueue(conn, _task("ses_missing", "k"))
+
+
+@pytest.mark.asyncio
+async def test_dead_lettering_ends_the_unfinished_tasks_of_one_action_for_good(conn) -> None:
+    """Only the unfinished tasks of the named action in the named session end `dead`,
+    and nothing takes one back: a lease reclaim and `requeue_cancelled` leave it be."""
+    s = await _make_session(conn)
+    other_session = await _make_session(conn, "ses_other")
+    overview = "GenerateFinalResearchOverview"
+    unfinished = ("pending", "leased", "in_progress", "cancelled")
+    finished = ("done", "dead", "failed")
+    for status in (*unfinished, *finished):
+        task = _task(s.id, status).model_copy(update={"action": overview})
+        assert await task_repo.enqueue(conn, task)
+        await conn.execute("UPDATE tasks SET status=? WHERE id=?", (status, task.id))
+    assert await task_repo.enqueue(conn, _task(s.id, "another-action"))
+    foreign = _task(other_session.id, "another-session").model_copy(update={"action": overview})
+    assert await task_repo.enqueue(conn, foreign)
+    await conn.commit()
+
+    assert await task_repo.dead_letter_unfinished(conn, s.id, overview, "gave up") == 4
+
+    async with conn.execute(
+        "SELECT idempotency_key, status, last_error, finished_at FROM tasks"
+    ) as cur:
+        rows = {r["idempotency_key"]: r for r in await cur.fetchall()}
+    for status in unfinished:
+        assert rows[status]["status"] == "dead"
+        assert rows[status]["last_error"] == "gave up"
+        assert rows[status]["finished_at"] is not None
+    for status in finished:
+        assert rows[status]["status"] == status and rows[status]["last_error"] is None
+    assert rows["another-action"]["status"] == "pending"
+    assert rows["another-session"]["status"] == "pending"
+    assert await task_repo.requeue_cancelled(conn, s.id) == 0
+    assert await task_repo.reclaim_expired_leases(conn, s.id, expired_only=False) == {
+        "requeued": 0, "dead": 0,
+    }
+    assert await task_repo.dead_letter_unfinished(conn, s.id, overview, "again") == 0
+
+
+@pytest.mark.asyncio
+async def test_usage_by_agent_sums_each_agents_calls_in_one_session(conn) -> None:
+    s = await _make_session(conn)
+    other = await _make_session(conn, "ses_other")
+
+    async def call(session_id: str, agent: str, *, inp: int, out: int, usd: float) -> None:
+        await transcripts_repo.insert(conn, Transcript(
+            id=ids.transcript_id(), session_id=session_id, task_id=None, agent=agent,
+            action="a", model="m", input_tokens=inp, output_tokens=out, cost_usd=usd,
+            started_at=_now(), finished_at=_now(), artifact_path="t.json",
+        ))
+
+    await call(s.id, "generation", inp=100, out=10, usd=0.5)
+    await call(s.id, "generation", inp=200, out=20, usd=0.25)
+    await call(s.id, "ranking", inp=5, out=1, usd=0.125)
+    await call(other.id, "generation", inp=9_999, out=9_999, usd=99.0)
+
+    assert await transcripts_repo.usage_by_agent(conn, s.id) == {
+        "generation": {"input_tokens": 300, "output_tokens": 30, "cost_usd": 0.75},
+        "ranking": {"input_tokens": 5, "output_tokens": 1, "cost_usd": 0.125},
+    }
+    assert await transcripts_repo.usage_by_agent(conn, "ses_nobody") == {}
 
 
 @pytest.mark.asyncio

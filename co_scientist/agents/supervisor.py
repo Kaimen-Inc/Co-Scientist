@@ -22,7 +22,7 @@ import json
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Final
 
 import aiosqlite
 
@@ -54,6 +54,7 @@ from ..storage.repos import hypotheses as hyp_repo
 from ..storage.repos import reviews as rev_repo
 from ..storage.repos import sessions as sess_repo
 from ..storage.repos import tasks as task_repo
+from ..storage.repos import transcripts as transcripts_repo
 from ..storage.session_lock import SessionBusy, SessionLock
 from ..tools.registry import ToolRegistry
 from .base import AgentDeps, BaseAgent
@@ -76,6 +77,9 @@ _MAX_IDLE_ATTEMPTS = 3
 _POLL_SECONDS = 2.0
 # How long cancelled tasks get to clean up (kill a CLI child, close a connection).
 _CANCEL_GRACE_SECONDS = 30.0
+
+# Run by `_finalize` itself, once per finalization, and never by the main loop.
+_FINAL_OVERVIEW: Final = "GenerateFinalResearchOverview"
 
 
 async def _require_session(conn: aiosqlite.Connection, session_id: str) -> Session:
@@ -152,6 +156,7 @@ class Supervisor:
                     budget_tokens=session.budget_tokens,
                     budget_usd=session.budget_usd,
                 )
+                await self._restore_spend(conn, budget, session.id)
                 llm = get_provider(self.cfg, db=conn, budget=budget)
                 tools = ToolRegistry(self.cfg).discover()
                 deps = AgentDeps(cfg=self.cfg, db=conn, llm=llm, tools=tools)
@@ -180,6 +185,26 @@ class Supervisor:
             if lock is not None:
                 lock.release()
             await conn.close()
+
+    async def _restore_spend(
+        self, conn: aiosqlite.Connection, budget: TokenBudget, session_id: str
+    ) -> None:
+        """Count what the session spent before this process, per agent.
+
+        The budget is counted in memory, so a resumed run would otherwise admit every
+        call as if nothing had been spent: the final overview of a session that ended
+        on its budget would be paid for over the limit, and each agent's share would
+        begin again from nothing. `should_stop` reads the database, so the loop alone
+        was never at risk.
+        Settling with no estimate credits the usage and reserves nothing.
+        """
+        for agent, used in (await transcripts_repo.usage_by_agent(conn, session_id)).items():
+            await budget.settle(
+                agent, est_tokens=0, est_usd=0.0,
+                actual_usd=float(used["cost_usd"]),
+                actual_input_tokens=int(used["input_tokens"]),
+                actual_output_tokens=int(used["output_tokens"]),
+            )
 
     def _lock(self, session_id: str) -> SessionLock:
         """The session's lock, held until the caller releases it.
@@ -260,6 +285,17 @@ class Supervisor:
                 f"session {session_id} is the private session of a bench, not a research run"
             )
         log.info("session_resumed", session_id=session.id, status=session.status)
+
+        # An overview the last run did not finish (Ctrl-C or a kill while it was being
+        # written) is not work to resume: this run writes a new one when it ends, and
+        # taken back with the rest the old task would be claimed first, at priority 1,
+        # as an ordinary task: a paid model call whose result is dropped.
+        abandoned = await task_repo.dead_letter_unfinished(
+            conn, session.id, _FINAL_OVERVIEW,
+            error="interrupted before it finished; the resumed run writes a new overview",
+        )
+        if abandoned:
+            log.info("final_overview_abandoned", n=abandoned)
 
         reclaimed = await task_repo.reclaim_expired_leases(
             conn, session.id, max_attempts=self.cfg.lease.max_attempts, expired_only=False,
@@ -383,6 +419,22 @@ class Supervisor:
                              {"task_id": t.id, "kind": result.kind,
                               "follow_hypothesis_ids": result.hypothesis_ids[:5]})
 
+        async def _record_failure(c: aiosqlite.Connection, t: Task, error: str) -> None:
+            """Fail the task on `c`, or log that even that could not be recorded.
+
+            The row is then left as it was, `leased` or `in_progress`. Nothing in a
+            running loop takes it back (only `resume` does), so without the line
+            nobody would know the task is stuck.
+            """
+            try:
+                await task_repo.fail(
+                    c, t.id, error=error, max_attempts=self.cfg.lease.max_attempts,
+                )
+            except Exception as e:
+                log.exception(
+                    "task_failure_not_recorded", err=str(e), task_id=t.id, failure=error[:300],
+                )
+
         async def _run_task(t: Task) -> None:
             bind(session_id=session.id, task_id=t.id, agent=t.agent)
             async with sem:
@@ -396,15 +448,12 @@ class Supervisor:
                 except Exception as e:
                     # No connection (a locked database, too many open files).
                     # Left alone this ends the asyncio task, strands the row as
-                    # `leased` until its lease runs out, and nobody sees why.
+                    # `leased` (nothing in a running loop takes it back, only
+                    # `resume` does), and nobody sees why.
                     # The main connection records the failure, so the task is
                     # retried or dead-lettered like any other.
                     log.exception("task_connect_failed", err=str(e), task_id=t.id)
-                    with contextlib.suppress(Exception):
-                        await task_repo.fail(
-                            conn, t.id, error=f"connect failed: {e}",
-                            max_attempts=self.cfg.lease.max_attempts,
-                        )
+                    await _record_failure(conn, t, f"connect failed: {e}")
                     return
                 try:
                     await _execute(task_conn, t)
@@ -413,11 +462,7 @@ class Supervisor:
                     # say). Left alone this ends the asyncio task, strands the
                     # row as `in_progress`, and nobody ever sees the error.
                     log.exception("task_bookkeeping_failed", err=str(e), task_id=t.id)
-                    with contextlib.suppress(Exception):
-                        await task_repo.fail(
-                            task_conn, t.id, error=f"bookkeeping failed: {e}",
-                            max_attempts=self.cfg.lease.max_attempts,
-                        )
+                    await _record_failure(task_conn, t, f"bookkeeping failed: {e}")
                 finally:
                     # Nothing is left to do for the task, so a failure to close
                     # must not end the asyncio task in error or replace the
@@ -696,7 +741,7 @@ class Supervisor:
         final_task = Task(
             id=final_task_id, session_id=session.id,
             created_at=datetime.now(UTC),
-            agent="metareview", action="GenerateFinalResearchOverview",
+            agent="metareview", action=_FINAL_OVERVIEW,
             target_id=None, payload={}, priority=1, status="pending",
             idempotency_key=f"{session.id}::metareview::final::{final_task_id}",
         )
