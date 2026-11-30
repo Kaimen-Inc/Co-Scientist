@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from co_scientist.config import Config
 from co_scientist.llm.routing import (
     NEVER_DEGRADE,
@@ -94,6 +96,42 @@ def test_unknown_mini_model_uses_mini_tier_pricing() -> None:
     # mini tier: 1.1 input + 4.4 output per million ≈ $5.5
     # gpt-5 tier would be ~$25, sonnet ~$18
     assert cost < 10.0
+
+
+@pytest.mark.parametrize("model", [
+    "gemini-3.1-pro-preview",
+    "google/gemini-3.1-pro-preview",
+    "google/gemini-2.5-pro-preview-06-05",
+    "gemini-2.0-pro-exp",
+    "gemini-3-ultra",
+])
+def test_unknown_gemini_model_prices_as_gemini_not_as_a_mini(model: str) -> None:
+    """The word "gemini" ends in "mini". A Gemini id that is not in the table
+    and has no "flash" in it used to be priced as gpt-mini ($1.1 in / $4.4
+    out), which under-estimated output cost 2-3x in admission, budgets and the
+    preflight estimate."""
+    cost = estimate_cost_usd(
+        model=model, input_tokens=1_000_000, output_tokens=1_000_000,
+    )
+    # gemini tier: 1.25 in + 10 out per million. The mini tier would be 5.5.
+    assert cost == pytest.approx(11.25)
+
+
+@pytest.mark.parametrize(("model", "cost"), [
+    # Unlisted ids that reach the "mini" family hint: 1.1 in + 4.4 out.
+    ("gpt-5-mini", 5.5),
+    ("o4-mini", 5.5),
+    ("gpt-4.1-mini", 5.5),
+    ("openai/gpt-5-mini", 5.5),
+    # The 4o-mini hint and the exact table entry: 0.15 in + 0.6 out.
+    ("gpt-4o-mini-2024-07-18", 0.75),
+    ("openai/gpt-4o-mini", 0.75),
+])
+def test_genuine_mini_models_still_price_as_minis(model: str, cost: float) -> None:
+    got = estimate_cost_usd(
+        model=model, input_tokens=1_000_000, output_tokens=1_000_000,
+    )
+    assert got == pytest.approx(cost)
 
 
 def test_unknown_opus_class_model_uses_opus_pricing() -> None:
