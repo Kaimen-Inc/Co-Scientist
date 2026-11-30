@@ -9,7 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from co_scientist.config import _PROVIDER_ENV_VARS, Config, Secrets, has_llm_key, load_config
+from co_scientist.config import (
+    _PROVIDER_ENV_VARS,
+    Config,
+    Secrets,
+    has_llm_key,
+    load_config,
+)
 
 
 def test_secrets_ignore_a_dotenv_file_in_the_working_directory(
@@ -62,12 +68,18 @@ def test_keyless_leaves_no_provider_a_key_whichever_one_was_set_first(
     It listed the keys by hand and left `ATLASCLOUD_API_KEY` out, so a key set on
     the config before the fixture ran survived it.
     """
-    for env_var in {name for name in _PROVIDER_ENV_VARS.values() if name}:
+    key_env_vars = {name for name in _PROVIDER_ENV_VARS.values() if name}
+    for env_var in key_env_vars:
         monkeypatch.setenv(env_var, "set-before-keyless")
         setattr(tmp_cfg.secrets, env_var, "set-before-keyless")
 
     cfg = request.getfixturevalue("keyless")
 
+    for env_var in key_env_vars:
+        assert not os.environ.get(env_var), env_var
+        assert not getattr(cfg.secrets, env_var), env_var
     for provider, env_var in _PROVIDER_ENV_VARS.items():
         cfg.llm.provider = provider
+        # Only a provider that needs no key at all is ready. `openai_compatible` can run
+        # without one but also needs an endpoint, which `keyless` does not set.
         assert has_llm_key(cfg) == (env_var == ""), provider

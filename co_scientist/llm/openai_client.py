@@ -38,7 +38,7 @@ from typing import Any
 
 import aiosqlite
 
-from ..config import Config
+from ..config import KEY_OPTIONAL_PROVIDERS, Config, openai_base_url
 from ..ids import transcript_id
 from ..models import Transcript
 from ..storage.artifacts import write_json
@@ -53,11 +53,6 @@ from .anthropic_client import (
 from .budgets import TokenBudget
 from .retry import RetryPolicy, with_retry
 from .routing import estimate_cost_usd
-
-# Providers that may legitimately need no API key: a local Ollama, or whatever
-# server the user pointed `openai_compatible` at. Every other OpenAI-compatible
-# provider is a hosted API.
-_KEYLESS_PROVIDERS = frozenset({"ollama", "openai_compatible"})
 
 _CANONICAL_TOOL_CALL_FIELDS = frozenset({"id", "type", "function"})
 _NO_TOOL_CALL_REPLAY_FIELDS: frozenset[str] = frozenset()
@@ -151,8 +146,9 @@ class OpenAIClient:
         `preset_*` params come from `provider.get_provider()` when the user
         configured a named preset (openrouter / gemini / groq / ...). They
         provide a sensible default base_url and the env-var name we expect
-        the API key under, but user `[llm.openai] base_url` and
-        `OPENAI_API_KEY` always win if explicitly set.
+        the API key under. The key is read from that variable only, never
+        from `OPENAI_API_KEY`, and an explicit `[llm.openai] base_url` wins
+        over the preset's.
         """
         try:
             from openai import AsyncOpenAI
@@ -178,36 +174,27 @@ class OpenAIClient:
             "openai_compatible" if self._compat_mode else "openai"
         )
 
-        # API key resolution precedence:
-        #   1. explicit OPENAI_API_KEY (cfg.secrets or env)
-        #   2. preset-specific env var (e.g. OPENROUTER_API_KEY, GEMINI_API_KEY)
-        api_key = (
-            cfg.secrets.OPENAI_API_KEY
-            or os.environ.get("OPENAI_API_KEY")
-            or ""
-        )
-        if not api_key and preset_api_key_env:
-            api_key = (
-                getattr(cfg.secrets, preset_api_key_env, "")
-                or os.environ.get(preset_api_key_env)
-                or ""
-            )
+        # The key comes from the provider the user chose, never from another
+        # vendor's variable. OPENAI_API_KEY used to win over every preset's own key,
+        # so a developer with it exported who picked OpenRouter sent that key to
+        # openrouter.ai. Only `openai` and `openai_compatible`, which are not
+        # presets, read OPENAI_API_KEY (and OPENAI_BASE_URL below).
+        key_env = preset_api_key_env or "OPENAI_API_KEY"
+        api_key = getattr(cfg.secrets, key_env, "") or os.environ.get(key_env) or ""
         # Local OpenAI-compat servers (Ollama, vLLM, LM Studio) often don't
         # need a real key but the SDK rejects an empty string. A hosted preset
         # gets no placeholder: it must fail here, with the message below, not
         # as a 401 on its first call.
-        if not api_key and self._provider_name in _KEYLESS_PROVIDERS:
+        if not api_key and self._provider_name in KEY_OPTIONAL_PROVIDERS:
             api_key = "compat-no-key"
         if not api_key:
-            raise RuntimeError(
-                f"no API key set ({preset_api_key_env or 'OPENAI_API_KEY'})"
-            )
+            raise RuntimeError(f"no API key set ({key_env})")
 
-        # base_url precedence: explicit cfg / env > preset default.
-        base_url = (
-            getattr(cfg.llm.openai, "base_url", None)
-            or os.environ.get("OPENAI_BASE_URL")
-            or preset_base_url
+        # An explicit `[llm.openai] base_url` wins, so a preset can point at a
+        # private mirror. Otherwise a preset uses its own endpoint, and only a
+        # provider without one reads OPENAI_BASE_URL.
+        base_url = getattr(cfg.llm.openai, "base_url", None) or (
+            preset_base_url or openai_base_url(cfg)
         )
         # `max_retries=0`: `with_retry` owns retrying. The SDK's own two retries
         # would stack beneath it and make `[retry]` a lie.

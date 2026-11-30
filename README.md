@@ -130,9 +130,8 @@ export ATLASCLOUD_API_KEY=...      # provider = "atlas"
 export GEMINI_API_KEY=...          # provider = "gemini"
 ```
 
-> A stray `OPENAI_API_KEY` in your environment takes precedence over every
-> OpenAI-compatible preset's own key, `OPENROUTER_API_KEY` included — it gets
-> sent to OpenRouter and rejected. Unset it, or set only the preset's key.
+> Each provider reads only its own key.
+> A key exported for another tool, such as `OPENAI_API_KEY`, is never sent to a different vendor.
 
 …or a **subscription CLI** installed and signed in, with no key at all:
 
@@ -250,13 +249,17 @@ Providers are listed alphabetically. `openrouter` is the default, but nothing el
 | `mistral`             | api.mistral.ai                                          | `MISTRAL_API_KEY`       | `mistral-large-latest`, `codestral-latest`                |
 | `ollama`              | localhost:11434 — local models                          | *(none)*                | `llama3.3:70b`, `qwen2.5:32b`                             |
 | `openai`              | api.openai.com                                          | `OPENAI_API_KEY`        | `gpt-5`, `gpt-4o`, `o3-mini`                              |
-| `openai_compatible`   | Anything else; set `[llm.openai] base_url` explicitly   | `OPENAI_API_KEY`        | depends                                                   |
+| `openai_compatible`   | Anything else; set `[llm.openai] base_url` explicitly   | `OPENAI_API_KEY` (optional) | depends                                               |
 | `openrouter` *(default)* | openrouter.ai — 200+ models from every major vendor  | `OPENROUTER_API_KEY`    | `openai/gpt-5`, `google/gemini-2.5-pro`, `anthropic/claude-3.5-sonnet`, `meta-llama/llama-3.3-70b-instruct` |
 | `together`            | api.together.xyz                                        | `TOGETHER_API_KEY`      | `meta-llama/Llama-3.3-70B-Instruct-Turbo`                 |
 
-> Key precedence: for every OpenAI-compatible preset (`atlas`, `openrouter`, `gemini`, `groq`, `together`, `mistral`, `ollama`), `OPENAI_API_KEY` is used **first** if it's set, and the provider-specific var above is only the fallback.
-> So if you have a stray `OPENAI_API_KEY` in your environment it will be sent to the preset's endpoint (and rejected).
-> Unset it, or set only the provider's own key, when using a preset.
+> Each provider reads only the key in its own row.
+> `OPENAI_API_KEY` and `OPENAI_BASE_URL` apply to `openai` and `openai_compatible` only, so a stray `OPENAI_API_KEY` is never sent to a preset's endpoint (it still feeds OpenAI embeddings).
+> An explicit `[llm.openai] base_url` overrides the endpoint of every row except `anthropic`, and that row's own key is then sent to it (a private mirror, say).
+> Leave it unset when you switch providers: the log names the host a preset's key is going to when it is overridden.
+> To reach another OpenAI-compatible server with a key you keep in `OPENAI_API_KEY`, use `provider = "openai_compatible"` and set `[llm.openai] base_url`.
+> `openai_compatible` needs that endpoint (or `OPENAI_BASE_URL`, in the environment or in `.env`) and no key, and `co-scientist doctor` says so when it has none.
+> With a key and no endpoint it would send the key to api.openai.com, which is what `provider = "openai"` is for.
 
 #### Gemini thinking and tool calls
 

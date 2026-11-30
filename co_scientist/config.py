@@ -283,7 +283,8 @@ class OpenAIProviderCfg(_Section):
     OpenAI-compatible provider (Groq, Together, OpenRouter, Mistral,
     Gemini OpenAI-compat, Ollama local, vLLM, ...). When a named preset
     such as `provider = "openrouter"` is used, this only needs to be set
-    if you want to override the preset's base_url.
+    if you want to override the preset's base_url. The preset's own key is
+    then sent to that server, and the log says so.
     """
 
     base_url: str | None = None
@@ -402,8 +403,8 @@ class LLMCfg(_Section):
 
     - "openrouter" — OpenRouter (openrouter.ai), the default. 200+ models from
       every major vendor behind one key, which is what makes per-agent
-      multi-vendor routing possible in a single session. Set OPENROUTER_API_KEY
-      (or OPENAI_API_KEY). Optional attribution in [llm.openrouter].
+      multi-vendor routing possible in a single session. Set OPENROUTER_API_KEY.
+      Optional attribution in [llm.openrouter].
     - "anthropic" — Claude via the official Anthropic SDK. Cache breakpoints,
       extended thinking, and the Batch API client in `llm/batch.py` (not
       wired yet: nothing calls it) are only available under this provider.
@@ -467,6 +468,10 @@ class Secrets(BaseSettings):
 
     ANTHROPIC_API_KEY: str = ""
     OPENAI_API_KEY: str = ""
+    # Not a secret: the endpoint of `openai` and `openai_compatible`, read here so that a
+    # `.env` file counts for it as it does for the key beside it. Otherwise a key from
+    # `.env` would go to api.openai.com while the URL next to it was ignored.
+    OPENAI_BASE_URL: str = ""
     ATLASCLOUD_API_KEY: str = ""
     OPENROUTER_API_KEY: str = ""
     GEMINI_API_KEY: str = ""
@@ -637,7 +642,7 @@ def load_config(extra_path: Path | None = None) -> Config:
 
 def backend_binary(cfg: Config) -> str:
     """Name of the agent CLI the configured backend drives, or '' for an API."""
-    name = (getattr(cfg.llm, "provider", DEFAULT_PROVIDER) or DEFAULT_PROVIDER).strip().lower()
+    name = provider_name(cfg)
     if name == "codex_cli":
         return cfg.llm.codex_cli.binary
     if name == "claude_cli":
@@ -665,27 +670,44 @@ _PROVIDER_ENV_VARS: dict[str, str] = {
 }
 
 
+# Providers whose client starts without a key, sending a placeholder because the SDK
+# refuses an empty one: a local Ollama, or whatever server `openai_compatible` points
+# at (vLLM, LM Studio, a gateway). A hosted provider is never in this set.
+KEY_OPTIONAL_PROVIDERS = frozenset({"ollama", "openai_compatible"})
+
+
+def provider_name(cfg: Config) -> str:
+    """The configured `[llm] provider`, lower-cased, or the default if blank."""
+    return (getattr(cfg.llm, "provider", DEFAULT_PROVIDER) or DEFAULT_PROVIDER).strip().lower()
+
+
 def provider_key_env(cfg: Config) -> str:
-    """Env-var name the configured LLM provider expects, or '' if keyless."""
-    name = (getattr(cfg.llm, "provider", DEFAULT_PROVIDER) or DEFAULT_PROVIDER).strip().lower()
-    return _PROVIDER_ENV_VARS.get(name, _PROVIDER_ENV_VARS[DEFAULT_PROVIDER])
+    """Env-var name the configured LLM provider reads its key from, or '' if it has none."""
+    return _PROVIDER_ENV_VARS.get(provider_name(cfg), _PROVIDER_ENV_VARS[DEFAULT_PROVIDER])
+
+
+def openai_base_url(cfg: Config) -> str:
+    """`OPENAI_BASE_URL`, from the environment or a `.env` file, which is where `openai`
+    and `openai_compatible` look for their endpoint when `[llm.openai] base_url` is not
+    set. Empty means the SDK's default, api.openai.com."""
+    return getattr(cfg.secrets, "OPENAI_BASE_URL", "") or os.environ.get("OPENAI_BASE_URL", "")
 
 
 def has_llm_key(cfg: Config) -> bool:
-    """True if the configured provider's API key is available, OR the provider
-    is keyless (Ollama, and the subscription CLI backends)."""
+    """True if the configured provider can start: its own API key is set, or it needs
+    none (Ollama and the subscription CLI backends).
+
+    `openai_compatible` needs a server to talk to and no key: it is the provider for
+    an endpoint of the user's own, so without one the client would send its key (or a
+    placeholder) to api.openai.com. `provider = "openai"` is for OpenAI itself.
+
+    Another vendor's key never counts: `OPENAI_API_KEY` does not satisfy
+    `openrouter`, and the client does not send it there."""
     env_var = provider_key_env(cfg)
     if not env_var:
-        return True   # keyless provider
-    # Explicit OPENAI_API_KEY is always honored (lets users repurpose presets).
-    openai_compat_envs = {
-        "OPENAI_API_KEY", "ATLASCLOUD_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY",
-        "GROQ_API_KEY", "TOGETHER_API_KEY", "MISTRAL_API_KEY",
-    }
-    if env_var in openai_compat_envs and (
-        cfg.secrets.OPENAI_API_KEY or os.environ.get("OPENAI_API_KEY")
-    ):
         return True
+    if provider_name(cfg) == "openai_compatible":
+        return bool(cfg.llm.openai.base_url or openai_base_url(cfg))
     return bool(getattr(cfg.secrets, env_var, "") or os.environ.get(env_var))
 
 
