@@ -314,9 +314,10 @@ ranking_pairwise = "claude-sonnet-4-6"
 classifier = "claude-haiku-4-5-20251001"
 ```
 
-Any `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` present in your environment is
-**stripped from the CLI subprocess** ([`cli_backend/base.py`](co_scientist/llm/cli_backend/base.py)
-`BILLING_ENV_VARS`), so a call can never silently fall back to metered billing.
+Every `ANTHROPIC_*`, `OPENAI_*` and `CLAUDE_CODE_USE_*` variable in your environment, plus `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN` and `AWS_BEARER_TOKEN_BEDROCK`, is **stripped from the CLI subprocess**
+([`cli_backend/base.py`](co_scientist/llm/cli_backend/base.py) `BILLING_ENV_VARS` and `BILLING_ENV_PREFIXES`).
+That covers API keys, custom endpoints, and the Bedrock, Vertex, Foundry, Mantle and gateway switches, so an exported credential cannot silently route a call to metered billing.
+`CLAUDE_CODE_OAUTH_TOKEN`, the subscription token, is kept.
 A test asserts this.
 
 ### How structured output survives without an API
@@ -364,6 +365,10 @@ that server and lands in your transcripts.
   entitled to the model you name fails the run with
   `"model is not supported when using Codex with a ChatGPT account"`. Check
   with `co-scientist doctor` before a long run.
+- **`codex_cli` runs on a ChatGPT login only.**
+  `co-scientist doctor` reports a Codex signed in with an API key, an access token, or Amazon Bedrock credentials as not signed in, and `start` and `resume` refuse to run.
+  Those bill per token, which this backend must never do.
+  Run `codex login` and sign in with ChatGPT.
 
 ### Embeddings — independent of the backend
 

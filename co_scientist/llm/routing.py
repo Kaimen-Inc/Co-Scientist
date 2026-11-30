@@ -95,6 +95,10 @@ _FAMILY_PRICE_HINTS: list[tuple[str, dict[str, float]]] = [
     # Flash / Lite / Mini variants — cheap tier
     ("flash-lite", {"input": 0.1,  "output": 0.4,  "cache_write": 0.1,  "cache_read": 0.025}),
     ("flash",      {"input": 0.3,  "output": 2.5,  "cache_write": 0.3,  "cache_read": 0.075}),
+    # Every other Gemini. It has to come before "mini", which "gemini" ends
+    # in: listed after it, this entry is never reached and an unlisted Gemini
+    # Pro is priced as gpt-mini.
+    ("gemini",     {"input": 1.25, "output": 10.0, "cache_write": 1.25, "cache_read": 0.3}),
     ("haiku",      {"input": 1.0,  "output": 5.0,  "cache_write": 1.25, "cache_read": 0.1}),
     ("4o-mini",    {"input": 0.15, "output": 0.6,  "cache_write": 0.15, "cache_read": 0.075}),
     ("mini",       {"input": 1.1,  "output": 4.4,  "cache_write": 1.1,  "cache_read": 0.55}),
@@ -105,7 +109,6 @@ _FAMILY_PRICE_HINTS: list[tuple[str, dict[str, float]]] = [
     ("sonnet",     {"input": 3.0,  "output": 15.0, "cache_write": 3.75, "cache_read": 0.3}),
     ("gpt-4o",     {"input": 2.5,  "output": 10.0, "cache_write": 2.5,  "cache_read": 0.25}),
     ("gpt-4.1",    {"input": 2.0,  "output":  8.0, "cache_write": 2.0,  "cache_read": 0.2}),
-    ("gemini",     {"input": 1.25, "output": 10.0, "cache_write": 1.25, "cache_read": 0.3}),
     # High tier
     ("fable",      {"input": 10.0, "output": 50.0, "cache_write": 12.5, "cache_read": 1.0}),
     ("opus",       {"input": 5.0,  "output": 25.0, "cache_write": 6.25, "cache_read": 0.5}),

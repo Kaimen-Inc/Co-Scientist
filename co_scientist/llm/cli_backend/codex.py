@@ -114,11 +114,15 @@ class CodexCliProvider(AgentCliProvider):
                 )
 
         usage = _find_usage(events)
+        # Codex counts cached tokens inside `input_tokens`, whereas the price
+        # model (and the Claude backend) take uncached input beside
+        # `cache_read`. Pass the difference, or the cached part is billed twice.
+        cached = usage.get("cached_input_tokens", 0)
         return CliOutcome(
             text=text,
-            input_tokens=usage.get("input_tokens", 0),
+            input_tokens=max(0, usage.get("input_tokens", 0) - cached),
             output_tokens=usage.get("output_tokens", 0),
-            cache_read=usage.get("cached_input_tokens", 0),
+            cache_read=cached,
             num_turns=max(1, sum(1 for e in events if e.get("type") == "turn.started")),
             reported_cost_usd=None,        # Codex reports tokens, not dollars
             raw={"events": events[-50:]},  # tail is enough to debug a failure
