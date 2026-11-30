@@ -15,6 +15,7 @@ from typing import Any, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
+from structlog.testing import capture_logs
 
 from co_scientist import ids
 from co_scientist.agents import supervisor as supervisor_mod
@@ -604,6 +605,64 @@ async def test_a_task_whose_connection_never_opens_ends_dead_with_the_reason(
         row = await cur.fetchone()
     assert (row["status"], row["attempts"]) == ("dead", tmp_cfg.lease.max_attempts)
     assert "unable to open database file" in row["last_error"]
+    assert _errors(spawned) == []
+
+
+async def test_a_failure_the_main_connection_cannot_record_is_logged(
+    tmp_cfg, conn, monkeypatch, spawned
+) -> None:
+    """The task's connection would not open, and the main one cannot record the failure
+    either. The failure used to be swallowed: the row stays `leased` (nothing in a running
+    loop takes it back, only `resume` does) and no line says why."""
+    session = await _session(conn)
+    await _task(conn, "k1")
+    agent = _QuickAgent()
+    monkeypatch.setattr(Supervisor, "_build_agents", lambda self, deps: {"generation": agent})
+
+    async def connect(cfg):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    async def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db_mod, "connect", connect)
+    monkeypatch.setattr(task_repo, "fail", fail)
+
+    with capture_logs() as logs:
+        assert await _run_loop(tmp_cfg, conn, session) == StopReason.IDLE
+
+    assert agent.ran == 0
+    assert await task_repo.count_by_status(conn, SID) == {"leased": 1}
+    (lost,) = [entry for entry in logs if entry["event"] == "task_failure_not_recorded"]
+    assert "database is locked" in lost["err"]
+    assert "unable to open database file" in lost["failure"]
+    assert lost["task_id"]
+    assert _errors(spawned) == []
+
+
+async def test_a_bookkeeping_failure_the_task_connection_cannot_record_is_logged(
+    tmp_cfg, conn, monkeypatch, spawned
+) -> None:
+    session = await _session(conn)
+    await _task(conn, "k1")
+    monkeypatch.setattr(Supervisor, "_build_agents", lambda self, deps: {"generation": _QuickAgent()})
+
+    async def broken_follow_ups(self, *args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    async def fail(*args, **kwargs):
+        raise OSError("disk I/O error")
+
+    monkeypatch.setattr(Supervisor, "_apply_follow_ups", broken_follow_ups)
+    monkeypatch.setattr(task_repo, "fail", fail)
+
+    with capture_logs() as logs:
+        assert await _run_loop(tmp_cfg, conn, session) == StopReason.IDLE
+
+    assert await task_repo.count_by_status(conn, SID) == {"in_progress": 1}
+    (lost,) = [entry for entry in logs if entry["event"] == "task_failure_not_recorded"]
+    assert "disk I/O error" in lost["err"]
+    assert "database is locked" in lost["failure"]
     assert _errors(spawned) == []
 
 

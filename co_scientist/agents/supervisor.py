@@ -419,6 +419,22 @@ class Supervisor:
                              {"task_id": t.id, "kind": result.kind,
                               "follow_hypothesis_ids": result.hypothesis_ids[:5]})
 
+        async def _record_failure(c: aiosqlite.Connection, t: Task, error: str) -> None:
+            """Fail the task on `c`, or log that even that could not be recorded.
+
+            The row is then left as it was, `leased` or `in_progress`. Nothing in a
+            running loop takes it back (only `resume` does), so without the line
+            nobody would know the task is stuck.
+            """
+            try:
+                await task_repo.fail(
+                    c, t.id, error=error, max_attempts=self.cfg.lease.max_attempts,
+                )
+            except Exception as e:
+                log.exception(
+                    "task_failure_not_recorded", err=str(e), task_id=t.id, failure=error[:300],
+                )
+
         async def _run_task(t: Task) -> None:
             bind(session_id=session.id, task_id=t.id, agent=t.agent)
             async with sem:
@@ -432,15 +448,12 @@ class Supervisor:
                 except Exception as e:
                     # No connection (a locked database, too many open files).
                     # Left alone this ends the asyncio task, strands the row as
-                    # `leased` until its lease runs out, and nobody sees why.
+                    # `leased` (nothing in a running loop takes it back, only
+                    # `resume` does), and nobody sees why.
                     # The main connection records the failure, so the task is
                     # retried or dead-lettered like any other.
                     log.exception("task_connect_failed", err=str(e), task_id=t.id)
-                    with contextlib.suppress(Exception):
-                        await task_repo.fail(
-                            conn, t.id, error=f"connect failed: {e}",
-                            max_attempts=self.cfg.lease.max_attempts,
-                        )
+                    await _record_failure(conn, t, f"connect failed: {e}")
                     return
                 try:
                     await _execute(task_conn, t)
@@ -449,11 +462,7 @@ class Supervisor:
                     # say). Left alone this ends the asyncio task, strands the
                     # row as `in_progress`, and nobody ever sees the error.
                     log.exception("task_bookkeeping_failed", err=str(e), task_id=t.id)
-                    with contextlib.suppress(Exception):
-                        await task_repo.fail(
-                            task_conn, t.id, error=f"bookkeeping failed: {e}",
-                            max_attempts=self.cfg.lease.max_attempts,
-                        )
+                    await _record_failure(task_conn, t, f"bookkeeping failed: {e}")
                 finally:
                     # Nothing is left to do for the task, so a failure to close
                     # must not end the asyncio task in error or replace the
