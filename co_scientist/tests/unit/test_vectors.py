@@ -35,9 +35,7 @@ async def test_faiss_store_add_search_persist(tmp_cfg) -> None:
     assert m.shape == (2, 2)
     assert m[0, 0] == pytest.approx(1.0, abs=1e-3)
 
-    # Persist, then re-open
-    await store.save()
-
+    # `add` persists: a new store on the same session sees both vectors.
     store2 = FaissStore(tmp_cfg, "ses_v", dim=8)
     await store2.load_or_create()
     assert store2.n == 2
@@ -66,7 +64,6 @@ async def test_index_of_a_different_dim_is_rebuilt_not_reused(tmp_cfg) -> None:
     store = FaissStore(tmp_cfg, "ses_dim", dim=8)
     await store.load_or_create()
     await store.add("hyp_1", _vec(1, 8))
-    await store.save()
 
     # Same session, wider embeddings — as after switching embedding model.
     reopened = FaissStore(tmp_cfg, "ses_dim", dim=16)

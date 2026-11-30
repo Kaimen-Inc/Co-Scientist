@@ -11,12 +11,26 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
+from pathlib import Path
 
 import faiss
 import numpy as np
 
 from ..config import Config
 from ..logging import get_logger
+
+# One lock per index file, shared by every FaissStore on it in this process.
+# Each agent builds its own FaissStore for a session, so a lock that belongs to
+# the instance protects nothing between them. This is a threading lock because
+# the file work runs on worker threads, and it works across event loops.
+_file_locks: dict[Path, threading.Lock] = {}
+_file_locks_guard = threading.Lock()
+
+
+def _file_lock(path: Path) -> threading.Lock:
+    with _file_locks_guard:
+        return _file_locks.setdefault(path.resolve(), threading.Lock())
 
 
 class FaissStore:
@@ -30,10 +44,9 @@ class FaissStore:
         self._meta_path = self._dir / "index.meta.json"
         self._ordered_ids: list[str] = []   # hypothesis_id at each faiss offset
         self._offset_by_id: dict[str, int] = {}  # mirror of _ordered_ids for O(1) offset_of()
-        # FAISS itself is not thread-safe. Even though our `to_thread` calls
-        # serialize on the asyncio loop, they spawn into the default thread
-        # pool — multiple coroutines calling `add` / `search` / `save`
-        # concurrently can land on different threads and corrupt the index.
+        # FAISS itself is not thread-safe. `search` and `cosine_matrix` read the
+        # loaded index from worker threads; this keeps them from overlapping the
+        # swap in `add`.
         self._lock = asyncio.Lock()
 
     # ------------------------- lifecycle -------------------------------- #
@@ -49,49 +62,43 @@ class FaissStore:
         """
         self._dir.mkdir(parents=True, exist_ok=True)
 
-        def _do() -> tuple[faiss.IndexFlatIP, list[str], int | None]:
-            if self._index_path.exists() and self._meta_path.exists():
-                idx = faiss.read_index(str(self._index_path))
-                meta = json.loads(self._meta_path.read_text())
-                # `idx.d` is authoritative; meta["dim"] is only a record of what
-                # wrote it, and predates this check on older indices.
-                stored_dim = getattr(idx, "d", None) or meta.get("dim")
-                if stored_dim == self.dim:
-                    return idx, list(meta.get("ordered_ids", [])), None
-                return faiss.IndexFlatIP(self.dim), [], stored_dim
-            return faiss.IndexFlatIP(self.dim), [], None
+        def _do() -> tuple[faiss.IndexFlatIP, list[str]]:
+            with _file_lock(self._index_path):
+                return self._read()
 
-        self.index, self._ordered_ids, discarded_dim = await asyncio.to_thread(_do)
-        if discarded_dim is not None:
+        self.index, self._ordered_ids = await asyncio.to_thread(_do)
+        self._offset_by_id = {hid: i for i, hid in enumerate(self._ordered_ids)}
+
+    def _read(self) -> tuple[faiss.IndexFlatIP, list[str]]:
+        """The persisted index and its ids, or an empty index. Hold the file lock."""
+        if self._index_path.exists() and self._meta_path.exists():
+            idx = faiss.read_index(str(self._index_path))
+            meta = json.loads(self._meta_path.read_text())
+            # `idx.d` is authoritative; meta["dim"] is only a record of what
+            # wrote it, and predates this check on older indices.
+            stored_dim = getattr(idx, "d", None) or meta.get("dim")
+            if stored_dim == self.dim:
+                return idx, list(meta.get("ordered_ids", []))
             get_logger("vectors.store").warning(
                 "faiss_index_dim_mismatch_rebuilding",
                 session_id=self.session_id,
-                found_dim=discarded_dim,
+                found_dim=stored_dim,
                 expected_dim=self.dim,
                 path=str(self._index_path),
             )
-        self._offset_by_id = {hid: i for i, hid in enumerate(self._ordered_ids)}
+        return faiss.IndexFlatIP(self.dim), []
 
-    async def save(self) -> None:
-        assert self.index is not None
-
+    def _write(self, index: faiss.IndexFlatIP, ordered_ids: list[str]) -> None:
+        """Replace the persisted files. Hold the file lock."""
+        self._dir.mkdir(parents=True, exist_ok=True)
         # Write to *.tmp then os.replace so a crash mid-write doesn't leave a
-        # corrupted index file behind. Write meta first, then index, then
-        # rename both: if we crash between renames the meta will reflect the
-        # *old* index (which is what load_or_create expects).
+        # corrupted index file behind.
         idx_tmp = self._index_path.with_suffix(self._index_path.suffix + ".tmp")
         meta_tmp = self._meta_path.with_suffix(self._meta_path.suffix + ".tmp")
-
-        def _do() -> None:
-            faiss.write_index(self.index, str(idx_tmp))
-            meta_tmp.write_text(
-                json.dumps({"dim": self.dim, "ordered_ids": self._ordered_ids})
-            )
-            os.replace(idx_tmp, self._index_path)
-            os.replace(meta_tmp, self._meta_path)
-
-        async with self._lock:
-            await asyncio.to_thread(_do)
+        faiss.write_index(index, str(idx_tmp))
+        meta_tmp.write_text(json.dumps({"dim": self.dim, "ordered_ids": ordered_ids}))
+        os.replace(idx_tmp, self._index_path)
+        os.replace(meta_tmp, self._meta_path)
 
     # ------------------------- ops -------------------------------------- #
 
@@ -100,20 +107,34 @@ class FaissStore:
         return self.index.ntotal if self.index is not None else 0
 
     async def add(self, hypothesis_id: str, vec: np.ndarray) -> int:
-        """Append one vector. Returns its FAISS offset."""
-        assert self.index is not None
+        """Append one vector and write it to disk. Returns its FAISS offset.
+
+        An id that is already indexed is left alone and its offset returned, so
+        a retried task does not index its hypothesis twice.
+
+        This re-reads the files under the file lock, adds to what it finds and
+        writes that back, rather than appending to this instance's copy. Other
+        agents hold copies of their own for the same session, so appending to a
+        stale copy and saving it dropped whatever they had added since.
+        """
         if vec.ndim == 1:
             vec = vec[None, :]
 
-        def _do() -> int:
-            off = self.index.ntotal
-            self.index.add(vec.astype("float32"))
-            return off
+        def _do() -> tuple[faiss.IndexFlatIP, list[str], int]:
+            with _file_lock(self._index_path):
+                index, ordered_ids = self._read()
+                if hypothesis_id in ordered_ids:
+                    return index, ordered_ids, ordered_ids.index(hypothesis_id)
+                offset = index.ntotal
+                index.add(vec.astype("float32"))
+                ordered_ids.append(hypothesis_id)
+                self._write(index, ordered_ids)
+                return index, ordered_ids, offset
 
+        index, ordered_ids, offset = await asyncio.to_thread(_do)
         async with self._lock:
-            offset = await asyncio.to_thread(_do)
-            self._ordered_ids.append(hypothesis_id)
-            self._offset_by_id[hypothesis_id] = offset
+            self.index, self._ordered_ids = index, ordered_ids
+            self._offset_by_id = {hid: i for i, hid in enumerate(ordered_ids)}
         return offset
 
     async def search(
