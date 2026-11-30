@@ -77,6 +77,7 @@ def test_a_started_run_is_held_until_it_finishes(tmp_cfg, monkeypatch) -> None:
         return "ses_done"
 
     monkeypatch.setattr(Supervisor, "run_session", slow_run)
+    tmp_cfg.secrets.OPENROUTER_API_KEY = "sk-or-fake"      # the new-session form checks the backend
 
     app = create_app(tmp_cfg)
     with TestClient(app) as client:

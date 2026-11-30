@@ -373,3 +373,232 @@ async def test_run_bench_writes_summary_and_status(tmp_cfg) -> None:
     assert set(labels) == {"a", "b"}
     # Each candidate has its mean_elo populated.
     assert all(row["mean_elo"] is not None for row in outcome.candidates)
+
+
+# ----------------------------- run_bench: failures ----------------------------- #
+
+
+async def _insert_hypothesis(self, task):
+    """Stand-in for GenerationAgent.execute: one hypothesis row per call."""
+    from co_scientist.models import TaskResult
+
+    hid = f"hyp_{task.id[-8:]}"
+    await self.deps.db.execute(
+        """INSERT INTO hypotheses(id, session_id, created_at, created_by, strategy,
+                                  title, summary, full_text, artifact_path, state)
+           VALUES (?, ?, ?, 'generation', 'literature', 't', 'a summary', 'a body', ?, 'draft')""",
+        (hid, task.session_id, datetime.now(UTC).isoformat(),
+         f"artifacts/{task.session_id}/hypotheses/{hid}.json"),
+    )
+    await self.deps.db.commit()
+    return TaskResult(kind="hypothesis_created", hypothesis_ids=[hid])
+
+
+def _iteration(task) -> int:
+    return int(task.idempotency_key.rsplit("::", 1)[1])
+
+
+async def _run_bench(cfg, execute, *, n_hyps: int = 2, llm=None):
+    """run_bench over two candidates, with only generation and the judge stubbed."""
+    from co_scientist.bench import run_bench
+
+    async def fake_judge(judge_llm, judge_cfg, ses, a, b):
+        return "a", "fake", 0.0, 5
+
+    with (
+        patch("co_scientist.bench.runner.GenerationAgent.execute", new=execute),
+        patch("co_scientist.bench.runner._judge_match", side_effect=fake_judge),
+        patch("co_scientist.bench.runner.get_provider", return_value=llm or MagicMock()),
+    ):
+        return await run_bench(
+            cfg, goal="g",
+            candidates=[
+                BenchCandidate("a", "claude_cli", "opus"),
+                BenchCandidate("b", "claude_cli", "sonnet"),
+            ],
+            n_hyps_per_candidate=n_hyps, matches_per_pair=2,
+            judge_provider="claude_cli", judge_model="sonnet",
+        )
+
+
+async def _scalars(conn, sql: str) -> list:
+    async with conn.execute(sql) as cur:
+        return [row[0] for row in await cur.fetchall()]
+
+
+@pytest.mark.asyncio
+async def test_bench_where_every_generation_fails_is_recorded_as_failed(tmp_cfg, conn) -> None:
+    """With every call raising 401 the bench used to be written as `done`, with
+    no error on any candidate: indistinguishable from a model that was never asked."""
+
+    async def always_401(self, task):
+        raise RuntimeError("401 Unauthorized: invalid API key")
+
+    outcome = await _run_bench(tmp_cfg, always_401)
+
+    assert [row["n_hypotheses"] for row in outcome.candidates] == [0, 0]
+    for row in outcome.candidates:
+        assert "401 Unauthorized" in row["error"]
+        assert row["n_errors"] == 2          # both iterations, not just the last
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["failed"]
+    stored = await _scalars(conn, "SELECT error FROM bench_candidates")
+    assert len(stored) == 2 and all("401 Unauthorized" in e for e in stored)
+    assert outcome.artifact_path             # the evidence is still written
+
+
+@pytest.mark.asyncio
+async def test_bench_with_some_failed_generations_records_them_but_is_done(
+    tmp_cfg, conn
+) -> None:
+    async def first_call_fails(self, task):
+        if _iteration(task) == 0:
+            raise RuntimeError("429 rate limited")
+        return await _insert_hypothesis(self, task)
+
+    outcome = await _run_bench(tmp_cfg, first_call_fails)
+
+    for row in outcome.candidates:
+        assert row["n_hypotheses"] == 1
+        assert row["n_errors"] == 1
+        assert "429 rate limited" in row["error"]
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["done"]
+
+
+@pytest.mark.asyncio
+async def test_bench_keeps_the_last_error_and_bounds_its_length(tmp_cfg) -> None:
+    from co_scientist.bench.runner import _ERROR_MAX_CHARS
+
+    async def failing(self, task):
+        raise RuntimeError(f"failure {_iteration(task)} " + "x" * 10_000)
+
+    outcome = await _run_bench(tmp_cfg, failing)
+
+    for row in outcome.candidates:
+        assert row["error"].startswith("failure 1 ")     # the last one, not the first
+        assert len(row["error"]) == _ERROR_MAX_CHARS
+
+
+@pytest.mark.asyncio
+async def test_direct_mode_failures_are_recorded_too(tmp_cfg, conn) -> None:
+    from co_scientist.bench import run_bench
+
+    llm = MagicMock()
+    llm.call = AsyncMock(side_effect=RuntimeError("401 Unauthorized: invalid API key"))
+    with patch("co_scientist.bench.runner.get_provider", return_value=llm):
+        outcome = await run_bench(
+            tmp_cfg, goal="g",
+            candidates=[
+                BenchCandidate("a", "claude_cli", "opus", mode="direct"),
+                BenchCandidate("b", "claude_cli", "sonnet", mode="direct"),
+            ],
+            n_hyps_per_candidate=2, matches_per_pair=0,
+            judge_provider="claude_cli", judge_model="sonnet",
+        )
+
+    for row in outcome.candidates:
+        assert row["n_hypotheses"] == 0
+        assert row["n_errors"] == 2
+        assert "401 Unauthorized" in row["error"]
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["failed"]
+
+
+# ----------------------------- run_bench: the private session ----------------------------- #
+#
+# The Generation agent needs a real session row and task rows (transcripts have
+# foreign keys into both), so a bench creates them. They must not outlive it as
+# something that looks like live work: `co-scientist list` would show the session
+# as running forever, and `resume` would run it as a real session.
+
+
+async def _bench_session(conn, bench_id: str) -> list:
+    # The same lookup scripts/build_bench_report.py uses to find a bench's session.
+    async with conn.execute(
+        "SELECT id, status FROM sessions WHERE json_extract(config_snapshot, '$.bench_id') = ?",
+        (bench_id,),
+    ) as cur:
+        return [tuple(row) for row in await cur.fetchall()]
+
+
+@pytest.mark.asyncio
+async def test_finished_bench_leaves_its_session_done_and_no_runnable_tasks(
+    tmp_cfg, conn
+) -> None:
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis)
+
+    # The row stays, since the report script finds a bench's hypotheses through it.
+    [(_, status)] = await _bench_session(conn, outcome.bench_id)
+    assert status == "done"
+    runnable = "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'leased', 'in_progress')"
+    assert await _scalars(conn, runnable) == [0]
+
+
+@pytest.mark.asyncio
+async def test_failed_bench_leaves_its_session_failed_and_cancels_what_was_requeued(
+    tmp_cfg, conn
+) -> None:
+    """A failed call is requeued as `pending`, which a resumed session would run."""
+
+    async def always_401(self, task):
+        raise RuntimeError("401 Unauthorized: invalid API key")
+
+    outcome = await _run_bench(tmp_cfg, always_401)
+
+    [(_, status)] = await _bench_session(conn, outcome.bench_id)
+    assert status == "failed"
+    assert set(await _scalars(conn, "SELECT status FROM tasks")) == {"cancelled"}
+
+
+@pytest.mark.asyncio
+async def test_crashed_bench_leaves_its_session_failed(tmp_cfg, conn) -> None:
+    with (
+        patch(
+            "co_scientist.bench.runner._run_cross_tournament",
+            side_effect=RuntimeError("tournament exploded"),
+        ),
+        pytest.raises(RuntimeError, match="tournament exploded"),
+    ):
+        await _run_bench(tmp_cfg, _insert_hypothesis)
+
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["failed"]
+    assert await _scalars(conn, "SELECT status FROM sessions") == ["failed"]
+    runnable = "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'leased', 'in_progress')"
+    assert await _scalars(conn, runnable) == [0]
+
+
+@pytest.mark.asyncio
+async def test_crash_before_the_session_exists_surfaces_as_itself(tmp_cfg, conn) -> None:
+    with (
+        patch(
+            "co_scientist.bench.runner._insert_bench_row",
+            side_effect=RuntimeError("disk full"),
+        ),
+        pytest.raises(RuntimeError, match="disk full"),
+    ):
+        await _run_bench(tmp_cfg, _insert_hypothesis)
+
+    assert await _scalars(conn, "SELECT COUNT(*) FROM sessions") == [0]
+
+
+@pytest.mark.asyncio
+async def test_list_shows_no_running_session_after_a_bench(tmp_cfg, cli) -> None:
+    import asyncio
+
+    await _run_bench(tmp_cfg, _insert_hypothesis)
+
+    # The CLI runs its own event loop, so it needs a thread of its own here.
+    result = await asyncio.to_thread(cli, "list")
+
+    assert result.exit_code == 0
+    assert "done" in result.output
+    assert "running" not in result.output
+
+
+@pytest.mark.asyncio
+async def test_a_healthy_bench_reports_no_errors(tmp_cfg, conn) -> None:
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis)
+
+    for row in outcome.candidates:
+        assert row["error"] is None
+        assert row["n_errors"] == 0
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["done"]
+    assert await _scalars(conn, "SELECT error FROM bench_candidates") == [None, None]

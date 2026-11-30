@@ -109,7 +109,25 @@ class _CandidateState:
     output_tok: int = 0
     latencies_ms: list[int] = field(default_factory=list)
     gold_hits: dict[str, list[HitRecord]] = field(default_factory=dict)
+    n_errors: int = 0
     error: str | None = None
+    """The most recent failure. Generation loops carry on after one, so a
+    candidate can have produced hypotheses and still have an error."""
+
+
+# Bounds what a candidate keeps of an exception, which can carry a whole HTTP body.
+_ERROR_MAX_CHARS = 500
+
+
+def _record_failure(st: _CandidateState, err: object) -> None:
+    """Keep a failure on the candidate so it reaches the table, the DB and the report.
+
+    A generation loop must survive one bad call, but if the failure is only
+    logged, a candidate that failed every time is stored exactly like one that
+    was never asked: zero hypotheses and no error.
+    """
+    st.n_errors += 1
+    st.error = str(err)[:_ERROR_MAX_CHARS]
 
 
 @dataclass
@@ -148,6 +166,7 @@ async def run_bench(
     judge_model = judge_model or base_cfg.models.judge
 
     bench_id_ = ids.bench_id()
+    session_id = ids.session_id()
     bind(bench_id=bench_id_)
     log.info(
         "bench_started",
@@ -172,7 +191,7 @@ async def run_bench(
             preferences=([preferences_text] if preferences_text else []),
         )
         ses = Session(
-            id=ids.session_id(),
+            id=session_id,
             created_at=datetime.now(UTC), updated_at=datetime.now(UTC),
             status="running", research_goal=goal, research_plan=plan,
             config_snapshot={"bench_id": bench_id_},
@@ -240,15 +259,19 @@ async def run_bench(
         artifact_path = await write_json(
             base_cfg, ses.id, "bench", bench_id_, summary
         )
+        # A bench in which no candidate produced a hypothesis compared nothing,
+        # so it is not a success. The artifact is still written: it holds the errors.
+        status = "done" if any(st.hypotheses for st in states) else "failed"
         await conn.execute(
-            "UPDATE bench_runs SET status='done', artifact_path=?, updated_at=? WHERE id=?",
-            (artifact_path, datetime.now(UTC).isoformat(), bench_id_),
+            "UPDATE bench_runs SET status=?, artifact_path=?, updated_at=? WHERE id=?",
+            (status, artifact_path, datetime.now(UTC).isoformat(), bench_id_),
         )
         await conn.commit()
+        await _retire_bench_session(conn, session_id, status)
 
         log.info(
             "bench_done",
-            bench_id=bench_id_, n_matches=n_matches,
+            bench_id=bench_id_, status=status, n_matches=n_matches,
             total_cost_usd=round(total_cost, 4),
         )
 
@@ -265,6 +288,7 @@ async def run_bench(
             (datetime.now(UTC).isoformat(), bench_id_),
         )
         await conn.commit()
+        await _retire_bench_session(conn, session_id, "failed")
         log.exception("bench_failed", err=str(e))
         raise
     finally:
@@ -302,7 +326,7 @@ async def _generate_for_all_candidates(
                 base_cfg, conn, ses, st, n_hyps_per_candidate, per_candidate_budget_usd
             )
         except Exception as e:
-            st.error = str(e)
+            _record_failure(st, e)
             log.exception("candidate_generation_failed",
                           candidate=st.spec.label, err=str(e))
 
@@ -369,6 +393,7 @@ async def _generate_for_candidate(
             )
             log.warning("bench_generation_failed",
                         candidate=st.spec.label, idx=i, err=str(e))
+            _record_failure(st, e)
             continue
         latency = int((time.monotonic() - t0) * 1000)
         st.latencies_ms.append(latency)
@@ -491,6 +516,7 @@ async def _generate_direct_for_candidate(
             )
             log.warning("bench_direct_failed",
                         candidate=st.spec.label, idx=i, err=str(e))
+            _record_failure(st, e)
             continue
 
         latency = int((time.monotonic() - t0) * 1000)
@@ -521,6 +547,7 @@ async def _generate_direct_for_candidate(
             )
             log.warning("bench_direct_no_record",
                         candidate=st.spec.label, idx=i, reason=reason)
+            _record_failure(st, reason)
             continue
 
         statement = record.get("statement") or record.get("title") or ""
@@ -531,6 +558,7 @@ async def _generate_direct_for_candidate(
             )
             log.warning("bench_direct_invalid_record",
                         candidate=st.spec.label, idx=i)
+            _record_failure(st, "record_hypothesis missing statement")
             continue
 
         origin = f"generation/direct/{st.candidate_id}"
@@ -844,6 +872,20 @@ async def _insert_bench_row(
     await conn.commit()
 
 
+async def _retire_bench_session(
+    conn: aiosqlite.Connection, session_id: str, status: str
+) -> None:
+    """Make the bench's private session inert now that the bench is over.
+
+    The row has to stay: scripts/build_bench_report.py finds a bench's
+    hypotheses through it. But left `running`, with failed calls requeued as
+    `pending`, it is what `co-scientist list` shows as a live run and what a
+    worker would pick up. A no-op if the session row was never created.
+    """
+    await task_repo.cancel_unfinished_for_session(conn, session_id)
+    await sess_repo.set_status(conn, session_id, status)
+
+
 async def _persist_candidate_stats(conn: aiosqlite.Connection, st: _CandidateState) -> None:
     elos = list(st.elos.values())
     mean_elo = sum(elos) / len(elos) if elos else None
@@ -912,6 +954,7 @@ def _build_summary(
             "gold_recall": (len(hit_names) / goldset_size) if goldset_size else None,
             "gold_hit_names": hit_names,
             "gold_hit_detail": hit_detail,
+            "n_errors": st.n_errors,
             "error": st.error,
         })
     # Primary sort: gold recall (more hits = better) when a gold set was

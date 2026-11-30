@@ -77,7 +77,7 @@ async def judge(
 async def _judge_via_backend(
     cfg: Config, *, system: str, user: str, rubric: list[RubricCriterion]
 ) -> dict[str, Any]:
-    """Score via the configured agent CLI.
+    """Score via the configured backend, an API provider or an agent CLI.
 
     Runs with `db=None`: a judgement is a one-off with no session to attach a
     transcript to, and the eval runner aggregates over many fixtures anyway.
@@ -112,15 +112,15 @@ async def _judge_via_backend(
     except Exception as e:
         return {"scores": [], "weighted": 0.0, "notes": f"judge call failed: {e}"}
 
-    for name, payload in (resp.capture.records if resp.capture else []):
-        if name == "record_rubric_score":
-            scores = payload.get("scores", [])
-            return {
-                "scores": scores,
-                "weighted": weighted_total(rubric, scores),
-                "notes": payload.get("overall_notes", ""),
-            }
-    return {"scores": [], "weighted": 0.0, "notes": "no rubric score recorded"}
+    payload = resp.tool_input("record_rubric_score")
+    if payload is None:
+        return {"scores": [], "weighted": 0.0, "notes": "no rubric score recorded"}
+    scores = payload.get("scores", [])
+    return {
+        "scores": scores,
+        "weighted": weighted_total(rubric, scores),
+        "notes": payload.get("overall_notes", ""),
+    }
 
 
 # Pre-built rubrics for the four agents that have measurable outputs.

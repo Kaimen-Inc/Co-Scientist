@@ -54,6 +54,11 @@ from .budgets import TokenBudget
 from .retry import RetryPolicy, with_retry
 from .routing import estimate_cost_usd
 
+# Providers that may legitimately need no API key: a local Ollama, or whatever
+# server the user pointed `openai_compatible` at. Every other OpenAI-compatible
+# provider is a hosted API.
+_KEYLESS_PROVIDERS = frozenset({"ollama", "openai_compatible"})
+
 _CANONICAL_TOOL_CALL_FIELDS = frozenset({"id", "type", "function"})
 _NO_TOOL_CALL_REPLAY_FIELDS: frozenset[str] = frozenset()
 
@@ -132,7 +137,7 @@ class OpenAIClient:
         self,
         cfg: Config,
         *,
-        db: aiosqlite.Connection,
+        db: aiosqlite.Connection | None,
         budget: TokenBudget,
         retry_policy: RetryPolicy | None = None,
         compat_mode: bool = False,
@@ -188,8 +193,10 @@ class OpenAIClient:
                 or ""
             )
         # Local OpenAI-compat servers (Ollama, vLLM, LM Studio) often don't
-        # need a real key but the SDK rejects an empty string.
-        if not api_key and self._compat_mode:
+        # need a real key but the SDK rejects an empty string. A hosted preset
+        # gets no placeholder: it must fail here, with the message below, not
+        # as a 401 on its first call.
+        if not api_key and self._provider_name in _KEYLESS_PROVIDERS:
             api_key = "compat-no-key"
         if not api_key:
             raise RuntimeError(
@@ -276,6 +283,20 @@ class OpenAIClient:
             actual_output_tokens=out_tok,
             actual_usd=cost_usd,
         )
+
+        # One-off callers (the eval judge, the safety classifier) pass db=None:
+        # there is no session to attach a transcript to. Skip persistence, as the
+        # CLI backends do, rather than failing after the call is already paid for.
+        if self._db is None:
+            return AnthropicResponse(
+                raw=message,
+                transcript_id="",
+                cost_usd=cost_usd,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read=0,
+                cache_write=0,
+            )
 
         trn_id = transcript_id()
         artifact = {

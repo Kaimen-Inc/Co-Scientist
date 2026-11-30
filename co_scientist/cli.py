@@ -21,11 +21,15 @@ from rich.markup import escape
 from rich.table import Table
 
 from .config import ConfigError, load_config
+from .evals.runner import agents_with_fixtures, run_agent, run_all
 from .logging import get_logger, setup_logging
 from .models import FeedbackKind
 from .storage import db as db_mod
 
 VERSION = "0.1.0"
+
+# Resolved once so the `eval` help and its check cannot disagree about what exists.
+_EVAL_AGENTS = agents_with_fixtures()
 
 app = typer.Typer(
     help="AI Co-Scientist — multi-agent hypothesis generation, ranking, and synthesis.",
@@ -71,7 +75,7 @@ def _main(
 
 def _require_backend(cfg) -> None:
     """Abort early if the configured backend has no usable credentials."""
-    from .llm.provider import check_backend, check_models
+    from .llm.provider import check_models
 
     # A warning, not a refusal: the check is a naming heuristic, and an exotic
     # but valid endpoint should not be blocked by it. Printed here because this
@@ -79,6 +83,13 @@ def _require_backend(cfg) -> None:
     # model call — a 404 once the session is already going.
     for problem in check_models(cfg):
         console.print(f"[yellow]warning:[/yellow] {escape(problem)}")
+
+    _require_ready(cfg)
+
+
+def _require_ready(cfg) -> None:
+    """Exit 1 with the reason unless the backend `cfg` selects can be used."""
+    from .llm.provider import check_backend
 
     status = check_backend(cfg)
     if status.ok:
@@ -591,12 +602,25 @@ def estimate(ctx: typer.Context) -> None:
 @app.command("eval")
 def eval_cmd(
     ctx: typer.Context,
-    agent: str | None = typer.Argument(None, help="generation|reflection|ranking|overview"),
+    agent: str | None = typer.Argument(
+        None,
+        help=f"{'|'.join(_EVAL_AGENTS)}: the agents with bundled fixtures. Omit to run them all.",
+    ),
     offline: bool = typer.Option(False, "--offline", help="Structural checks only; no judge."),
 ) -> None:
     """Run the eval rubric runner over the bundled fixtures."""
     cfg, _ = ctx.obj
-    from .evals.runner import run_agent, run_all
+
+    if agent is not None and agent not in _EVAL_AGENTS:
+        console.print(
+            f"[red]No eval fixtures for agent {agent!r}. "
+            f"Agents with fixtures: {', '.join(_EVAL_AGENTS)}.[/red]"
+        )
+        raise typer.Exit(2)
+
+    # The judge is a model call. Offline mode makes none, so it needs no backend.
+    if not offline:
+        _require_backend(cfg)
 
     if agent:
         result = asyncio.run(run_agent(cfg, agent, offline=offline))
@@ -762,6 +786,17 @@ def bench_cmd(
         raise typer.Exit(2)
     judge_provider, judge_model = judge.split(":", 1)
 
+    # Every backend the bench touches must be usable, not just the one
+    # `[llm] provider` names. Fail now, before a generation call is paid for.
+    # The judge only counts when matches are played.
+    providers = {c.provider for c in candidates}
+    if matches > 0:
+        providers.add(judge_provider)
+    for provider in sorted(providers):
+        probe = cfg.model_copy(deep=True)
+        probe.llm.provider = provider
+        _require_ready(probe)
+
     _ensure_db(cfg)
     outcome = asyncio.run(
         run_bench(
@@ -811,6 +846,15 @@ def bench_cmd(
     console.print(f"[dim]Total cost: ${outcome.total_cost_usd:.4f}[/dim]")
     console.print(f"[dim]Artifact: {outcome.artifact_path}[/dim]")
 
+    # Generation carries on after a failed call, so a candidate can have both
+    # hypotheses and errors: say how many calls failed, and the last reason.
+    for row in outcome.candidates:
+        if row.get("error"):
+            console.print(
+                f"[red]  {escape(row['label'])}: {row.get('n_errors') or 0} failed, "
+                f"last error: {escape(row['error'])}[/red]"
+            )
+
     if goldset is not None:
         # Per-candidate hit detail so you can see which specific entities surfaced.
         for row in outcome.candidates:
@@ -819,6 +863,12 @@ def bench_cmd(
                 console.print(
                     f"[dim]  {escape(row['label'])} surfaced: {', '.join(hits)}[/dim]"
                 )
+
+    if not any(row["n_hypotheses"] for row in outcome.candidates):
+        console.print(
+            "[red]No candidate produced a hypothesis, so there is nothing to compare.[/red]"
+        )
+        raise typer.Exit(1)
 
 
 @tools_app.command("list")

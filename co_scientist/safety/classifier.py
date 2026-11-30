@@ -143,12 +143,12 @@ class SafetyClassifier:
             return ClassifierResult(categories=["none"], confidence=0.0,
                                     rationale=f"classifier_error: {e!s}")
 
-        for name, payload in (resp.capture.records if resp.capture else []):
-            if name == "record_safety_assessment":
-                return ClassifierResult(
-                    categories=list(payload.get("categories", ["none"])),
-                    confidence=float(payload.get("confidence", 0.0)),
-                    rationale=str(payload.get("rationale", "")),
-                )
-        return ClassifierResult(categories=["none"], confidence=0.0,
-                                rationale="no safety assessment recorded")
+        payload = resp.tool_input("record_safety_assessment")
+        if payload is None:
+            return ClassifierResult(categories=["none"], confidence=0.0,
+                                    rationale="no safety assessment recorded")
+        return ClassifierResult(
+            categories=list(payload.get("categories", ["none"])),
+            confidence=float(payload.get("confidence", 0.0)),
+            rationale=str(payload.get("rationale", "")),
+        )

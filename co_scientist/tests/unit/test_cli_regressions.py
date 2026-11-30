@@ -260,6 +260,20 @@ def bench_outcome(candidates, **row_overrides) -> BenchOutcome:
     return BenchOutcome("bench_x", rows, 0, 0.0, "artifacts/bench_x.json")
 
 
+@pytest.fixture
+def backends_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every backend reports ready. `bench` refuses to start otherwise, and these
+    tests are about what it prints, not about whether it may start."""
+    monkeypatch.setattr(
+        "co_scientist.llm.provider.check_backend",
+        lambda cfg: BackendStatus(
+            backend=cfg.llm.provider, binary="", binary_path=None, version=None,
+            authenticated=True, detail="ok",
+        ),
+    )
+
+
+@pytest.mark.usefixtures("backends_ready")
 def test_bench_shows_bracketed_labels_verbatim(
     h: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -509,6 +523,7 @@ def test_run_and_resume_apply_migrations_before_the_supervisor_starts(
     assert "Done." in result.output
 
 
+@pytest.mark.usefixtures("backends_ready")
 def test_bench_applies_pending_migrations_before_running(
     h: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -656,6 +671,7 @@ def test_tools_help_only_claims_what_exists(h: Harness) -> None:
     assert "list" in output
 
 
+@pytest.mark.usefixtures("backends_ready")
 def test_bench_table_labels_latency_as_the_mean(
     h: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
