@@ -415,12 +415,16 @@ def test_the_cli_reports_a_utf16_config_without_a_traceback(tmp_path: Path) -> N
     assert isinstance(result.exception, SystemExit)
 
 
-def _sections() -> list[tuple[str, type[BaseModel]]]:
+def _sections(
+    parent: type[BaseModel] = Config, prefix: str = ""
+) -> list[tuple[str, type[BaseModel]]]:
+    """Every section of the config, nested ones such as `llm.claude_cli` included."""
     found = []
-    for name, field in Config.model_fields.items():
+    for name, field in parent.model_fields.items():
         model = field.annotation
         if name != "secrets" and isinstance(model, type) and issubclass(model, BaseModel):
-            found.append((name, model))
+            found.append((f"{prefix}{name}", model))
+            found += _sections(model, f"{prefix}{name}.")
     return found
 
 
