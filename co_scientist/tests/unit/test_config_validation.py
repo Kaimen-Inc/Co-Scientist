@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import itertools
 import tomllib
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from co_scientist.cli import app
 from co_scientist.config import (
     RESOURCES_DIR,
     ROUTE_KEYS,
+    WALL_CLOCK_CEILING_SECONDS,
     BudgetSharesCfg,
     Config,
     ConfigError,
@@ -242,6 +244,7 @@ def test_a_float_that_makes_every_comparison_false_or_is_out_of_range_is_rejecte
         ("vectors.dedup_cosine_threshold", "1.0"),
         ("web_ui.port", "1"),
         ("web_ui.port", "65535"),
+        ("run.wall_clock_seconds", str(WALL_CLOCK_CEILING_SECONDS)),
     ],
 )
 def test_the_limit_itself_is_allowed(tmp_path: Path, dotted: str, value: str) -> None:
@@ -250,6 +253,19 @@ def test_the_limit_itself_is_allowed(tmp_path: Path, dotted: str, value: str) ->
     cfg = load_config(_overlay(tmp_path, f"[{section}]\n{key} = {value}\n"))
 
     assert getattr(getattr(cfg, section), key) == tomllib.loads(f"v = {value}")["v"]
+
+
+@pytest.mark.parametrize("seconds", [WALL_CLOCK_CEILING_SECONDS + 1, 99999999999999])
+def test_a_wall_clock_too_long_for_a_deadline_is_rejected(tmp_path: Path, seconds: int) -> None:
+    """Past the ceiling `now + timedelta(seconds=...)` overflows where the run sets its
+    deadline, and the command ended in a traceback."""
+    _assert_rejected(tmp_path, "run.wall_clock_seconds", str(seconds))
+
+
+def test_the_longest_wall_clock_still_makes_a_deadline() -> None:
+    deadline = datetime.now(UTC) + timedelta(seconds=WALL_CLOCK_CEILING_SECONDS)
+
+    assert deadline.year < 9999
 
 
 @pytest.mark.parametrize("value", ['""', '"   "', '"\\t"'])

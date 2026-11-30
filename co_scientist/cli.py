@@ -22,7 +22,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from .config import ConfigError, load_config
+from .config import WALL_CLOCK_CEILING_SECONDS, ConfigError, load_config
 from .evals.runner import agents_with_fixtures, run_agent, run_all, scored_fixtures
 from .logging import get_logger, setup_logging
 from .models import FeedbackKind
@@ -454,7 +454,8 @@ def run(
         3, "--n", min=1, help="Number of initial Generation calls (parallel)."
     ),
     wall_clock: int | None = typer.Option(
-        None, "--wall-clock", min=1, help="Override wall-clock cap in seconds."
+        None, "--wall-clock", min=1, max=WALL_CLOCK_CEILING_SECONDS,
+        help="Override wall-clock cap in seconds.",
     ),
     budget_usd: float | None = typer.Option(
         None, "--budget-usd", callback=_positive_finite, help="Override session USD budget."

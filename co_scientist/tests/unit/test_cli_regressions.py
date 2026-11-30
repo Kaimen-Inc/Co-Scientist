@@ -23,7 +23,13 @@ from typer.testing import CliRunner
 
 from co_scientist import cli as cli_mod
 from co_scientist.bench import PRESETS, BenchOutcome
-from co_scientist.config import Config, ConfigError, StorageCfg, load_config
+from co_scientist.config import (
+    WALL_CLOCK_CEILING_SECONDS,
+    Config,
+    ConfigError,
+    StorageCfg,
+    load_config,
+)
 from co_scientist.llm.provider import BackendStatus
 from co_scientist.models import Hypothesis, ResearchPlan, Session
 from co_scientist.models.session import SessionStatus
@@ -767,6 +773,9 @@ def _spy_on_the_supervisor(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, An
         ("--n", "0"), ("--n", "-1"),
         ("--concurrency", "0"), ("--concurrency", "-2"),
         ("--wall-clock", "0"), ("--wall-clock", "-5"),
+        # Past the ceiling, `now + timedelta(seconds=...)` overflows: a traceback.
+        ("--wall-clock", str(WALL_CLOCK_CEILING_SECONDS + 1)),
+        ("--wall-clock", "99999999999999"),
         ("--budget-usd", "0"), ("--budget-usd", "-1"),
         # nan never compares greater than anything, so a nan cap would never trip.
         ("--budget-usd", "nan"), ("--budget-usd", "inf"),
@@ -782,6 +791,17 @@ def test_run_refuses_a_number_that_cannot_be_right(
     assert_exit(result, 2)
     assert option in flat(result.output)
     assert calls == []
+
+
+def test_run_accepts_the_longest_wall_clock_there_is(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _spy_on_the_supervisor(monkeypatch)
+
+    result = h.invoke("run", "a goal", "--wall-clock", str(WALL_CLOCK_CEILING_SECONDS))
+
+    assert_exit(result, 0)
+    assert calls[0]["wall_clock_seconds"] == WALL_CLOCK_CEILING_SECONDS
 
 
 def test_run_passes_its_numeric_options_on(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -78,11 +78,17 @@ _EmbeddingsProvider = Annotated[Literal["voyage", "openai", "hash"], BeforeValid
 _SearchProvider = Annotated[Literal["tavily", "brave"], BeforeValidator(_lowered)]
 
 
+# The longest wall clock a run can be given. A year is far beyond any real run, and without
+# a ceiling a large enough number overflows `now + timedelta(seconds=...)`, where the
+# deadline is set, and ends the command in a traceback. The web form caps tighter still.
+WALL_CLOCK_CEILING_SECONDS = 365 * 24 * 3600
+
+
 class RunCfg(_Section):
     concurrency: PositiveInt = 4
     max_ideas: PositiveInt = 60
     max_matches_per_idea: PositiveInt = 12
-    wall_clock_seconds: PositiveInt = 7200
+    wall_clock_seconds: int = Field(default=7200, gt=0, le=WALL_CLOCK_CEILING_SECONDS)
     budget_tokens: PositiveInt = 5_000_000
     budget_usd: float = Field(default=25.0, gt=0, allow_inf_nan=False)
 
