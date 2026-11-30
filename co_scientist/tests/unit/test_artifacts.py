@@ -96,6 +96,64 @@ async def test_write_text_replaces_a_lone_surrogate_instead_of_failing(tmp_path:
     assert _files(tmp_path) == [rel]
 
 
+def test_a_lone_surrogate_in_text_is_replaced_and_a_whole_pair_stays() -> None:
+    replace = artifacts.replace_lone_surrogates
+
+    assert replace("a\ud835b") == "a\ufffdb"                   # a high half
+    assert replace("a\udc00b") == "a\ufffdb"                   # a low half
+    assert replace("\ud800 first, last \udfff") == "\ufffd first, last \ufffd"
+    assert replace("\ud83d\ude00") == "\U0001f600"            # high then low: one character
+    assert replace("\ude00\ud83d") == "\ufffd\ufffd"         # low then high: two lone halves
+    assert replace("\ud800\ud800") == "\ufffd\ufffd"
+    assert replace("\u03b1-synuclein \U0001f600 \ufeff") == "\u03b1-synuclein \U0001f600 \ufeff"
+    assert replace("") == ""
+
+
+def test_a_lone_surrogate_is_replaced_in_every_string_and_key_of_a_nested_value() -> None:
+    value = {
+        "a\ud835": ["x\udc00", {"deep": ["y\ud800", 1]}],
+        "ok": 2.5, "flag": True, "nothing": None, 3: "int key \ud835",
+    }
+
+    out = artifacts.replace_lone_surrogates(value)
+
+    assert out == {
+        "a\ufffd": ["x\ufffd", {"deep": ["y\ufffd", 1]}],
+        "ok": 2.5, "flag": True, "nothing": None, 3: "int key \ufffd",
+    }
+    assert list(out) == ["a\ufffd", "ok", "flag", "nothing", 3], "order kept"
+
+
+def test_replacing_lone_surrogates_builds_a_new_value_and_leaves_the_old_one_alone() -> None:
+    inner = ["x\ud835"]
+    value = {"k": inner}
+
+    out = artifacts.replace_lone_surrogates(value)
+
+    assert out["k"] is not inner and out is not value
+    assert value == {"k": ["x\ud835"]} and inner == ["x\ud835"]
+
+
+def test_of_two_keys_that_become_the_same_the_later_one_wins() -> None:
+    two_ways = {"a" + chr(0xD800): 1, "a" + chr(0xD801): 2}
+
+    assert artifacts.replace_lone_surrogates(two_ways) == {"a\ufffd": 2}
+
+
+def test_a_value_nested_deeper_than_the_interpreter_recurses_is_still_cleaned() -> None:
+    """A model's JSON can nest arbitrarily deep; a recursive walk would raise RecursionError."""
+    depth = 20_000
+    value: list = ["leaf \ud835"]
+    for _ in range(depth):
+        value = [value]
+
+    out = artifacts.replace_lone_surrogates(value)
+
+    for _ in range(depth):
+        (out,) = out
+    assert out == ["leaf \ufffd"]
+
+
 @pytest.mark.asyncio
 async def test_a_write_that_fails_leaves_no_temp_file_behind(tmp_path: Path) -> None:
     """Where the file should go there is a directory, so the final rename fails."""

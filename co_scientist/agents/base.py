@@ -11,6 +11,7 @@ from ..config import Config
 from ..llm.provider import LLMProvider
 from ..models import Task, TaskResult
 from ..safety.quoting import SAFETY_PREAMBLE
+from ..storage.artifacts import replace_lone_surrogates
 from ..tools.registry import ToolRegistry
 
 
@@ -47,12 +48,16 @@ class BaseAgent:
     def _final_tool_use(response, tool_name: str) -> dict[str, Any] | None:
         """Find the most recent tool_use block with the given name in a response.
 
-        Returns the .input dict, or None if not present.
+        Returns a copy of the .input dict, or None if not present. A lone surrogate in it
+        (a model's JSON escape for half of a UTF-16 pair) is replaced here, because the
+        hypothesis id, the database and the embedder all fail on one after the call was
+        paid for, and only the MCP server's refusal, for the tools it serves, catches it
+        earlier. The same goes for `_final_text`.
         """
         for block in reversed(response.raw.content or []):
             if getattr(block, "type", None) == "tool_use" and getattr(block, "name", "") == tool_name:
                 inp = getattr(block, "input", None)
-                return dict(inp) if isinstance(inp, dict) else None
+                return replace_lone_surrogates(inp) if isinstance(inp, dict) else None
         return None
 
     @staticmethod
@@ -61,4 +66,4 @@ class BaseAgent:
         for block in response.raw.content or []:
             if getattr(block, "type", None) == "text":
                 parts.append(getattr(block, "text", ""))
-        return "\n".join(parts).strip()
+        return replace_lone_surrogates("\n".join(parts).strip())

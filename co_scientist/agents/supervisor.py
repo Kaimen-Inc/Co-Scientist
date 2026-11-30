@@ -47,7 +47,7 @@ from ..orchestrator.termination import (
     snapshot_top_k,
 )
 from ..storage import db as db_mod
-from ..storage.artifacts import session_root, write_text
+from ..storage.artifacts import replace_lone_surrogates, session_root, write_text
 from ..storage.repos import events as events_repo
 from ..storage.repos import feedback as fb_repo
 from ..storage.repos import hypotheses as hyp_repo
@@ -355,7 +355,7 @@ class Supervisor:
             if getattr(b, "type", None) == "tool_use" and getattr(b, "name", "") == "record_research_plan":
                 inp = getattr(b, "input", None)
                 if isinstance(inp, dict):
-                    record = inp
+                    record = replace_lone_surrogates(inp)    # the plan is stored as JSON text
                     break
         if record is None:
             log.warning("parse_goal_no_record", note="falling back to bare ResearchPlan")
