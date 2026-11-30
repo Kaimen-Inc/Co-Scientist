@@ -21,6 +21,7 @@ from co_scientist import ids
 from co_scientist.agents import supervisor as supervisor_mod
 from co_scientist.agents.base import AgentDeps
 from co_scientist.agents.supervisor import NotResumable, Supervisor
+from co_scientist.config import Config
 from co_scientist.llm.budgets import BudgetExceeded, TokenBudget
 from co_scientist.models import (
     Hypothesis,
@@ -410,7 +411,9 @@ async def test_a_new_session_is_locked_while_it_runs(tmp_cfg, monkeypatch) -> No
     after.release()
 
 
-async def _start_with_preferences(tmp_cfg, monkeypatch, preferences_text):
+async def _start_with_preferences(
+    tmp_cfg: Config, monkeypatch: pytest.MonkeyPatch, preferences_text: str | None
+) -> tuple[str, str | None]:
     """Start a new session with the model and the loop stubbed.
 
     Returns its id and the preferences text the plan call was given.
