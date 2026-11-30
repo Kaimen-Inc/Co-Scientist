@@ -39,13 +39,29 @@ _DANGER_PREFIX_RE = re.compile(
 _MAX_STRIP_PASSES = 8
 
 
+def _remove_tags(pattern: re.Pattern[str], text: str) -> str:
+    """`pattern.sub("", text)` for a tag pattern that ends in `[^>]*>`, in linear time.
+
+    On its own that pattern is quadratic. An opener with no `>` after it scans the
+    rest of the text for one, and so does every opener after it, so N openers in a
+    text of L characters cost O(N * L). A hostile page controls the text (web_fetch
+    returns up to 5 MB), and a few hundred thousand openers block the event loop for
+    many minutes.
+    A match ends at a `>`, and every opener before the last `>` has one after it. So
+    nothing after the last `>` can match and nothing before it can fail to, and the
+    unterminated openers, which are all after it, are set aside and left in the text.
+    """
+    end = text.rfind(">") + 1
+    return pattern.sub("", text[:end]) + text[end:]
+
+
 def _strip_dangerous(text: str) -> str:
     # Remove any pre-existing closing/opening tags so a forged block can't escape early.
     # Removing a tag can splice the text around it into a new one
     # ("</UNTRUSTED_</UNTRUSTED_SOURCE>SOURCE_END>" is a forged closing tag once the
     # inner tag is gone), so strip until a pass changes nothing.
     for _ in range(_MAX_STRIP_PASSES):
-        stripped = _HYP_RE.sub("", _OPEN_RE.sub("", text))
+        stripped = _remove_tags(_HYP_RE, _remove_tags(_OPEN_RE, text))
         if stripped == text:
             break
         text = stripped
