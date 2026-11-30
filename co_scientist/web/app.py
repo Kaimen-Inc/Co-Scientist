@@ -17,12 +17,13 @@ import logging as stdlib_logging
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from pydantic import StringConstraints
 from sse_starlette.sse import EventSourceResponse
 from structlog.contextvars import get_contextvars
 
@@ -52,6 +53,18 @@ MAX_ID_CHARS = 200
 MAX_N_INITIAL = 50
 MAX_WALL_CLOCK_SECONDS = 7 * 24 * 3600
 MAX_BUDGET_FACTOR = 10
+
+# A required text field of a form. The whitespace around it is not part of it,
+# and a field of nothing but whitespace is as empty as one left blank: the form
+# refuses it with a 422 instead of starting a run or storing feedback on it.
+# `Form()` sits inside the Annotated on purpose: given as a default value
+# (`= Form(...)`) FastAPI drops the constraints that come with the annotation,
+# the length bound included.
+RequiredFormText = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_TEXT_CHARS),
+    Form(),
+]
 
 
 def create_app(cfg: Config | None = None) -> FastAPI:
@@ -95,7 +108,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.post("/sessions/new")
     async def create_session(
         request: Request,
-        goal: str = Form(..., max_length=MAX_TEXT_CHARS),
+        goal: RequiredFormText,
         preferences: str = Form("", max_length=MAX_TEXT_CHARS),
         budget_usd: float = Form(
             cfg.run.budget_usd, gt=0, le=max_budget_usd, allow_inf_nan=False
@@ -326,7 +339,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.post("/api/sessions/{session_id}/feedback")
     async def api_feedback(
         session_id: str,
-        text: str = Form(..., max_length=MAX_TEXT_CHARS),
+        text: RequiredFormText,
         kind: FeedbackKind = Form("directive"),
         target_id: str = Form("", max_length=MAX_ID_CHARS),
     ) -> JSONResponse:

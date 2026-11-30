@@ -409,6 +409,8 @@ def test_an_x_frame_options_the_app_sets_does_not_weaken_the_guard() -> None:
         ("wall_clock_seconds", "0"),
         ("wall_clock_seconds", str(7 * DAY + 1)),
         pytest.param("goal", "x" * 10_001, id="goal-10001-chars"),
+        pytest.param("goal", "   \n ", id="goal-whitespace-only"),
+        pytest.param("goal", "\u00a0\t\r\n", id="goal-unicode-whitespace-only"),
         pytest.param("preferences", "x" * 10_001, id="preferences-10001-chars"),
     ],
 )
@@ -437,6 +439,15 @@ def test_values_at_the_bounds_are_accepted_unchanged(
     assert started[0]["wall_clock_seconds"] == 7 * DAY
 
 
+def test_the_goal_is_stored_without_the_whitespace_around_it(
+    client: TestClient, started: list
+) -> None:
+    r = client.post("/sessions/new", data={"goal": "  investigate X \n"}, follow_redirects=False)
+    assert r.status_code == 303
+    assert _wait_for(lambda: started)
+    assert started[0]["goal"] == "investigate X"
+
+
 def test_new_session_defaults_still_apply_when_fields_are_blank(
     client: TestClient, started: list
 ) -> None:
@@ -459,6 +470,33 @@ async def test_oversized_feedback_is_422_and_never_stored(
         data = {"text": "t", field: "x" * 10_001}
         r = client.post(f"/api/sessions/{session_id}/feedback", data=data)
         assert r.status_code == 422, field
+    conn = await db_mod.connect(tmp_cfg)
+    try:
+        assert await fb_repo.active_for_session(conn, session_id) == []
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_feedback_is_stored_without_the_whitespace_around_it(
+    client: TestClient, tmp_cfg: Config, session_id: str
+) -> None:
+    r = client.post(f"/api/sessions/{session_id}/feedback", data={"text": "  focus on X \n"})
+    assert r.status_code == 200
+    conn = await db_mod.connect(tmp_cfg)
+    try:
+        assert [f.text for f in await fb_repo.active_for_session(conn, session_id)] == ["focus on X"]
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["", "   \n ", "\u00a0\t"], ids=["empty", "spaces", "unicode-space"])
+async def test_blank_feedback_is_422_and_never_stored(
+    client: TestClient, tmp_cfg: Config, session_id: str, text: str
+) -> None:
+    r = client.post(f"/api/sessions/{session_id}/feedback", data={"text": text})
+    assert r.status_code == 422
     conn = await db_mod.connect(tmp_cfg)
     try:
         assert await fb_repo.active_for_session(conn, session_id) == []
