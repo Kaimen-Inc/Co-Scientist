@@ -241,7 +241,8 @@ def _embeddings_cfg(monkeypatch, provider: str, *, voyage: bool, openai: bool):
     monkeypatch.delenv("VOYAGE_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     cfg = Config()
-    cfg.embeddings.provider = provider
+    # Assigning skips validation, so the tests can name a provider that does not exist.
+    cfg.embeddings.provider = provider  # type: ignore[assignment]
     cfg.secrets.VOYAGE_API_KEY = "voyage-fake" if voyage else ""
     cfg.secrets.OPENAI_API_KEY = "openai-fake" if openai else ""
     return cfg
