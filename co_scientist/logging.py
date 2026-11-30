@@ -1,8 +1,11 @@
 """Structlog setup.
 
-Emits JSONL to stdout and (when a session is bound) also to
-`data/logs/session-<id>.jsonl`. The bound contextvars (session_id, task_id,
-agent, trace_id, span_id) propagate to every log line for free.
+Emits JSONL to stdout only. There is no per-session log file: `add_session_sink`
+below is never called, and structlog prints through
+`PrintLoggerFactory(file=sys.stdout)` rather than stdlib logging, so the
+`FileHandler` it installs would stay empty even if it were. The contextvars
+bound with `bind` (session_id, task_id and agent under the Supervisor, bench_id
+under a bench run) propagate to every log line for free.
 """
 
 from __future__ import annotations
@@ -63,7 +66,13 @@ _session_sinks: dict[str, Any] = {}
 
 
 def add_session_sink(session_id: str, log_path: Path) -> None:
-    """Tee subsequent log lines to a per-session JSONL file via stdlib logging."""
+    """Intended to tee log lines to a per-session JSONL file via stdlib logging.
+
+    Dead code, and it would not work: nothing calls it, and structlog does not
+    log through stdlib logging (see `setup_logging`), so the `FileHandler` added
+    here never receives a line. Kept so a real per-session sink has a starting
+    point. `Config.session_log_path` is the matching unused path helper.
+    """
     log_path.parent.mkdir(parents=True, exist_ok=True)
     handler = logging.FileHandler(log_path, encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(message)s"))

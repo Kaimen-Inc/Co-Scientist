@@ -410,6 +410,8 @@ class Config(BaseModel):
         return self.data_dir / "vectors" / session_id
 
     def session_log_path(self, session_id: str) -> Path:
+        # Unused: nothing writes a per-session log file (logs go to stdout; see
+        # `logging.add_session_sink`, which is never called).
         return self.data_dir / "logs" / f"session-{session_id}.jsonl"
 
 
