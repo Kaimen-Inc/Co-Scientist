@@ -821,6 +821,30 @@ async def test_an_overview_the_agent_wrote_before_the_call_failed_is_kept_and_po
     assert (tmp_cfg.data_dir / real).read_text(encoding="utf-8") == "# Written, then it failed"
 
 
+async def test_the_plain_overview_is_written_again_when_the_session_is_finalized_again(
+    tmp_cfg, conn, finalizer, monkeypatch
+) -> None:
+    """Only an overview a model wrote is kept. The plain list is not one: the run went on
+    after the finalize that wrote it, so a session whose overview fails again is left with
+    the list as it is now, not as it was before the resume."""
+    await _session(conn)
+    monkeypatch.setattr(supervisor_mod, "MetaReviewAgent", _BrokenMetaReview)
+
+    first = await finalizer(StopReason.ELO_STABLE)
+    assert first.final_overview
+    assert "**Hypotheses produced.** 0" in (tmp_cfg.data_dir / first.final_overview).read_text(
+        encoding="utf-8"
+    )
+
+    await _hypotheses(conn, 2)
+    with capture_logs() as logs:
+        second = await finalizer(StopReason.ELO_STABLE)
+
+    text = (tmp_cfg.data_dir / second.final_overview).read_text(encoding="utf-8")
+    assert "**Hypotheses produced.** 2" in text
+    assert not [e for e in logs if e["event"] == "final_overview_kept"]
+
+
 class _InterruptedMetaReview:
     """Ctrl-C while the overview is written: the model call is cancelled."""
 
