@@ -42,12 +42,14 @@ def make_session(
     goal: str = "a goal",
     status: SessionStatus = "running",
     final_overview: str | None = None,
+    bench_id: str | None = None,
 ) -> Session:
     now = datetime.now(UTC)
     return Session(
         id=session_id, created_at=now, updated_at=now, status=status,
         research_goal=goal, research_plan=ResearchPlan(objective=goal),
-        config_snapshot={}, budget_tokens=1000, budget_usd=1.0,
+        config_snapshot={"bench_id": bench_id} if bench_id else {},
+        budget_tokens=1000, budget_usd=1.0,
         final_overview=final_overview,
     )
 
@@ -87,6 +89,7 @@ class Harness:
         goal: str = "a goal",
         overview: str | None = None,
         status: SessionStatus = "running",
+        bench_id: str | None = None,
     ) -> str:
         """Insert a session (and its overview file, if given) the way the Supervisor would."""
         self.init_db()
@@ -96,7 +99,9 @@ class Harness:
             path = self.cfg.data_dir / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(overview, encoding="utf-8")
-        session = make_session(session_id, goal=goal, status=status, final_overview=rel)
+        session = make_session(
+            session_id, goal=goal, status=status, final_overview=rel, bench_id=bench_id
+        )
         self.query(lambda conn: sess_repo.insert(conn, session))
         return session_id
 
@@ -893,6 +898,20 @@ def test_resume_hands_a_known_session_to_the_supervisor(
 
     assert_exit(result, 0)
     assert "Done." in result.output
+
+
+def test_resume_refuses_a_benchs_private_session(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`co-scientist list` shows it, and resuming it would requeue the bench's cancelled
+    generation calls and run them as a research session."""
+    sid = h.add_session("ses_bench", status="done", bench_id="bench_x")
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+
+    result = h.invoke("resume", sid)
+
+    assert_exit(result, 1)
+    assert "bench" in flat(result.output)
+    assert "Traceback" not in result.output
+    assert h.session_status(sid) == "done"
 
 
 def test_resume_reports_an_unknown_session_before_it_checks_the_backend(

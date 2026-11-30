@@ -526,13 +526,16 @@ def resume(
     if asyncio.run(_session_status(cfg, session_id)) is None:
         raise _no_such_session(session_id)
     _require_backend(cfg)
-    from .agents.supervisor import Supervisor
+    from .agents.supervisor import NotResumable, Supervisor
     from .storage.repos import sessions as sess_repo
     from .storage.session_lock import SessionBusy
 
     sup = Supervisor(cfg)
     try:
         sid = asyncio.run(sup.run_session("", resume_session_id=session_id))
+    except NotResumable as e:
+        console.print(f"[red]{escape(str(e))}[/red]")
+        raise typer.Exit(1) from e
     except SessionBusy as busy:
         current = asyncio.run(_session_status(cfg, session_id))
         if current != "paused":

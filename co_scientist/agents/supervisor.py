@@ -88,6 +88,10 @@ async def _require_session(conn: aiosqlite.Connection, session_id: str) -> Sessi
 # ----------------------------- public API ----------------------------- #
 
 
+class NotResumable(RuntimeError):
+    """The session exists but `resume` must not run it."""
+
+
 class Supervisor:
     """One-process Supervisor; CLI invokes via `await supervisor.run_session(...)`."""
 
@@ -248,6 +252,13 @@ class Supervisor:
         session = await sess_repo.fetch(conn, session_id)
         if session is None:
             raise RuntimeError(f"no such session: {session_id}")
+        if "bench_id" in session.config_snapshot:
+            # A bench keeps its generation calls in a private session, ends it `done` and
+            # cancels what it did not finish. Resuming would run those as a research
+            # session, with the base config's models instead of the candidate's.
+            raise NotResumable(
+                f"session {session_id} is the private session of a bench, not a research run"
+            )
         log.info("session_resumed", session_id=session.id, status=session.status)
 
         reclaimed = await task_repo.reclaim_expired_leases(

@@ -19,7 +19,7 @@ import pytest
 from co_scientist import ids
 from co_scientist.agents import supervisor as supervisor_mod
 from co_scientist.agents.base import AgentDeps
-from co_scientist.agents.supervisor import Supervisor
+from co_scientist.agents.supervisor import NotResumable, Supervisor
 from co_scientist.models import (
     Hypothesis,
     ResearchPlan,
@@ -49,11 +49,12 @@ async def _session(
     *,
     status: SessionStatus = "running",
     deadline: datetime | None = None,
+    config_snapshot: dict[str, Any] | None = None,
 ) -> Session:
     s = Session(
         id=SID, created_at=_now(), updated_at=_now(), status=status,
         research_goal="goal", research_plan=ResearchPlan(objective="x"),
-        config_snapshot={}, budget_tokens=1_000_000, budget_usd=100.0,
+        config_snapshot=config_snapshot or {}, budget_tokens=1_000_000, budget_usd=100.0,
         wall_deadline=deadline or _now() + timedelta(hours=2),
     )
     await sess_repo.insert(conn, s)
@@ -238,6 +239,22 @@ async def test_resume_refuses_a_session_another_process_is_running(
     session = await sess_repo.fetch(conn, SID)
     assert session is not None and session.status == "paused"
     live_run.release()
+
+
+async def test_a_benchs_private_session_cannot_be_resumed(conn, at_loop_entry) -> None:
+    """A bench keeps its generation calls in a private session of its own, ends it `done`
+    and cancels what it did not finish. A resume would requeue those and run the
+    Supervisor on them with the base config's models, not the candidate's."""
+    await _session(conn, status="done", config_snapshot={"bench_id": "bench_x"})
+    await _task(conn, "generate-a", status="pending")
+    await task_repo.cancel_unfinished_for_session(conn, SID)
+
+    with pytest.raises(NotResumable, match="bench"):
+        await at_loop_entry()
+
+    assert await task_repo.count_by_status(conn, SID) == {"cancelled": 1}
+    session = await sess_repo.fetch(conn, SID)
+    assert session is not None and session.status == "done"
 
 
 async def test_a_resumed_session_is_locked_while_it_runs_and_free_after(
