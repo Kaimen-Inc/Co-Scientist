@@ -177,7 +177,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         try:
             h = await hyp_repo.fetch(conn, hid)
             session = await sess_repo.fetch(conn, session_id)
-            if h is None or session is None:
+            if h is None or session is None or h.session_id != session_id:
                 raise HTTPException(status_code=404, detail="not found")
             reviews = await rev_repo.list_for_hypothesis(conn, hid)
             return TEMPLATES.TemplateResponse(
@@ -319,6 +319,17 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     ) -> JSONResponse:
         conn = await db_mod.connect(cfg)
         try:
+            if await sess_repo.fetch(conn, session_id) is None:
+                raise HTTPException(status_code=404, detail="session not found")
+            # Hypothesis ids are global, so a pin or rejection sent to this URL
+            # could otherwise change another session's idea. A target that does
+            # not exist and one that belongs elsewhere get the same answer.
+            if target_id:
+                target = await hyp_repo.fetch(conn, target_id)
+                if target is None or target.session_id != session_id:
+                    raise HTTPException(
+                        status_code=422, detail="target_id is not a hypothesis of this session"
+                    )
             fb = SystemFeedback(
                 id=ids.feedback_id(), session_id=session_id,
                 created_at=datetime.now(UTC),

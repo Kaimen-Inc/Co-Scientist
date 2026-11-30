@@ -10,10 +10,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import get_args
 
+import pytest
 from fastapi.testclient import TestClient
 
 from co_scientist import ids, web
-from co_scientist.models import FeedbackKind, Hypothesis, ResearchPlan, Session
+from co_scientist.models import FeedbackKind, Hypothesis, ResearchPlan, Session, SessionStatus
 from co_scientist.storage.repos import hypotheses as hyp_repo
 from co_scientist.storage.repos import sessions as sess_repo
 from co_scientist.tests.fakes.net import LOCAL_UI
@@ -35,6 +36,25 @@ async def _seed(conn) -> tuple[str, str]:
         artifact_path="a", elo=1200.0, matches_played=0, state="in_tournament",
     ))
     return "ses_web", hid
+
+
+async def _session(conn, sid: str, status: SessionStatus = "running") -> None:
+    now = datetime.now(UTC)
+    await sess_repo.insert(conn, Session(
+        id=sid, created_at=now, updated_at=now, status=status,
+        research_goal="goal", research_plan=ResearchPlan(objective="x"),
+        config_snapshot={}, budget_tokens=1000, budget_usd=1.0,
+    ))
+
+
+async def _hypothesis(conn, sid: str, text: str) -> str:
+    hid = ids.hypothesis_id(sid, "generation/literature", text)
+    await hyp_repo.insert(conn, Hypothesis(
+        id=hid, session_id=sid, created_at=datetime.now(UTC), created_by="generation",
+        strategy="literature", title="t", summary=text, full_text=text,
+        artifact_path="a", elo=1200.0, matches_played=0, state="in_tournament",
+    ))
+    return hid
 
 
 async def test_feedback_pin_marks_the_hypothesis_pinned(tmp_cfg, conn) -> None:
@@ -64,6 +84,66 @@ async def test_feedback_with_an_unknown_kind_is_a_client_error(tmp_cfg, conn) ->
     assert r.status_code == 422
     async with conn.execute("SELECT COUNT(*) FROM system_feedback") as cur:
         assert (await cur.fetchone())[0] == 0
+
+
+# --------------------------------------------------------------------------- #
+# feedback and the hypothesis page belong to the session named in the URL
+
+
+async def _feedback_rows(conn) -> int:
+    async with conn.execute("SELECT COUNT(*) FROM system_feedback") as cur:
+        return (await cur.fetchone())[0]
+
+
+async def test_feedback_to_an_unknown_session_is_404_not_a_server_error(tmp_cfg, conn) -> None:
+    """The session's foreign key turned this into an unhandled IntegrityError."""
+    app = create_app(tmp_cfg)
+    with TestClient(app, base_url=LOCAL_UI, raise_server_exceptions=False) as client:
+        r = client.post("/api/sessions/ses_gone/feedback", data={"text": "hello"})
+
+    assert r.status_code == 404
+    assert await _feedback_rows(conn) == 0
+
+
+@pytest.mark.parametrize("kind", ["pin", "rejection", "directive"])
+async def test_feedback_cannot_reach_another_sessions_hypothesis(tmp_cfg, conn, kind) -> None:
+    sid, _ = await _seed(conn)
+    await _session(conn, "ses_other")
+    other = await _hypothesis(conn, "ses_other", "another session's idea")
+
+    with TestClient(create_app(tmp_cfg), base_url=LOCAL_UI) as client:
+        r = client.post(
+            f"/api/sessions/{sid}/feedback",
+            data={"text": "x", "kind": kind, "target_id": other},
+        )
+
+    assert r.status_code == 422
+    untouched = await hyp_repo.fetch(conn, other)
+    assert untouched is not None
+    assert untouched.state == "in_tournament"
+    assert await _feedback_rows(conn) == 0
+
+
+async def test_feedback_cannot_target_a_hypothesis_that_does_not_exist(tmp_cfg, conn) -> None:
+    sid, _ = await _seed(conn)
+
+    with TestClient(create_app(tmp_cfg), base_url=LOCAL_UI) as client:
+        r = client.post(
+            f"/api/sessions/{sid}/feedback",
+            data={"text": "x", "kind": "rejection", "target_id": "hyp_typo"},
+        )
+
+    assert r.status_code == 422
+    assert await _feedback_rows(conn) == 0
+
+
+async def test_hypothesis_page_requires_the_session_in_the_url(tmp_cfg, conn) -> None:
+    sid, hid = await _seed(conn)
+    await _session(conn, "ses_other")
+
+    with TestClient(create_app(tmp_cfg), base_url=LOCAL_UI) as client:
+        assert client.get(f"/sessions/{sid}/hypotheses/{hid}").status_code == 200
+        assert client.get(f"/sessions/ses_other/hypotheses/{hid}").status_code == 404
 
 
 def test_a_started_run_is_held_until_it_finishes(tmp_cfg, monkeypatch) -> None:
