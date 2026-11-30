@@ -13,6 +13,7 @@ import os
 from datetime import UTC, datetime
 from pathlib import Path
 
+import click
 import typer
 from rich.console import Console
 from rich.markup import escape
@@ -359,7 +360,8 @@ def run(
     ctx: typer.Context,
     goal: str = typer.Argument(..., help="Research goal in natural language."),
     preferences_file: Path | None = typer.Option(
-        None, "--preferences-file", help="Path to a text file with extra preferences."
+        None, "--preferences-file", exists=True, dir_okay=False,
+        help="Path to a text file with extra preferences.",
     ),
     n_initial: int = typer.Option(
         3, "--n", help="Number of initial Generation calls (parallel)."
@@ -519,7 +521,10 @@ def feedback(
 def report(
     ctx: typer.Context,
     session_id: str = typer.Argument(...),
-    format: str = typer.Option("md", "--format", "-f", help="md or json"),
+    format: str = typer.Option(
+        "md", "--format", "-f", click_type=click.Choice(["md", "json"]),
+        help="Output format.",
+    ),
 ) -> None:
     """Print the final research overview for a session (when available)."""
     cfg, _ = ctx.obj

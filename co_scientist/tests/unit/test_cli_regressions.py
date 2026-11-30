@@ -9,6 +9,7 @@ The tests are synchronous because the commands call `asyncio.run` themselves.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -538,3 +539,64 @@ def test_web_app_creates_the_database_on_startup(h: Harness) -> None:
     with TestClient(create_app(h.cfg)) as client:
         assert client.get("/").status_code == 200
         assert client.get("/api/sessions/ses_nope").status_code == 404
+
+
+# --------------------------------------------------------------------------- #
+# Bad option values are rejected at parse time, before any work starts.
+
+
+@pytest.mark.parametrize("target", ["nope.txt", "."], ids=["missing", "directory"])
+def test_run_rejects_an_unusable_preferences_file_before_the_estimate(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+
+    result = h.invoke("run", "a goal", "--preferences-file", target)
+
+    assert_exit(result, 2)
+    assert "Pre-flight estimate" not in result.output
+
+
+def test_run_passes_the_preferences_file_text_to_the_supervisor(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict = {}
+
+    class RecordingSupervisor(FakeSupervisor):
+        async def run_session(self, goal: str, **kwargs):
+            seen.update(kwargs)
+            return await super().run_session(goal, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", RecordingSupervisor)
+    Path("prefs.txt").write_text("prefer oral drugs\n", encoding="utf-8")
+
+    result = h.invoke("run", "a goal", "--preferences-file", "prefs.txt")
+
+    assert_exit(result, 0)
+    assert seen["preferences_text"] == "prefer oral drugs\n"
+
+
+def test_report_rejects_an_unknown_format(h: Harness) -> None:
+    sid = h.add_session(overview="# Overview\n")
+
+    result = h.invoke("report", sid, "--format", "xml")
+
+    assert_exit(result, 2)
+    output = flat(result.output)
+    assert "xml" in output
+    assert "md" in output
+    assert "json" in output
+    assert "# Overview" not in result.output
+
+
+def test_report_json_format_carries_the_overview_verbatim(h: Harness) -> None:
+    overview = "# Overview\n\nsupported by [hyp_0123456789abcdef], array[/path]\n"
+    sid = h.add_session(overview=overview)
+
+    result = h.invoke("report", sid, "--format", "json")
+
+    assert_exit(result, 0)
+    payload = json.loads(result.output)
+    assert payload["session_id"] == sid
+    assert payload["content"] == overview
