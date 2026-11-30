@@ -29,6 +29,11 @@ class SessionMetrics:
     n_reviewed: int = 0
     p50_latency_ms: float | None = None
     p95_latency_ms: float | None = None
+    # Counts of `events` rows named 'tool_call' (tool_errors: those whose payload
+    # has "is_error": true). Nothing emits a 'tool_call' event today (the
+    # Supervisor's only events are session_started, task_started, task_failed,
+    # task_completed and session_done), so both are always 0 until an emitter
+    # exists. They are not a count of tool use.
     tools_called: int = 0
     tool_errors: int = 0
     dead_tasks: int = 0
@@ -89,10 +94,13 @@ async def session_metrics(conn: aiosqlite.Connection, session_id: str) -> Sessio
         out.n_in_tournament = row["in_tournament"] or 0
         out.n_reviewed = row["reviewed"] or 0
 
-    # Latency P50/P95 from transcripts (rough approximation using
-    # finished_at - started_at parsed by SQLite's julianday function).
+    # Latency P50/P95 from transcripts: finished_at - started_at in milliseconds.
+    # julianday() keeps the fractional seconds that strftime('%s') truncates, so
+    # a 278 ms call is not reported as 0 or 1000 ms depending on which side of a
+    # second boundary it lands. A julianday double resolves about 40 microseconds
+    # at today's date, so the result is rounded to whole milliseconds.
     async with conn.execute(
-        """SELECT (strftime('%s', finished_at) - strftime('%s', started_at)) * 1000 AS dur_ms
+        """SELECT ROUND((julianday(finished_at) - julianday(started_at)) * 86400000.0) AS dur_ms
               FROM transcripts WHERE session_id=? ORDER BY dur_ms""",
         (session_id,),
     ) as cur:
@@ -101,7 +109,8 @@ async def session_metrics(conn: aiosqlite.Connection, session_id: str) -> Sessio
         out.p50_latency_ms = _percentile(durations, 0.50)
         out.p95_latency_ms = _percentile(durations, 0.95)
 
-    # Tool calls + errors (from events)
+    # 'tool_call' events and the errored ones. See SessionMetrics: no code emits
+    # this event yet, so this reads 0 in practice.
     async with conn.execute(
         """SELECT
               SUM(CASE WHEN event='tool_call' THEN 1 ELSE 0 END) AS tools_called,
