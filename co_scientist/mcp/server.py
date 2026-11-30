@@ -28,6 +28,12 @@ along with the URLs it surfaced, which is what keeps the citation verifier's
 
 This process never touches SQLite. The parent backend ingests `tools.jsonl`
 and performs all database writes, preserving the single-writer discipline.
+
+A call whose arguments hold a lone surrogate (half of a UTF-16 pair, which a
+model's JSON escape can decode to) is refused with a tool-level error before
+anything is written: the backend stores calls and records as UTF-8 JSON and in
+SQLite, neither of which can hold one, and the failure would otherwise come
+after the model's turn, when it can no longer resend. See `lone_surrogate_problems`.
 """
 
 from __future__ import annotations
@@ -36,10 +42,11 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..agents.schemas import (
     RECORD_HYPOTHESIS_TOOL,
@@ -136,12 +143,20 @@ class CoScientistMcpServer:
     async def _handle_record(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         schema = self.record_tools[name]["input_schema"]
         errors = validate_against_schema(args, schema)
-        if errors:
-            # Hand the model the specific problem so its retry is informed.
-            return text_result(
-                {"error": "schema validation failed", "problems": errors},
-                is_error=True,
-            )
+        surrogates = lone_surrogate_problems(args)
+        if errors or surrogates:
+            # Hand the model the specific problems so its retry is informed. Both kinds
+            # go in one answer: told about one at a time, it would resend twice.
+            reply: dict[str, Any] = {
+                "error": (
+                    "schema validation failed" if errors
+                    else "not recorded: the record holds a lone surrogate (half of a UTF-16 pair)"
+                ),
+                "problems": [*errors, *surrogates],
+            }
+            if surrogates:
+                reply["next_step"] = _RESEND
+            return text_result(reply, is_error=True)
         async with self._lock:
             self._seq += 1
             seq = self._seq
@@ -150,6 +165,17 @@ class CoScientistMcpServer:
         return text_result(_RECORD_ACK)
 
     async def _handle_research(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        # The arguments are logged below and the backend stores them, so a call that
+        # holds a lone surrogate is refused before the tool runs and before any log line.
+        if surrogates := lone_surrogate_problems(args):
+            return text_result(
+                {
+                    "error": "not run: the arguments hold a lone surrogate (half of a UTF-16 pair)",
+                    "problems": surrogates,
+                    "next_step": _RESEND,
+                },
+                is_error=True,
+            )
         tool = self.research_tools[name]
         ctx = ToolCtx(
             cfg=self.cfg,
@@ -192,9 +218,9 @@ class CoScientistMcpServer:
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "urls": extract_urls(body),
         }
-        # ASCII only, like the record files (see `_write_json`): the arguments are
-        # whatever the model sent, a lone surrogate included, and failing here threw
-        # away the answer of a tool call that had already run.
+        # ASCII only, like the record files (see `_write_json`). The arguments cannot hold
+        # a lone surrogate (such a call is refused), but the urls a tool's result surfaced
+        # can, and failing here threw away the answer of a tool call that had already run.
         line = json.dumps(entry, ensure_ascii=True, default=str) + "\n"
         async with self._lock:
             with (self.capture_dir / "tools.jsonl").open("a", encoding="utf-8") as f:
@@ -262,6 +288,85 @@ def _fallback_validate(node: Any, schema: dict[str, Any], *, path: str) -> list[
             for i, item in enumerate(node):
                 problems.extend(_fallback_validate(item, item_schema, path=f"{path}[{i}]"))
     return problems[:20]
+
+
+# --------------------------------------------------------------------------- #
+# lone surrogates
+
+# A UTF-16 surrogate, half of a pair. The JSON escape for one half (U+D835, say) decodes
+# to it when the other half does not follow. `json.loads` joins a complete pair into
+# one character, so in a decoded call every surrogate is a lone one. Nothing downstream
+# can hold it: UTF-8, SQLite and pydantic's JSON dump all refuse it. Built from the
+# code points so that this file stays plain ASCII.
+_LONE_SURROGATE_RE = re.compile(f"[{chr(0xD800)}-{chr(0xDFFF)}]")
+
+_MAX_PROBLEMS = 20      # as in `validate_against_schema`: a list the model can act on
+_NEAR = 12              # characters shown on each side of the offending one
+
+_RESEND = (
+    "Resend the call with each field named in `problems` rewritten. A lone surrogate is "
+    "half of a \\uXXXX escape pair whose other half is missing: write the character "
+    "itself in full, or leave it out."
+)
+
+
+class _Step(NamedTuple):
+    """One step down a payload. They chain up to the root, so going deeper costs O(1)."""
+
+    parent: _Step | None
+    segment: str | int
+
+
+def lone_surrogate_problems(payload: Any) -> list[str]:
+    """One problem per string or field name in `payload` that holds a lone surrogate.
+
+    Each says where it is, in the notation of `validate_against_schema`
+    (`citations/1/title`), which character it is, and a little of the text around it,
+    and is pure ASCII, so that the reply cannot trip over the character it reports.
+    The list is in document order and at most `_MAX_PROBLEMS` long, and the walk stops
+    when it is full. It uses no recursion, so no payload is deep enough to exhaust the
+    stack, and the path of a step is built only for the problems that are reported.
+    """
+    problems: list[str] = []
+    stack: list[tuple[Any, _Step | None]] = [(payload, None)]
+    while stack and len(problems) < _MAX_PROBLEMS:
+        node, step = stack.pop()
+        if isinstance(node, str):
+            if found := _LONE_SURROGATE_RE.search(node):
+                problems.append(f"{_path_of(step)}: lone surrogate {_describe(node, found)}")
+        elif isinstance(node, dict):
+            for key in node:
+                if len(problems) >= _MAX_PROBLEMS:
+                    break
+                if isinstance(key, str) and (found := _LONE_SURROGATE_RE.search(key)):
+                    problems.append(
+                        f"{_path_of(step)}: a field name contains a lone surrogate "
+                        f"{_describe(key, found)}"
+                    )
+            # pushed in reverse so that they are popped, and reported, in order
+            stack.extend((value, _Step(step, key)) for key, value in reversed(node.items()))
+        elif isinstance(node, list):
+            stack.extend(
+                (item, _Step(step, i)) for i, item in reversed(list(enumerate(node)))
+            )
+    return problems
+
+
+def _describe(text: str, found: re.Match[str]) -> str:
+    at = found.start()
+    more = ", and more after it" if _LONE_SURROGATE_RE.search(text, at + 1) else ""
+    near = ascii(text[max(0, at - _NEAR): at + _NEAR + 1])
+    return f"U+{ord(found.group()):04X} at character {at}, near {near}{more}"
+
+
+def _path_of(step: _Step | None) -> str:
+    segments: list[str] = []
+    while step is not None:
+        segment = step.segment
+        # a field name can hold anything, a surrogate and a slash included
+        segments.append(ascii(segment)[1:-1] if isinstance(segment, str) else str(segment))
+        step = step.parent
+    return "/".join(reversed(segments)) or "$"
 
 
 # --------------------------------------------------------------------------- #
