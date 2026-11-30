@@ -326,7 +326,17 @@ def lone_surrogate_problems(payload: Any) -> list[str]:
     The list is in document order and at most `_MAX_PROBLEMS` long, and the walk stops
     when it is full. It uses no recursion, so no payload is deep enough to exhaust the
     stack, and the path of a step is built only for the problems that are reported.
+
+    Nearly every payload holds none, and the walk costs a tuple and a step per element
+    (5 MiB of numbers: 1.5 s and 295 MiB). So the payload is dumped once, which keeps a
+    surrogate as it is, and the text is searched; the walk runs only when that finds one.
+    A payload that cannot be dumped (too deep, or not JSON at all) goes to the walk.
     """
+    try:
+        if _LONE_SURROGATE_RE.search(json.dumps(payload, ensure_ascii=False)) is None:
+            return []
+    except (RecursionError, TypeError, ValueError):
+        pass
     problems: list[str] = []
     stack: list[tuple[Any, _Step | None]] = [(payload, None)]
     while stack and len(problems) < _MAX_PROBLEMS:
