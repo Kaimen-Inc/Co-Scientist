@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -68,8 +69,18 @@ class PubmedSearchTool:
                         duration_ms=int((time.monotonic() - t0) * 1000),
                     )
                 records = await self._efetch(client, pmids, api_key)
+        except httpx.HTTPStatusError as e:
+            # Its message embeds the request URL, and the NCBI key is a query parameter.
+            r = e.response
+            return ToolResult(
+                is_error=True,
+                error_message=f"pubmed failed: HTTP {r.status_code} {r.reason_phrase}".rstrip(),
+            )
         except httpx.HTTPError as e:
-            return ToolResult(is_error=True, error_message=f"pubmed failed: {e}")
+            return ToolResult(
+                is_error=True,
+                error_message=f"pubmed failed: {_redact(str(e) or type(e).__name__, api_key)}",
+            )
 
         payload = {"query": query, "n": len(records), "results": records}
         return ToolResult(
@@ -106,12 +117,20 @@ class PubmedSearchTool:
         return await asyncio.to_thread(_parse_pubmed_xml, r.text)
 
 
+def _redact(text: str, api_key: str | None) -> str:
+    """Strip the NCBI key from text that may carry a request URL."""
+    text = re.sub(r"(api_key=)[^&\s'\"]+", r"\1[redacted]", text)
+    return text.replace(api_key, "[redacted]") if api_key else text
+
+
 def _parse_pubmed_xml(xml: str) -> list[dict[str, Any]]:
     root = ET.fromstring(xml)
     out: list[dict[str, Any]] = []
     for art in root.findall(".//PubmedArticle"):
         pmid = art.findtext(".//PMID") or ""
-        title = (art.findtext(".//ArticleTitle") or "").strip()
+        # Titles carry inline markup (<i>, <sub>); findtext would stop at the first tag.
+        title_el = art.find(".//ArticleTitle")
+        title = "".join(title_el.itertext()).strip() if title_el is not None else ""
         journal = (art.findtext(".//Journal/Title") or "").strip()
         year_node = (
             art.findtext(".//PubDate/Year")
@@ -132,7 +151,8 @@ def _parse_pubmed_xml(xml: str) -> list[dict[str, Any]]:
             if last:
                 authors.append(f"{last} {init}".strip())
         doi = None
-        for aid in art.findall(".//ArticleId"):
+        # Only the record's own ids: ReferenceList holds the DOIs of papers it cites.
+        for aid in art.findall("./PubmedData/ArticleIdList/ArticleId"):
             if (aid.get("IdType") or "").lower() == "doi":
                 doi = aid.text
                 break
