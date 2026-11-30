@@ -64,6 +64,7 @@ def test_weighted_total_simple() -> None:
         [{"name": "novelty", "score": 6}],                 # outside 1-5
         [{"name": "novelty", "score": 4.5}],               # not a whole number
         [{"name": "novelty", "score": True}],
+        [{"name": "novelty", "score": 10**400}],           # too big for a float
         [{"name": "unrelated", "score": 4}],               # none of the rubric's criteria
     ],
 )
@@ -162,6 +163,28 @@ async def test_judge_scores_nothing_when_the_response_has_malformed_scores(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("style", STYLES)
+async def test_judge_scores_nothing_when_a_score_is_too_big_for_a_float(
+    monkeypatch, style
+) -> None:
+    """A JSON integer of 309 digits or more is a valid score as far as the parser goes.
+    Reading it as a float raised OverflowError, which is not a ValueError, so one bad
+    answer from the judge ended the whole `co-scientist eval`."""
+    payload = {"scores": [{"name": "novelty", "score": 10**400}], "overall_notes": "x"}
+    monkeypatch.setattr(
+        "co_scientist.llm.provider.get_provider",
+        lambda cfg, *, db, budget, retry_policy=None: StubProvider(
+            style, "record_rubric_score", payload
+        ),
+    )
+
+    result = await judge(Config(), rubric=GENERATION_RUBRIC, candidate="c", label="t")
+
+    assert result["weighted"] is None
+    assert result["notes"].startswith("judge returned malformed scores")
+
+
+@pytest.mark.asyncio
 async def test_a_failed_judge_call_is_not_scored_as_zero(monkeypatch) -> None:
     monkeypatch.setattr(
         "co_scientist.llm.provider.get_provider",
@@ -210,8 +233,17 @@ async def test_failed_judgements_are_left_out_of_the_mean_and_counted(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_run_agent_survives_a_malformed_judgement_and_scores_nothing(monkeypatch) -> None:
-    payload = {"scores": "five out of five"}
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"scores": "five out of five"},
+        {"scores": [{"name": "verdict_clarity", "score": 10**400}]},
+    ],
+    ids=["scores that are not a list", "a score too big for a float"],
+)
+async def test_run_agent_survives_a_malformed_judgement_and_scores_nothing(
+    monkeypatch, payload
+) -> None:
     monkeypatch.setattr(
         "co_scientist.llm.provider.get_provider",
         lambda cfg, *, db, budget, retry_policy=None: StubProvider(
