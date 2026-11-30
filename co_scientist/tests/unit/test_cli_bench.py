@@ -31,11 +31,13 @@ def _row(label: str, **overrides: Any) -> dict[str, Any]:
     return row | overrides
 
 
-def _outcome(*rows: dict[str, Any]) -> BenchOutcome:
-    return BenchOutcome(
-        bench_id="bnc_test", candidates=list(rows or (_row("a"), _row("b"))),
-        matches_played=2, total_cost_usd=0.02, artifact_path="artifacts/x/bench/bnc_test.json",
-    )
+def _outcome(*rows: dict[str, Any], **overrides: Any) -> BenchOutcome:
+    fields: dict[str, Any] = {
+        "bench_id": "bnc_test", "candidates": list(rows or (_row("a"), _row("b"))),
+        "matches_played": 2, "total_cost_usd": 0.02,
+        "artifact_path": "artifacts/x/bench/bnc_test.json",
+    }
+    return BenchOutcome(**(fields | overrides))
 
 
 @pytest.fixture
@@ -288,6 +290,41 @@ def test_bench_error_text_is_printed_literally_not_as_markup(
     assert "bad request [red] in body" in result.output
 
 
+def test_bench_exits_nonzero_when_the_judge_failed_every_match(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    """A table of untouched Elo ratings and exit 0 is not a comparison."""
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+    run_bench.return_value = _outcome(
+        matches_played=0, match_failures=2,
+        last_match_error="401 Unauthorized: invalid judge key",
+    )
+
+    result = cli("bench", "G", *CANDIDATES, "--judge", "openrouter:openai/gpt-5")
+
+    assert result.exit_code == 1
+    assert "judge: 2 failed, last error: 401 Unauthorized: invalid judge key" in result.output
+    assert "The judge failed on every match" in result.output
+    assert "2 judge calls failed" in result.output          # in the table title
+    assert "bnc_test.json" in result.output                 # the evidence is still on screen
+
+
+def test_bench_shows_judge_failures_but_succeeds_when_some_matches_were_judged(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+    run_bench.return_value = _outcome(
+        matches_played=1, match_failures=1, last_match_error="429 rate limited [red]",
+    )
+
+    result = cli("bench", "G", *CANDIDATES, "--judge", "openrouter:openai/gpt-5")
+
+    assert result.exit_code == 0
+    assert "judge: 1 failed, last error: 429 rate limited [red]" in result.output
+    assert "1 judge calls failed" in result.output
+    assert "The judge failed on every match" not in result.output
+
+
 def test_bench_without_errors_prints_no_error_notes(
     cli: Invoke, keyless: Config, run_bench: AsyncMock
 ) -> None:
@@ -299,6 +336,7 @@ def test_bench_without_errors_prints_no_error_notes(
     assert result.exit_code == 0
     assert "failed" not in result.output
     assert "last error" not in result.output
+    assert "judge" not in result.output
 
 
 def test_bench_does_not_touch_the_configured_backend_when_probing_candidates(

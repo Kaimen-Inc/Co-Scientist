@@ -874,6 +874,8 @@ def bench_cmd(
     )
 
     title = f"Bench {outcome.bench_id} — {outcome.matches_played} matches"
+    if outcome.match_failures:
+        title += f" ({outcome.match_failures} judge calls failed)"
     if goldset is not None:
         title += f" • gold-set {goldset.label} (recall / {len(goldset.entities)})"
     tbl = Table(title=title)
@@ -917,6 +919,12 @@ def bench_cmd(
                 f"[red]  {escape(row['label'])}: {row.get('n_errors') or 0} failed, "
                 f"last error: {escape(row['error'])}[/red]"
             )
+    # The same for the judge: it carries on after a failed call too.
+    if outcome.match_failures:
+        console.print(
+            f"[red]  judge: {outcome.match_failures} failed, "
+            f"last error: {escape(outcome.last_match_error or '')}[/red]"
+        )
 
     if goldset is not None:
         # Per-candidate hit detail so you can see which specific entities surfaced.
@@ -930,6 +938,11 @@ def bench_cmd(
     if not any(row["n_hypotheses"] for row in outcome.candidates):
         console.print(
             "[red]No candidate produced a hypothesis, so there is nothing to compare.[/red]"
+        )
+        raise typer.Exit(1)
+    if outcome.match_failures and not outcome.matches_played:
+        console.print(
+            "[red]The judge failed on every match, so the candidates were not compared.[/red]"
         )
         raise typer.Exit(1)
 

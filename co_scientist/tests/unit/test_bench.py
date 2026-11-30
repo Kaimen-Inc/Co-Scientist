@@ -256,12 +256,13 @@ async def test_cross_tournament_runs_n_matches_per_pair(conn) -> None:
         return winner, "mock rationale", 0.0001, 50
 
     with patch("co_scientist.bench.runner._judge_match", side_effect=fake_judge):
-        n = await _run_cross_tournament(
+        result = await _run_cross_tournament(
             conn, "bnc_t", ses, states,
             judge_llm=MagicMock(), judge_cfg=cfg, matches_per_pair=2,
         )
 
-    assert n == 6
+    assert result.n_matches == 6
+    assert result.n_failures == 0
     # Each candidate played 2 (vs each other candidate) * 2 = 4 matches
     for st in states:
         assert st.wins + st.losses == 4
@@ -309,12 +310,13 @@ async def test_cross_tournament_handles_empty_candidate(conn) -> None:
     await conn.commit()
 
     with patch("co_scientist.bench.runner._judge_match", new=AsyncMock(return_value=("a", "ok", 0.0, 10))):
-        n = await _run_cross_tournament(
+        result = await _run_cross_tournament(
             conn, "bnc_t2", ses, [good, bad],
             judge_llm=MagicMock(), judge_cfg=cfg, matches_per_pair=2,
         )
     # No matches possible because `bad` has no hypotheses.
-    assert n == 0
+    assert result.n_matches == 0
+    assert result.n_failures == 0
 
 
 # ----------------------------- run_bench: end-to-end ----------------------------- #
@@ -398,7 +400,7 @@ def _iteration(task) -> int:
     return int(task.idempotency_key.rsplit("::", 1)[1])
 
 
-async def _run_bench(cfg, execute, *, n_hyps: int = 2, llm=None):
+async def _run_bench(cfg, execute, *, n_hyps: int = 2, llm=None, judge=None):
     """run_bench over two candidates, with only generation and the judge stubbed."""
     from co_scientist.bench import run_bench
 
@@ -407,7 +409,7 @@ async def _run_bench(cfg, execute, *, n_hyps: int = 2, llm=None):
 
     with (
         patch("co_scientist.bench.runner.GenerationAgent.execute", new=execute),
-        patch("co_scientist.bench.runner._judge_match", side_effect=fake_judge),
+        patch("co_scientist.bench.runner._judge_match", side_effect=judge or fake_judge),
         patch("co_scientist.bench.runner.get_provider", return_value=llm or MagicMock()),
     ):
         return await run_bench(
@@ -500,6 +502,90 @@ async def test_direct_mode_failures_are_recorded_too(tmp_cfg, conn) -> None:
         assert row["n_errors"] == 2
         assert "401 Unauthorized" in row["error"]
     assert await _scalars(conn, "SELECT status FROM bench_runs") == ["failed"]
+
+
+# ----------------------------- run_bench: judge failures ----------------------------- #
+#
+# `_run_cross_tournament` has to survive one bad judge call, but a failure that is
+# only logged leaves a judge that failed every call looking like a tournament that
+# was never played: a table of untouched Elo ratings, a bench marked `done`, exit 0.
+
+
+@pytest.mark.asyncio
+async def test_bench_where_the_judge_fails_every_match_is_recorded_as_failed(
+    tmp_cfg, conn
+) -> None:
+    async def always_401(judge_llm, judge_cfg, ses, a, b):
+        raise RuntimeError("401 Unauthorized: invalid judge key")
+
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis, judge=always_401)
+
+    assert outcome.matches_played == 0
+    assert outcome.match_failures == 2                      # one pair, two matches
+    assert outcome.last_match_error is not None
+    assert "401 Unauthorized" in outcome.last_match_error
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["failed"]
+    [(_, status)] = await _bench_session(conn, outcome.bench_id)
+    assert status == "failed"
+    # The evidence is in the artifact too, next to the candidates' own errors.
+    from co_scientist.storage.artifacts import read_json
+
+    summary = await read_json(tmp_cfg, outcome.artifact_path)
+    assert summary["n_match_failures"] == 2
+    assert "401 Unauthorized" in summary["match_error"]
+
+
+@pytest.mark.asyncio
+async def test_bench_where_the_judge_fails_some_matches_records_them_but_is_done(
+    tmp_cfg, conn
+) -> None:
+    calls = 0
+
+    async def first_call_fails(judge_llm, judge_cfg, ses, a, b):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("429 rate limited")
+        return "a", "fake", 0.0, 5
+
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis, judge=first_call_fails)
+
+    assert outcome.matches_played == 1
+    assert outcome.match_failures == 1
+    assert outcome.last_match_error is not None
+    assert "429 rate limited" in outcome.last_match_error
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["done"]
+
+
+@pytest.mark.asyncio
+async def test_judge_error_text_is_bounded(tmp_cfg) -> None:
+    from co_scientist.bench.runner import _ERROR_MAX_CHARS
+
+    async def failing(judge_llm, judge_cfg, ses, a, b):
+        raise RuntimeError("x" * 10_000)
+
+    outcome = await _run_bench(tmp_cfg, _insert_hypothesis, judge=failing)
+
+    assert outcome.last_match_error is not None
+    assert len(outcome.last_match_error) == _ERROR_MAX_CHARS
+
+
+@pytest.mark.asyncio
+async def test_bench_that_never_reaches_the_tournament_is_not_failed_for_want_of_a_judge(
+    tmp_cfg, conn
+) -> None:
+    """One productive candidate means no pair to judge, so the judge was never asked."""
+
+    async def only_opus_answers(self, task):
+        if self.deps.cfg.models.generation == "sonnet":
+            raise RuntimeError("sonnet is down")
+        return await _insert_hypothesis(self, task)
+
+    outcome = await _run_bench(tmp_cfg, only_opus_answers)
+
+    assert outcome.matches_played == 0
+    assert outcome.match_failures == 0
+    assert await _scalars(conn, "SELECT status FROM bench_runs") == ["done"]
 
 
 # ----------------------------- run_bench: the private session ----------------------------- #
@@ -639,5 +725,7 @@ async def test_a_healthy_bench_reports_no_errors(tmp_cfg, conn) -> None:
     for row in outcome.candidates:
         assert row["error"] is None
         assert row["n_errors"] == 0
+    assert outcome.match_failures == 0
+    assert outcome.last_match_error is None
     assert await _scalars(conn, "SELECT status FROM bench_runs") == ["done"]
     assert await _scalars(conn, "SELECT error FROM bench_candidates") == [None, None]
