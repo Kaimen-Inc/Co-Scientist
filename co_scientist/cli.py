@@ -328,11 +328,15 @@ def init(ctx: typer.Context) -> None:
     status = check_backend(cfg)
     is_cli = status.backend in CLI_BACKENDS
     tbl = Table(title="Init complete", show_header=False, box=None)
-    tbl.add_row("data dir", str(cfg.data_dir))
-    tbl.add_row("database", str(cfg.db_path))
+    tbl.add_column()
+    # A path has no spaces to wrap at, so it must fold: left to the default it is
+    # cut with an ellipsis, and init is where a user looks to find out where it is.
+    tbl.add_column(no_wrap=False, overflow="fold")
+    tbl.add_row("data dir", escape(str(cfg.data_dir)))
+    tbl.add_row("database", escape(str(cfg.db_path)))
     tbl.add_row(
         "backend",
-        f"{status.backend} ({status.binary})" if is_cli else status.backend,
+        escape(f"{status.backend} ({status.binary})" if is_cli else status.backend),
     )
     if is_cli:
         tbl.add_row("CLI", escape(status.version) if status.version else "[red]not found[/red]")
@@ -342,7 +346,7 @@ def init(ctx: typer.Context) -> None:
         else ("[red]no[/red]" if is_cli else "[red]missing[/red]"),
     )
     tbl.add_row("embeddings", _embeddings_row(cfg))
-    tbl.add_row("science-skills", cfg.science_skills.path)
+    tbl.add_row("science-skills", escape(cfg.science_skills.path))
     console.print(tbl)
 
     if not status.ok:
@@ -955,7 +959,7 @@ def bench_cmd(
         tbl.add_row(*row_cells)
     console.print(tbl)
     console.print(f"[dim]Total cost: ${outcome.total_cost_usd:.4f}[/dim]")
-    console.print(f"[dim]Artifact: {outcome.artifact_path}[/dim]")
+    console.print(f"[dim]Artifact: {escape(outcome.artifact_path)}[/dim]")
 
     # Generation carries on after a failed call, so a candidate can have both
     # hypotheses and errors: say how many calls failed, and the last reason.
@@ -978,7 +982,7 @@ def bench_cmd(
             hits = row.get("gold_hit_names") or []
             if hits:
                 console.print(
-                    f"[dim]  {escape(row['label'])} surfaced: {', '.join(hits)}[/dim]"
+                    f"[dim]  {escape(row['label'])} surfaced: {escape(', '.join(hits))}[/dim]"
                 )
 
     if not any(row["n_hypotheses"] for row in outcome.candidates):

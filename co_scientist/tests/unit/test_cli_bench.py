@@ -325,6 +325,27 @@ def test_bench_shows_judge_failures_but_succeeds_when_some_matches_were_judged(
     assert "The judge failed on every match" not in result.output
 
 
+def test_bench_prints_the_artifact_path_and_gold_hits_verbatim(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    """`[/old]` is a closing tag with nothing to close: Rich raised MarkupError, after the money was spent."""
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+    run_bench.return_value = _outcome(
+        _row("a", gold_hits=2, gold_hit_names=["drug [gene]", "array[/old]"]),
+        _row("b"),
+        artifact_path="artifacts/data[gene]/array[/old]/bench/bnc_test.json",
+    )
+
+    result = cli(
+        "bench", "G", *CANDIDATES, "--judge", "openrouter:openai/gpt-5",
+        "--goldset", "aml-repurposing-paper-5",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Artifact: artifacts/data[gene]/array[/old]/bench/bnc_test.json" in result.output
+    assert "a surfaced: drug [gene], array[/old]" in result.output
+
+
 def test_bench_without_errors_prints_no_error_notes(
     cli: Invoke, keyless: Config, run_bench: AsyncMock
 ) -> None:

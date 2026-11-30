@@ -251,6 +251,47 @@ def test_backend_problem_text_is_shown_verbatim(
     assert detail in result.output
 
 
+def test_init_shows_its_paths_verbatim_and_whole(
+    h: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The paths were interpolated as markup, and a long one was cut with an ellipsis."""
+    data_dir = tmp_path / "data[gene]" / "array[/old]" / ("nested" * 6)
+    h.overlay.write_text(f'[storage]\ndata_dir = "{data_dir}"\n', encoding="utf-8")
+    monkeypatch.setattr(cli_mod.console, "_width", 60)
+
+    result = h.invoke("init")
+
+    assert_exit(result, 0)
+    # Folded across lines, so compare with the whitespace taken out.
+    squashed = "".join(result.output.split())
+    assert str(data_dir) in squashed
+    assert str(data_dir / "co_scientist.db") in squashed
+
+
+def test_init_shows_the_cli_binary_and_skills_path_verbatim(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "co_scientist.llm.provider.check_backend",
+        lambda cfg: BackendStatus(
+            backend="claude_cli", binary="/opt/[x]/claude", binary_path=None, version=None,
+            authenticated=True, detail="ok",
+        ),
+    )
+    skills = h.cfg.data_dir.parent / "skills[gene]"
+    h.overlay.write_text(
+        h.overlay.read_text(encoding="utf-8")
+        + f'[science_skills]\npath = "{skills}"\n',
+        encoding="utf-8",
+    )
+
+    result = h.invoke("init")
+
+    assert_exit(result, 0)
+    assert "claude_cli (/opt/[x]/claude)" in flat(result.output)
+    assert f"{skills}" in "".join(result.output.split())
+
+
 def test_doctor_shows_cli_probe_output_verbatim(
     h: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
