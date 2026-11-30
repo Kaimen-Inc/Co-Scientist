@@ -201,12 +201,15 @@ class ScienceSkillTool:
                     timeout=self.meta.timeout_seconds,
                 )
             except TimeoutError:
-                proc.kill()
-                await proc.wait()
                 return ToolResult(
                     is_error=True,
                     error_message=f"timeout after {self.meta.timeout_seconds}s",
                 )
+            finally:
+                # Timed out or cancelled: the script must not keep running.
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
         except FileNotFoundError as e:
             return ToolResult(
                 is_error=True, error_message=f"could not exec {cmd[0]}: {e}"
