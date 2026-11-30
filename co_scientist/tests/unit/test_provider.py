@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from co_scientist.config import Config
+from co_scientist.config import _PROVIDER_ENV_VARS, Config
 from co_scientist.llm.anthropic_client import AgentCallSpec, CachedBlock, CallContext
 from co_scientist.llm.openai_client import (
     _TOOL_CALL_REPLAY_FIELDS_BY_PROVIDER,
@@ -26,7 +26,12 @@ from co_scientist.llm.openai_client import (
     _provider_fields_from_tool_call,
     _translate_anthropic_message,
 )
-from co_scientist.llm.provider import KNOWN_PROVIDERS, check_backend, get_provider
+from co_scientist.llm.provider import (
+    KNOWN_PROVIDERS,
+    OPENAI_COMPAT_PRESETS,
+    check_backend,
+    get_provider,
+)
 from co_scientist.llm.routing import ModelRoute
 from co_scientist.llm.tool_loop import _content_to_dicts
 
@@ -255,17 +260,16 @@ def test_ollama_works_without_any_key() -> None:
     assert kwargs["api_key"]  # placeholder, non-empty
 
 
-@pytest.mark.parametrize(
-    ("provider", "env_var"),
-    [
-        ("openrouter", "OPENROUTER_API_KEY"),
-        ("gemini", "GEMINI_API_KEY"),
-        ("google", "GEMINI_API_KEY"),
-        ("groq", "GROQ_API_KEY"),
-        ("together", "TOGETHER_API_KEY"),
-        ("mistral", "MISTRAL_API_KEY"),
-    ],
-)
+# Every preset that needs a key, from the tables: a hand-written list left `atlas`
+# out, so a bug that gave it a placeholder key would have passed.
+_HOSTED_PRESETS = [
+    (name, str(preset["api_key_env"]))
+    for name, preset in sorted(OPENAI_COMPAT_PRESETS.items())
+    if _PROVIDER_ENV_VARS.get(name)
+]
+
+
+@pytest.mark.parametrize(("provider", "env_var"), _HOSTED_PRESETS)
 def test_hosted_preset_without_a_key_fails_at_construction(
     keyless: Config, provider: str, env_var: str
 ) -> None:
