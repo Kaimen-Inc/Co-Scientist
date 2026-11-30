@@ -5,7 +5,7 @@ Logging set up under click's `CliRunner` was therefore bound to the runner's
 stream, which a current click closes afterwards, so every later log call raised
 `I/O operation on closed file` from inside the code that was logging.
 A pipe whose reader has exited does the same to a real run, and so does a
-process started with no stdout at all, where `sys.stdout` is None.
+process started with no stderr at all, where `sys.stderr` is None.
 """
 
 from __future__ import annotations
@@ -43,23 +43,23 @@ def _closed_stream() -> io.StringIO:
     return stream
 
 
-def _no_stdout() -> None:
-    """What `sys.stdout` is for a process started with its stdout closed (`cmd >&-`)."""
+def _no_stderr() -> None:
+    """What `sys.stderr` is for a process started with its stderr closed (`cmd 2>&-`)."""
     return None
 
 
-def test_logging_set_up_under_a_temporary_stdout_does_not_outlive_it(
+def test_logging_set_up_under_a_temporary_stderr_does_not_outlive_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """What every CLI invocation under `CliRunner` does to the rest of the process."""
     temporary = io.StringIO()
-    monkeypatch.setattr(sys, "stdout", temporary)
+    monkeypatch.setattr(sys, "stderr", temporary)
     setup_logging("INFO")
     log = get_logger("test")
     temporary.close()
 
     now = io.StringIO()
-    monkeypatch.setattr(sys, "stdout", now)
+    monkeypatch.setattr(sys, "stderr", now)
     log.info("after", n=2)
 
     record = json.loads(now.getvalue())
@@ -67,18 +67,34 @@ def test_logging_set_up_under_a_temporary_stdout_does_not_outlive_it(
 
 
 @pytest.mark.parametrize(
-    "stream", [_closed_stream, _BrokenPipe, _no_stdout], ids=["closed", "broken-pipe", "no-stdout"]
+    "stream", [_closed_stream, _BrokenPipe, _no_stderr], ids=["closed", "broken-pipe", "no-stderr"]
 )
-def test_a_stdout_that_cannot_be_written_drops_the_line_instead_of_raising(
+def test_a_stderr_that_cannot_be_written_drops_the_line_instead_of_raising(
     monkeypatch: pytest.MonkeyPatch, stream: Any
 ) -> None:
     setup_logging("INFO")
     log = get_logger("test")
-    monkeypatch.setattr(sys, "stdout", stream())
+    monkeypatch.setattr(sys, "stderr", stream())
 
     log.info("lost")  # must not raise
 
     working = io.StringIO()
-    monkeypatch.setattr(sys, "stdout", working)
+    monkeypatch.setattr(sys, "stderr", working)
     log.info("back")  # and logging keeps working once the stream does
     assert json.loads(working.getvalue())["event"] == "back"
+
+
+def test_a_log_line_goes_to_stderr_and_leaves_stdout_to_what_a_command_prints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Logs shared stdout with a command's output, so a person who redirected it to keep a
+    result (`eval` and `status` print JSON) got the log lines in it too."""
+    out, err = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    setup_logging("INFO")
+
+    get_logger("test").info("something_happened", n=1)
+
+    assert out.getvalue() == ""
+    assert json.loads(err.getvalue())["event"] == "something_happened"

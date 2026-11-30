@@ -1,6 +1,7 @@
 """Structlog setup.
 
-Emits JSONL to stdout only. There is no per-session log file: structlog prints
+Emits JSONL to stderr, so stdout carries only what a command prints (a table, a
+report, JSON). There is no per-session log file: structlog prints
 through `PrintLoggerFactory`, not stdlib logging, so a `FileHandler` attached to
 the stdlib logger would stay empty. The contextvars bound with `bind`
 (session_id, task_id and agent under the Supervisor, bench_id under a bench run)
@@ -42,28 +43,27 @@ _processors_pre: list[Processor] = [
 ]
 
 
-class _Stdout:
-    """A file that writes to whatever `sys.stdout` is at the moment of each write.
+class _Stderr:
+    """A file that writes to whatever `sys.stderr` is at the moment of each write.
 
-    structlog prints to the stream it was given and keeps it (only the process's
-    original stdout is looked up again on each write). Logging set up while
-    `sys.stdout` was temporary, as under click's `CliRunner`, which closes its
+    structlog prints to the stream it was given and keeps it. Logging set up while
+    `sys.stderr` was temporary, as under click's `CliRunner`, which closes its
     stream afterwards, kept writing to a dead file, and every later log call
     raised from inside whatever it was logging about. A real run gets the same
-    when the reader of its stdout pipe exits, or when it was started with no
-    stdout at all (`cmd >&-`), where `sys.stdout` is None.
+    when the reader of its stderr pipe exits, or when it was started with no
+    stderr at all (`cmd 2>&-`), where `sys.stderr` is None.
     A line that cannot be written is dropped instead: nothing depends on it.
     """
 
     def write(self, text: str) -> int:
         try:
-            return sys.stdout.write(text)
-        except (AttributeError, OSError, ValueError):  # no stdout, broken pipe, closed file
+            return sys.stderr.write(text)
+        except (AttributeError, OSError, ValueError):  # no stderr, broken pipe, closed file
             return 0
 
     def flush(self) -> None:
         with contextlib.suppress(AttributeError, OSError, ValueError):
-            sys.stdout.flush()
+            sys.stderr.flush()
 
 
 def setup_logging(level: str = "INFO") -> None:
@@ -75,7 +75,7 @@ def setup_logging(level: str = "INFO") -> None:
         wrapper_class=structlog.make_filtering_bound_logger(getattr(logging, level.upper())),
         context_class=dict,
         # structlog only ever calls `write` and `flush` on the file.
-        logger_factory=structlog.PrintLoggerFactory(file=cast(TextIO, _Stdout())),
+        logger_factory=structlog.PrintLoggerFactory(file=cast(TextIO, _Stderr())),
         cache_logger_on_first_use=True,
     )
 
