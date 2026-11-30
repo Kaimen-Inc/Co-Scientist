@@ -24,10 +24,12 @@ reads their captured tool use rather than driving turns.
 Provider-specific features:
 - cache_control: honored only on Anthropic. Stripped before sending elsewhere;
   advisory under the CLI backends, whose harness manages its own cache.
-- thinking / extended reasoning: Anthropic uses numeric `[thinking]` budgets;
-  OpenAI reasoning models get `reasoning_effort`; the named Gemini provider
-  accepts optional semantic levels under `[llm.gemini]`; the CLI backends map
-  the budget onto `--effort` tiers.
+- thinking / extended reasoning: the `[thinking]` budgets are token counts.
+  Anthropic models older than 4.6 take one as `budget_tokens`; newer ones get
+  adaptive thinking at the effort tier the budget maps to, and `max_tokens` is
+  raised to make room. OpenAI reasoning models get `reasoning_effort`; the named
+  Gemini provider accepts optional semantic levels under `[llm.gemini]`; the CLI
+  backends map the budget onto `--effort` tiers.
 - provider-owned tool-call fields: retained as opaque metadata by the
   OpenAI-compatible adapter; only provider-documented request fields are
   replayed (currently Gemini's thought-signature envelope).

@@ -114,7 +114,8 @@ classifier          = "anthropic/claude-haiku-4.5"
 judge               = "anthropic/claude-sonnet-4-6"
 
 # Extended-reasoning budgets, in tokens. Only `provider = "anthropic"` sends
-# these as a real thinking budget. Under the default OpenRouter provider they
+# these on: as `budget_tokens` to models before 4.6, and as an effort tier with
+# adaptive thinking to newer ones. Under the default OpenRouter provider they
 # are dropped before the request: routing zeroes them for any model without
 # "opus" in its name, and the OpenAI-compatible adapter only translates a budget
 # into `reasoning_effort` for o-series ids. They are kept at these values so
