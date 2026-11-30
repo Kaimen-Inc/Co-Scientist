@@ -33,10 +33,21 @@
     </article>
 </div>
 
-<div class="grid">
+{# Only the controls the routes would accept: pause for a running session, resume for a
+   paused one, abort for either, and none for a bench's private session. A refused click
+   (409) swaps nothing, so it would do nothing and say nothing. The page is rendered once,
+   so it reloads after any click to show the new status and its controls. #}
+<div class="grid" hx-on::after-request="location.reload()">
+    {% if not session.is_bench_session %}
+        {% if session.status == "running" %}
     <button hx-post="/api/sessions/{{ session.id }}/pause" hx-swap="none">Pause</button>
+        {% elif session.status == "paused" %}
     <button hx-post="/api/sessions/{{ session.id }}/resume" hx-swap="none" class="secondary">Resume</button>
+        {% endif %}
+        {% if session.status in ("running", "paused") %}
     <button hx-post="/api/sessions/{{ session.id }}/abort" hx-swap="none" hx-confirm="Abort this session?" class="contrast">Abort</button>
+        {% endif %}
+    {% endif %}
     {% if session.final_overview %}
         <a href="/sessions/{{ session.id }}/overview" role="button">View final overview →</a>
     {% endif %}
