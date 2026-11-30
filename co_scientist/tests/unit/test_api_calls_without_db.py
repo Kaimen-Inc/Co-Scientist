@@ -6,17 +6,21 @@ API clients used to insert a transcript unconditionally *after* the paid call, s
 every one-off call was paid for and then raised
 `'NoneType' object has no attribute 'execute'`, which the callers swallow.
 
-Every test here drives the real client through the real SDK, with the HTTP layer
-replaced by `httpx.MockTransport`: no network, no key leaves the process.
+Every test here drives the real client with the SDK class swapped for a fake whose
+one network method is an `AsyncMock` answering with an SDK-shaped reply: no
+network, no key leaves the process. The replies are plain `SimpleNamespace`
+objects rather than a mocked HTTP layer. What is under test is the client's own
+code after the call returns, and the SDKs change their HTTP client between
+releases (the newest Anthropic SDK refuses an injected `httpx.AsyncClient`).
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
-import anthropic
-import httpx
 import openai
 import pytest
 
@@ -28,8 +32,6 @@ from co_scientist.llm.provider import get_provider
 from co_scientist.llm.routing import ModelRoute
 from co_scientist.llm.types import AgentCallSpec, CachedBlock, CallContext
 from co_scientist.safety.classifier import SafetyClassifier
-
-Handler = Callable[[httpx.Request], httpx.Response]
 
 CTX = CallContext(session_id="eval", task_id=None, agent="judge", action="RubricScore")
 
@@ -43,39 +45,65 @@ def _spec(model: str) -> AgentCallSpec:
     )
 
 
-def _openai_text_reply(request: httpx.Request) -> httpx.Response:
-    return httpx.Response(200, json={
-        "id": "x", "object": "chat.completion", "model": "m", "created": 0,
-        "choices": [{"index": 0, "finish_reason": "stop",
-                     "message": {"role": "assistant", "content": "ok"}}],
-        "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
-    })
+def _openai_completion(
+    message: SimpleNamespace, finish_reason: str, prompt_tokens: int, completion_tokens: int
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        id="x",
+        choices=[SimpleNamespace(message=message, finish_reason=finish_reason)],
+        usage=SimpleNamespace(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens),
+    )
 
 
-def _anthropic_text_reply(request: httpx.Request) -> httpx.Response:
-    return httpx.Response(200, json={
-        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6",
-        "content": [{"type": "text", "text": "ok"}],
-        "stop_reason": "end_turn", "stop_sequence": None,
-        "usage": {"input_tokens": 100, "output_tokens": 20},
-    })
+def _openai_text_reply() -> SimpleNamespace:
+    return _openai_completion(SimpleNamespace(content="ok", tool_calls=None), "stop", 100, 20)
 
 
-def _serve_openai(monkeypatch: pytest.MonkeyPatch, handler: Handler) -> None:
-    """Make every AsyncOpenAI the client builds talk to `handler` instead of the net."""
-    real = openai.AsyncOpenAI
-    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kw: real(
-        api_key=kw["api_key"], base_url="http://test/v1", max_retries=0,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
-    ))
+def _openai_tool_reply(tool: str, args: dict[str, Any]) -> SimpleNamespace:
+    call = SimpleNamespace(
+        id="c1", type="function",
+        function=SimpleNamespace(name=tool, arguments=json.dumps(args)),
+    )
+    message = SimpleNamespace(content=None, tool_calls=[call])
+    return _openai_completion(message, "tool_calls", 300, 80)
 
 
-def _serve_anthropic(monkeypatch: pytest.MonkeyPatch, handler: Handler) -> None:
-    real = anthropic.AsyncAnthropic
-    monkeypatch.setattr("co_scientist.llm.anthropic_client.AsyncAnthropic", lambda **kw: real(
-        api_key=kw["api_key"], base_url="http://test", max_retries=0,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
-    ))
+def _anthropic_message(
+    content: list[SimpleNamespace], stop_reason: str, input_tokens: int, output_tokens: int
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        id="msg_1", content=content, stop_reason=stop_reason,
+        usage=SimpleNamespace(
+            input_tokens=input_tokens, output_tokens=output_tokens,
+            cache_read_input_tokens=0, cache_creation_input_tokens=0,
+        ),
+    )
+
+
+def _anthropic_text_reply() -> SimpleNamespace:
+    return _anthropic_message([SimpleNamespace(type="text", text="ok")], "end_turn", 100, 20)
+
+
+def _anthropic_tool_reply(tool: str, args: dict[str, Any]) -> SimpleNamespace:
+    block = SimpleNamespace(type="tool_use", id="toolu_1", name=tool, input=args)
+    return _anthropic_message([block], "tool_use", 300, 80)
+
+
+def _serve_openai(monkeypatch: pytest.MonkeyPatch, reply: SimpleNamespace) -> AsyncMock:
+    """Make every AsyncOpenAI the client builds answer with `reply`. Returns its `create`."""
+    create = AsyncMock(return_value=reply)
+    sdk = MagicMock()
+    sdk.chat.completions.create = create
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: sdk)
+    return create
+
+
+def _serve_anthropic(monkeypatch: pytest.MonkeyPatch, reply: SimpleNamespace) -> AsyncMock:
+    create = AsyncMock(return_value=reply)
+    sdk = MagicMock()
+    sdk.messages.create = create
+    monkeypatch.setattr("co_scientist.llm.anthropic_client.AsyncAnthropic", lambda **kwargs: sdk)
+    return create
 
 
 def _no_ambient_keys(monkeypatch: pytest.MonkeyPatch, cfg: Config) -> None:
@@ -96,7 +124,7 @@ async def test_openai_client_without_db_returns_the_response_it_paid_for(
     _no_ambient_keys(monkeypatch, cfg)
     cfg.llm.provider = "openai"
     cfg.secrets.OPENAI_API_KEY = "sk-fake"
-    _serve_openai(monkeypatch, _openai_text_reply)
+    _serve_openai(monkeypatch, _openai_text_reply())
     budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=10.0)
 
     client = get_provider(cfg, db=None, budget=budget)
@@ -118,7 +146,7 @@ async def test_anthropic_client_without_db_returns_the_response_it_paid_for(
     cfg = tmp_cfg
     _no_ambient_keys(monkeypatch, cfg)
     cfg.secrets.ANTHROPIC_API_KEY = "sk-ant-fake"
-    _serve_anthropic(monkeypatch, _anthropic_text_reply)
+    _serve_anthropic(monkeypatch, _anthropic_text_reply())
     budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=10.0)
 
     client = AnthropicClient(cfg, db=None, budget=budget)
@@ -140,49 +168,18 @@ async def test_default_provider_without_db_returns_the_response_it_paid_for(
     cfg = tmp_cfg
     _no_ambient_keys(monkeypatch, cfg)
     cfg.secrets.OPENROUTER_API_KEY = "sk-or-fake"
-    seen: list[dict] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(json.loads(request.content))
-        return _openai_text_reply(request)
-
-    _serve_openai(monkeypatch, handler)
+    create = _serve_openai(monkeypatch, _openai_text_reply())
     budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=10.0)
 
     client = get_provider(cfg, db=None, budget=budget)
     resp = await client.call(_spec(cfg.models.judge), CTX)
 
     assert resp.raw.content[0].text == "ok"
-    assert len(seen) == 1                       # one paid call, not retried after the crash
+    assert create.await_count == 1              # one paid call, not retried after the crash
 
 
 # --------------------------------------------------------------------------- #
 # The judge and the classifier end to end: a forced tool call over a real API client.
-
-
-def _openai_tool_reply(tool: str, args: dict) -> Handler:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={
-            "id": "x", "object": "chat.completion", "model": "m", "created": 0,
-            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
-                "role": "assistant", "content": None,
-                "tool_calls": [{"id": "c1", "type": "function",
-                                "function": {"name": tool, "arguments": json.dumps(args)}}],
-            }}],
-            "usage": {"prompt_tokens": 300, "completion_tokens": 80, "total_tokens": 380},
-        })
-    return handler
-
-
-def _anthropic_tool_reply(tool: str, args: dict) -> Handler:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={
-            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6",
-            "content": [{"type": "tool_use", "id": "toolu_1", "name": tool, "input": args}],
-            "stop_reason": "tool_use", "stop_sequence": None,
-            "usage": {"input_tokens": 300, "output_tokens": 80},
-        })
-    return handler
 
 
 _PERFECT_SCORES = {
