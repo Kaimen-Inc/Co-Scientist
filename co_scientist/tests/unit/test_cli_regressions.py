@@ -312,6 +312,48 @@ def test_doctor_shows_cli_probe_output_verbatim(
         assert text in result.output
 
 
+@pytest.mark.parametrize("model", ["anthropic/opus[/x]", "anthropic/opus[gene]"])
+def test_doctor_shows_the_model_name_verbatim(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    """`[/x]` raised MarkupError out of the models row, and `[gene]` was dropped from it."""
+    h.overlay.write_text(
+        h.overlay.read_text(encoding="utf-8") + f'[models]\ngeneration = "{model}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "co_scientist.llm.provider.check_backend",
+        lambda cfg: BackendStatus(
+            backend="openrouter", binary="", binary_path=None, version=None,
+            authenticated=True, detail="key found",
+        ),
+    )
+
+    result = h.invoke("doctor")
+
+    assert_exit(result, 0)
+    assert f"{model} (+" in result.output
+
+
+def test_doctor_shows_the_mcp_tool_names_verbatim(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "co_scientist.llm.provider.check_backend",
+        lambda cfg: BackendStatus(
+            backend="claude_cli", binary="claude", binary_path="/usr/bin/claude",
+            version="1.0", authenticated=True, detail="signed in",
+        ),
+    )
+    tools = "record_hypothesis, record_[/x], [gene]_tool"
+    monkeypatch.setattr(cli_mod, "_check_mcp", lambda: (True, tools))
+
+    result = h.invoke("doctor")
+
+    assert_exit(result, 0)
+    assert tools in result.output
+
+
 def bench_outcome(candidates, **row_overrides) -> BenchOutcome:
     """What `run_bench` returns, with one result row per candidate and no model calls."""
     rows = [

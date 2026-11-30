@@ -244,11 +244,11 @@ def doctor(ctx: typer.Context) -> None:
             "[green]ok[/green]" if ok_mcp else f"[red]{escape(mcp_detail)}[/red]",
         )
         if ok_mcp:
-            tbl.add_row("MCP tools", mcp_detail)
+            tbl.add_row("MCP tools", escape(mcp_detail))
 
     tbl.add_row(
         "models",
-        f"{cfg.models.generation} (+{len(vars(cfg.models)) - 1} more)"
+        f"{escape(cfg.models.generation)} (+{len(vars(cfg.models)) - 1} more)"
         if not model_problems
         else f"[yellow]{len(model_problems)} look like another provider's ids[/yellow]",
     )
