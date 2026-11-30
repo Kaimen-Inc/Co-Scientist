@@ -148,7 +148,7 @@ co-scientist init
 co-scientist list
 ```
 
-`init` creates `data/` (artifacts, vectors, and a `logs/` directory that nothing writes to yet) and applies migrations to `data/co_scientist.db`.
+`init` creates `data/` (artifacts and vectors) and applies migrations to `data/co_scientist.db`.
 The output prints which backend it found and whether it is usable: a resolvable API key for an API provider, or the CLI's version and login state for a subscription backend.
 Application logs are JSONL on stdout only; there is no per-session log file.
 
@@ -321,12 +321,8 @@ Cost is estimated via `co_scientist/llm/routing.py`'s `PRICE_TABLE`; unknown mod
 | Tool / function call *(required)* | ✅    | ✅ native OpenAI; on other endpoints it must be supported or the run fails |
 | Extended reasoning          | ✅ `[thinking]` budgets: a token budget on models before 4.6, an effort tier on newer ones | ✅ OpenAI reasoning models use `reasoning_effort`; Gemini uses optional `[llm.gemini]` semantic levels |
 | Prompt-cache breakpoints    | ✅          | ❌ (stripped before sending)                               |
-| Batch API (50%-off ranking) | ❌ not wired: the client in `llm/batch.py` is Anthropic-only and never called | ❌ |
 
-> The Batch API row is designed, not yet wired.
-> `BatchPool` in [`llm/batch.py`](co_scientist/llm/batch.py) is unit-tested but never instantiated by the Supervisor or the Ranking agent.
-> `[ranking] batch_below_decile` and `batch_submit_every_seconds` are not read by any code.
-> Every tournament match runs synchronously, on every provider.
+> There is no Batch API support: every tournament match runs synchronously, on every provider.
 
 > For direct OpenAI and generic OpenAI-compatible endpoints, the reasoning-model check is a name heuristic ([`openai_client.py`](co_scientist/llm/openai_client.py) `_is_reasoning_model`). Model ids that do not match it still work, but do not receive a numeric `[thinking]` budget translated to `reasoning_effort`. The named Gemini provider uses its explicit semantic configuration instead.
 
@@ -410,11 +406,12 @@ that server and lands in your transcripts.
   multi-hour window, so rate-limit backoff starts at 30s and grows to 10min
   ([`llm/retry.py`](co_scientist/llm/retry.py)) instead of the seconds an API
   429 deserves.
-- **`budget_usd` is not a spend gate here.** Nothing is billed per token under
-  a subscription. The CLI reports an equivalent API cost per call and
-  `budget_usd` caps that gauge, which still catches a runaway session. The real
-  limits are `wall_clock_seconds` and `max_ideas`. Under an API provider
-  `budget_usd` is real money again.
+- **`budget_usd` is not a spend gate here.**
+  Nothing is billed per token under a subscription.
+  The CLI reports an equivalent API cost per call and `budget_usd` caps that gauge, which still catches a runaway session.
+  The real limit is `wall_clock_seconds`.
+  Nothing stops a run at `max_ideas`, which only sizes what `co-scientist estimate` assumes.
+  Under an API provider `budget_usd` is real money again.
 - **Codex model entitlement is a real gate.** A ChatGPT account that is not
   entitled to the model you name fails the run with
   `"model is not supported when using Codex with a ChatGPT account"`. Check
@@ -456,6 +453,8 @@ Set an absolute path, or one starting with `~`, to put the data anywhere else.
 A setting that no section declares, a value of the wrong type or out of range, and an unknown `[llm] provider`, `[web_search] provider` or `[embeddings] provider` are errors that name the file and the key.
 A misspelled `budjet_usd` therefore stops the run instead of leaving you on the default budget.
 So does a `budget_usd` that is `nan` or not above 0, and a `concurrency` of 0.
+A setting that older default files carried but that no code ever read (for example `[lease] heartbeat_seconds` or the whole `[code_exec]` section) is reported as no longer existing.
+Delete it: it never had an effect.
 
 `[run] budget_tokens` counts the output plus the input that was not served from a cache.
 `anthropic`, `claude_cli` and `codex_cli` report cache reads and writes beside the plain input, so those are left out of the count and priced into `budget_usd` instead.
@@ -582,7 +581,7 @@ co_scientist/
                 # ranking, evolution, proximity, metareview)
   bench/        # cross-model bench runner (Elo tournament + gold-set scoring)
   llm/          # provider abstraction (anthropic / openai / openai_compatible),
-                # tool loop, token budgets, model routing, retry, batch, estimator
+                # tool loop, token budgets, model routing, retry, estimator
   storage/      # SQLite schema + migrations, db connection, 10 repos
   tools/        # tool registry; web_fetch, web_search, pubmed/arxiv/europe_pmc,
                 # science-skills bridge
@@ -604,7 +603,7 @@ scripts/
   smoke_installed_package.py   # checks a built wheel from a clean environment
 reference/      # gitignored; paper source materials (pseudocode, prompts, diagrams)
 data/           # gitignored; runtime artifacts (SQLite, FAISS, transcripts)
-vendor/         # gitignored; a clone of google-deepmind/science-skills (not pinned or checked)
+vendor/         # gitignored; clone of google-deepmind/science-skills
 ```
 
 ## Development

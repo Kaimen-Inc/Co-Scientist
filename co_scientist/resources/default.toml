@@ -7,6 +7,9 @@
 
 [run]
 concurrency = 4
+# These two size the cost estimate (`co-scientist estimate`, and the line a run
+# starts with). No run stops at either: a run ends on wall_clock_seconds, the
+# budget, a stable ranking, or an empty queue.
 max_ideas = 60
 max_matches_per_idea = 12
 wall_clock_seconds = 7200            # 2h default
@@ -16,7 +19,7 @@ budget_tokens = 5_000_000
 # Under claude_cli / codex_cli it is not a spend gate: a subscription has no
 # marginal per-call price. The CLI reports an equivalent API cost per call and
 # this caps that gauge, which still catches a runaway session. There the real
-# limits are wall_clock_seconds and max_ideas.
+# limit is wall_clock_seconds.
 budget_usd = 25.0
 
 [storage]
@@ -24,7 +27,6 @@ data_dir = "./data"
 
 [science_skills]
 path = "./vendor/science-skills"
-pinned_commit = ""                   # not read by the code yet: the clone is not pinned or checked
 
 # Chosen independently of [llm]. No agent CLI exposes an embedding endpoint, so
 # under claude_cli / codex_cli this is the one place a hosted key still helps.
@@ -38,7 +40,6 @@ model = "voyage-3-large"
 dim = 1024
 
 [vectors]
-backend = "faiss"                    # not read by the code yet: FAISS is the only store
 dedup_cosine_threshold = 0.92
 cluster_threshold = 0.15
 full_recluster_every_matches = 20
@@ -49,15 +50,9 @@ k_factor_warm = 16
 elo_initial = 1200
 debate_when_matches_lt = 2
 debate_when_elo_delta_lt = 50
-# The next two are not read by any code: nothing builds a BatchPool or sends
-# matches to the Anthropic Batch API (llm/batch.py is unit-tested but not wired),
-# so every match runs synchronously whatever they say.
-batch_below_decile = true
-batch_submit_every_seconds = 1800    # 30 min
+# The random pull takes whatever p_new and p_close leave.
 p_new = 0.4
 p_close = 0.4
-# Not read by the code yet: the random pull takes whatever p_new and p_close leave.
-p_random = 0.2
 
 [termination]
 elo_stability_k = 5                  # top-K tracked
@@ -66,14 +61,14 @@ elo_stability_eps = 25.0
 match_snapshot_every = 10
 # Guards: elo_stable cannot fire until these thresholds are met.
 # Default 0 = disabled (preserves original behaviour).
-# Deep runs should set min_ideas_before_stable >= max_ideas / 2.
+# Deep runs should set min_ideas_before_stable to about half the ideas they expect to make.
 min_ideas_before_stable = 0
 min_matches_before_stable = 0
 
 [evolution]
 # Minimum number of *mature* hypotheses (>= 3 matches played) before the
 # supervisor schedules an evolution pass.  Lower this for deep runs where
-# the pool size is larger than the default 60-idea session.
+# the pool grows larger than a default run's.
 min_mature = 20
 # How many top hypotheses to evolve per idle pass.
 top_k = 5
@@ -155,9 +150,7 @@ metareview_final        = 16000
 [tool_loop]
 generation_max_iters = 8
 reflection_max_iters = 8
-ranking_max_iters    = 3             # not read by the code yet: Ranking never runs the tool loop
 evolution_max_iters  = 6
-metareview_max_iters = 12            # not read by the code yet: Meta-review never runs the tool loop
 parallel_cap         = 4
 tool_timeout_seconds = 30
 
@@ -177,14 +170,9 @@ max_attempts_5xx = 5
 max_attempts_timeout = 3
 base_ms = 1000
 cap_ms = 60_000
-per_call_timeout_seconds = 120               # not read by the code yet
-per_call_timeout_thinking_seconds = 300      # not read by the code yet
 
 [lease]
 default_seconds      = 300
-reflection_seconds   = 600       # not read by the code yet: every task uses default_seconds
-metareview_final_seconds = 1800  # not read by the code yet: every task uses default_seconds
-heartbeat_seconds    = 60        # not read by the code yet: leases are not heartbeated
 max_attempts         = 3
 
 [web_search]
@@ -195,13 +183,6 @@ max_results = 8
 max_bytes = 5_000_000
 timeout_seconds = 30
 user_agent = "co-scientist/0.1 (+research; contact via project README)"
-
-# Not read by the code yet: no code-execution tool exists, so none of the keys
-# in this section do anything.
-[code_exec]
-provider = "local"
-local_cpu_seconds = 30
-local_mem_mb = 512
 
 [safety]
 enable_classifier = true
@@ -227,8 +208,7 @@ classifier_warn_categories = ["dual_use_bio"]
 #                  OPENROUTER_API_KEY. Models: "anthropic/claude-opus-4-7",
 #                  "openai/gpt-5", "google/gemini-3-pro".
 #   "anthropic"  — Claude via the Anthropic SDK. The only backend with prompt
-#                  cache breakpoints. (llm/batch.py can drive its Batch API,
-#                  but nothing calls it yet.) Set ANTHROPIC_API_KEY.
+#                  cache breakpoints. Set ANTHROPIC_API_KEY.
 #                  Models: "claude-opus-4-7", "claude-sonnet-4-6".
 #   "openai"     — OpenAI Chat Completions. Set OPENAI_API_KEY.
 #   "atlas"      — Atlas Cloud's OpenAI-compatible API. Set ATLASCLOUD_API_KEY.

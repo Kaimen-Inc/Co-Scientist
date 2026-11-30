@@ -20,8 +20,6 @@ Caveats (intentional gaps vs. AnthropicClient):
 - Provider-owned tool-call fields are retained as opaque response metadata.
   Outbound replay is provider-aware; Gemini's documented `extra_content`
   thought-signature envelope is replayed, while other extensions are not.
-- The Anthropic Batch API has no OpenAI analogue here; BatchPool still
-  routes through Anthropic.
 - `tool_result.is_error` is encoded into the tool message content; OpenAI
   has no first-class is_error flag.
 """

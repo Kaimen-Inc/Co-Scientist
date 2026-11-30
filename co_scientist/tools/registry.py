@@ -29,7 +29,6 @@ AGENT_TOOLS: dict[str, set[str]] = {
         "web_search", "web_fetch",
         "pubmed_search", "arxiv_search", "europe_pmc_search",
         "literature_*",
-        # code_exec wired in M2
     },
     "ranking": set(),                # no tools mid-debate
     "evolution": {
