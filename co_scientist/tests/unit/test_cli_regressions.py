@@ -25,10 +25,11 @@ from co_scientist import cli as cli_mod
 from co_scientist.bench import PRESETS, BenchOutcome
 from co_scientist.config import Config, ConfigError, StorageCfg, load_config
 from co_scientist.llm.provider import BackendStatus
-from co_scientist.models import ResearchPlan, Session
+from co_scientist.models import Hypothesis, ResearchPlan, Session
 from co_scientist.models.session import SessionStatus
 from co_scientist.storage import db as db_mod
 from co_scientist.storage.repos import feedback as fb_repo
+from co_scientist.storage.repos import hypotheses as hyp_repo
 from co_scientist.storage.repos import sessions as sess_repo
 from co_scientist.tests.fakes.net import LOCAL_UI
 from co_scientist.web.app import create_app
@@ -102,6 +103,31 @@ class Harness:
         session = self.query(lambda conn: sess_repo.fetch(conn, session_id))
         assert session is not None, f"no session {session_id}"
         return session.status
+
+    def add_hypothesis(self, session_id: str, hypothesis_id: str) -> str:
+        hyp = Hypothesis(
+            id=hypothesis_id, session_id=session_id, created_at=datetime.now(UTC),
+            created_by="generation", strategy="literature", title="t", summary="s",
+            full_text="f", artifact_path=f"artifacts/{session_id}/hypotheses/{hypothesis_id}.json",
+            state="draft",
+        )
+        self.query(lambda conn: hyp_repo.insert(conn, hyp))
+        return hypothesis_id
+
+    def hypothesis_state(self, hypothesis_id: str) -> str:
+        hyp = self.query(lambda conn: hyp_repo.fetch(conn, hypothesis_id))
+        assert hyp is not None, f"no hypothesis {hypothesis_id}"
+        return hyp.state
+
+    def feedback_for(self, session_id: str) -> list:
+        # Targeted feedback is only returned when asked for by target, so list all of it.
+        async def _all(conn):
+            async with conn.execute(
+                "SELECT kind, target_id FROM system_feedback WHERE session_id=?", (session_id,)
+            ) as cur:
+                return [tuple(r) for r in await cur.fetchall()]
+
+        return self.query(_all)
 
 
 @pytest.fixture
@@ -338,6 +364,80 @@ def test_feedback_is_recorded_for_a_known_session(h: Harness) -> None:
     assert_exit(result, 0)
     recorded = h.query(lambda conn: fb_repo.active_for_session(conn, sid))
     assert [f.text for f in recorded] == ["focus on metabolic pathways"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"), [("pin", "pinned"), ("rejection", "rejected")]
+)
+def test_feedback_pin_and_rejection_change_the_target_in_that_session(
+    h: Harness, kind: str, expected: str
+) -> None:
+    sid = h.add_session("ses_a")
+    hid = h.add_hypothesis(sid, "hyp_a")
+
+    result = h.invoke("feedback", sid, "this one", "--kind", kind, "--target", hid)
+
+    assert_exit(result, 0)
+    assert h.hypothesis_state(hid) == expected
+    assert h.feedback_for(sid) == [(kind, hid)]
+
+
+@pytest.mark.parametrize("kind", ["pin", "rejection"])
+def test_feedback_refuses_to_change_a_hypothesis_of_another_session(
+    h: Harness, kind: str
+) -> None:
+    """`set_state` is not scoped to a session, so this used to pin or reject someone else's."""
+    mine = h.add_session("ses_mine")
+    other = h.add_session("ses_other")
+    theirs = h.add_hypothesis(other, "hyp_theirs")
+
+    result = h.invoke("feedback", mine, "no", "--kind", kind, "--target", theirs)
+
+    assert_exit(result, 2)
+    assert "No hypothesis hyp_theirs in session ses_mine" in flat(result.output)
+    assert h.hypothesis_state(theirs) == "draft"
+    assert h.feedback_for(mine) == []
+
+
+def test_feedback_refuses_a_target_that_does_not_exist(h: Harness) -> None:
+    """Any kind: a dangling target would be stored and never found again."""
+    sid = h.add_session()
+
+    result = h.invoke("feedback", sid, "about hyp_[x]", "--target", "hyp_[x]")
+
+    assert_exit(result, 2)
+    assert "No hypothesis hyp_[x] in session ses_seed" in flat(result.output)
+    assert h.feedback_for(sid) == []
+
+
+@pytest.mark.parametrize("kind", ["pin", "rejection"])
+def test_feedback_pin_and_rejection_need_a_target(h: Harness, kind: str) -> None:
+    """Without one the feedback was recorded and nothing was pinned or rejected."""
+    sid = h.add_session()
+
+    result = h.invoke("feedback", sid, "this one", "--kind", kind)
+
+    assert_exit(result, 2)
+    assert f"--kind {kind} needs --target" in flat(result.output)
+    assert h.feedback_for(sid) == []
+
+
+def test_feedback_that_is_about_no_hypothesis_needs_no_target(h: Harness) -> None:
+    sid = h.add_session()
+
+    result = h.invoke("feedback", sid, "prefer oral drugs", "--kind", "preference")
+
+    assert_exit(result, 0)
+    assert h.feedback_for(sid) == [("preference", None)]
+
+
+def test_feedback_reports_an_unknown_session_before_an_unknown_target(h: Harness) -> None:
+    h.init_db()
+
+    result = h.invoke("feedback", "ses_nope", "x", "--target", "hyp_nope")
+
+    assert_exit(result, 1)
+    assert "No session ses_nope" in result.output
 
 
 @pytest.mark.asyncio

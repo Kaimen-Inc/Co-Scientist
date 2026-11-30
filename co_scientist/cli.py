@@ -543,6 +543,9 @@ def feedback(
 ) -> None:
     """Inject researcher feedback into a running (or future) session."""
     cfg, _ = ctx.obj
+    if kind in ("pin", "rejection") and not target:
+        console.print(f"[red]--kind {kind} needs --target, the id of the hypothesis it is about.[/red]")
+        raise typer.Exit(2)
     _ensure_db(cfg)
     from . import ids as _ids
     from .models import SystemFeedback
@@ -550,13 +553,22 @@ def feedback(
     from .storage.repos import hypotheses as hyp_repo
     from .storage.repos import sessions as sess_repo
 
-    async def _do() -> bool:
+    async def _do() -> None:
         conn = await db_mod.connect(cfg)
         try:
             # The feedback row has a foreign key on the session, so an unknown id
             # would otherwise surface as a raw IntegrityError.
             if await sess_repo.fetch(conn, session_id) is None:
-                return False
+                raise _no_such_session(session_id)
+            # `set_state` is not scoped to a session, so without this a pin or a
+            # rejection reaches any hypothesis whose id is typed, in any session.
+            if target is not None:
+                hyp = await hyp_repo.fetch(conn, target)
+                if hyp is None or hyp.session_id != session_id:
+                    console.print(
+                        f"[red]No hypothesis {escape(target)} in session {escape(session_id)}[/red]"
+                    )
+                    raise typer.Exit(2)
             fb = SystemFeedback(
                 id=_ids.feedback_id(), session_id=session_id,
                 created_at=datetime.now(UTC),
@@ -569,12 +581,10 @@ def feedback(
                 await hyp_repo.set_state(conn, target, "pinned")
             elif kind == "rejection" and target:
                 await hyp_repo.set_state(conn, target, "rejected")
-            return True
         finally:
             await conn.close()
 
-    if not asyncio.run(_do()):
-        raise _no_such_session(session_id)
+    asyncio.run(_do())
     console.print(f"[green]Feedback recorded[/green] for session={session_id}")
 
 
