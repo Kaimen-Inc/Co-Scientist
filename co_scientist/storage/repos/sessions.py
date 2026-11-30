@@ -81,8 +81,10 @@ async def add_usage(
 
 
 async def set_final_overview(conn: aiosqlite.Connection, session_id: str, rel_path: str) -> None:
+    """Record where the overview was written. Leaves `status` to the caller:
+    an aborted session must stay aborted."""
     await conn.execute(
-        "UPDATE sessions SET final_overview=?, status='done', updated_at=? WHERE id=?",
+        "UPDATE sessions SET final_overview=?, updated_at=? WHERE id=?",
         (rel_path, _now(), session_id),
     )
     await conn.commit()

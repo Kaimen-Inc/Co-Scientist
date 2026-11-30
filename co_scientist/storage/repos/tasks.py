@@ -146,9 +146,12 @@ async def fail(
     return "pending"
 
 
-async def cancel_pending_for_session(conn: aiosqlite.Connection, session_id: str) -> int:
+async def cancel_unfinished_for_session(conn: aiosqlite.Connection, session_id: str) -> int:
+    """Cancel everything not yet done. Call once no worker is running: a task
+    still `leased` or `in_progress` then belongs to a worker that was cancelled."""
     cur = await conn.execute(
-        "UPDATE tasks SET status='cancelled' WHERE session_id=? AND status='pending'",
+        """UPDATE tasks SET status='cancelled'
+            WHERE session_id=? AND status IN ('pending','leased','in_progress')""",
         (session_id,),
     )
     n = cur.rowcount

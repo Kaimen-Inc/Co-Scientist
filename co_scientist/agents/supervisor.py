@@ -66,6 +66,13 @@ log = get_logger("supervisor")
 # How often idle refinement may retry a state that did not change.
 _MAX_IDLE_ATTEMPTS = 3
 
+# How long the main loop waits on running tasks before it looks at the session
+# again. Without it an abort is only noticed when some task finishes, which for
+# a long model call can be minutes.
+_POLL_SECONDS = 2.0
+# How long cancelled tasks get to clean up (kill a CLI child, close a connection).
+_CANCEL_GRACE_SECONDS = 30.0
+
 
 # ----------------------------- public API ----------------------------- #
 
@@ -357,6 +364,16 @@ class Supervisor:
                 finally:
                     await task_conn.close()
 
+        async def _cancel_inflight() -> None:
+            nonlocal inflight
+            for t in inflight:
+                t.cancel()
+            if inflight:
+                _, stuck = await asyncio.wait(inflight, timeout=_CANCEL_GRACE_SECONDS)
+                if stuck:
+                    log.warning("tasks_ignored_cancellation", n=len(stuck))
+            inflight = set()
+
         try:
             while True:
                 # Check external pause/abort by re-reading session status.
@@ -371,8 +388,12 @@ class Supervisor:
                 if refreshed is not None:
                     stop = should_stop(self.cfg, refreshed, tracker, external_stop=external_stop)
                     if stop is not None:
-                        # Wait for inflight to drain before returning.
-                        if inflight:
+                        if stop == StopReason.EXTERNAL:
+                            # An abort means stop now.
+                            await _cancel_inflight()
+                        elif inflight:
+                            # Any other stop lets running tasks finish: they are
+                            # paid for and may still change the ranking.
                             await asyncio.wait(inflight)
                         return stop
 
@@ -427,9 +448,17 @@ class Supervisor:
                     continue
 
                 _done, pending = await asyncio.wait(
-                    inflight, return_when=asyncio.FIRST_COMPLETED
+                    inflight, timeout=_POLL_SECONDS, return_when=asyncio.FIRST_COMPLETED
                 )
                 inflight = set(pending)
+        except asyncio.CancelledError:
+            # The first Ctrl-C lands here. Running tasks are let finish below, so
+            # say why nothing seems to happen.
+            running = sum(1 for t in inflight if not t.done())
+            if running:
+                log.warning("interrupted_waiting_for_tasks", running=running,
+                            hint="press Ctrl-C again to stop now")
+            raise
         finally:
             if inflight:
                 # Best effort: let any inflight task finish before returning.
@@ -590,9 +619,9 @@ class Supervisor:
         session: Session,
         stop_reason: StopReason | None,
     ) -> None:
-        n_cancel = await task_repo.cancel_pending_for_session(conn, session.id)
+        n_cancel = await task_repo.cancel_unfinished_for_session(conn, session.id)
         if n_cancel:
-            log.info("pending_cancelled", n=n_cancel)
+            log.info("unfinished_tasks_cancelled", n=n_cancel)
 
         # Try to run the proper final overview via metareview if the agent exists.
         # Fall back to the stub if metareview is not yet wired in (older builds).
@@ -600,12 +629,18 @@ class Supervisor:
             from .metareview import MetaReviewAgent
 
             agent = MetaReviewAgent(deps)
+            # A session can be finalized more than once (resume after done or
+            # abort), so each run needs its own task. With a fixed key the second
+            # enqueue was ignored, the model call wrote a transcript for a task
+            # row that did not exist, the foreign key failed, and the paid-for
+            # overview was thrown away.
+            final_task_id = ids.task_id()
             final_task = Task(
-                id=ids.task_id(), session_id=session.id,
+                id=final_task_id, session_id=session.id,
                 created_at=datetime.now(UTC),
                 agent="metareview", action="GenerateFinalResearchOverview",
                 target_id=None, payload={}, priority=1, status="pending",
-                idempotency_key=f"{session.id}::metareview::final",
+                idempotency_key=f"{session.id}::metareview::final::{final_task_id}",
             )
             await task_repo.enqueue(conn, final_task)
             await task_repo.mark_in_progress(conn, final_task.id)
@@ -625,12 +660,8 @@ class Supervisor:
             overview_path = await self._write_simple_overview(conn, session)
             await sess_repo.set_final_overview(conn, session.id, overview_path)
 
-        # `set_final_overview` flips status to 'done' atomically. If the
-        # overview path was never set (e.g. metareview crashed and the simple
-        # overview also failed) the status is still 'running'; force-set it
-        # here so the session doesn't appear to be running forever after exit.
-        # For EXTERNAL stops we don't overwrite the user-set 'paused' /
-        # 'aborted' status.
+        # Every stop ends `done` except an abort, which keeps the status the
+        # user set.
         if stop_reason != StopReason.EXTERNAL:
             await sess_repo.set_status(conn, session.id, "done")
 

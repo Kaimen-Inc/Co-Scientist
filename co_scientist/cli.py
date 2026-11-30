@@ -410,7 +410,8 @@ def pause(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
 
 @app.command()
 def abort(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
-    """Abort a running session. The main loop exits at the next check."""
+    """Abort a running session: running tasks are cancelled and the session keeps
+    the `aborted` status. `resume` picks it up again."""
     cfg, _ = ctx.obj
 
     async def _do() -> None:

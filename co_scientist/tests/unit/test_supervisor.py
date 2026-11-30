@@ -6,13 +6,16 @@ happens around them, so nothing here makes a model call.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
 
 from co_scientist import ids
+from co_scientist.agents import supervisor as supervisor_mod
 from co_scientist.agents.base import AgentDeps
 from co_scientist.agents.supervisor import Supervisor
 from co_scientist.models import (
@@ -21,12 +24,15 @@ from co_scientist.models import (
     Session,
     Task,
     TaskResult,
+    Transcript,
 )
 from co_scientist.models.session import SessionStatus
 from co_scientist.orchestrator.termination import StabilityTracker, StopReason
+from co_scientist.storage import db as db_mod
 from co_scientist.storage.repos import hypotheses as hyp_repo
 from co_scientist.storage.repos import sessions as sess_repo
 from co_scientist.storage.repos import tasks as task_repo
+from co_scientist.storage.repos import transcripts as transcripts_repo
 
 SID = "ses_sup"
 
@@ -233,3 +239,143 @@ async def test_a_bookkeeping_failure_does_not_strand_the_task(
     async with conn.execute("SELECT status, attempts FROM tasks") as cur:
         row = await cur.fetchone()
     assert (row["status"], row["attempts"]) == ("dead", tmp_cfg.lease.max_attempts)
+
+
+# --------------------------------------------------------------------------- #
+# Abort and finalize
+
+
+class _FakeMetaReview:
+    """Stands in for the real final-overview call: like every model client it
+    records a transcript against the task it runs under, so a task row that
+    does not exist trips the foreign key."""
+
+    runs: ClassVar[list[str]] = []
+
+    def __init__(self, deps: AgentDeps) -> None:
+        self.deps = deps
+
+    async def execute(self, task: Task) -> TaskResult:
+        await transcripts_repo.insert(self.deps.db, Transcript(
+            id=ids.transcript_id(), session_id=task.session_id, task_id=task.id,
+            agent="metareview", action=task.action, model="m",
+            started_at=_now(), finished_at=_now(), artifact_path="t.json",
+        ))
+        _FakeMetaReview.runs.append(task.id)
+        return TaskResult(
+            kind="final_overview_generated",
+            extra={"overview_path": f"final/overview-{len(_FakeMetaReview.runs)}.md"},
+        )
+
+
+@pytest.fixture
+def finalizer(tmp_cfg, conn, monkeypatch):
+    """`finalize(stop_reason)` against the fake overview agent."""
+    _FakeMetaReview.runs = []
+    monkeypatch.setattr("co_scientist.agents.metareview.MetaReviewAgent", _FakeMetaReview)
+    deps = AgentDeps(cfg=tmp_cfg, db=conn, llm=MagicMock(), tools=MagicMock())
+
+    async def finalize(reason: StopReason) -> Session:
+        session = await sess_repo.fetch(conn, SID)
+        await Supervisor(tmp_cfg)._finalize(conn, deps, session, reason)
+        final = await sess_repo.fetch(conn, SID)
+        assert final is not None
+        return final
+
+    return finalize
+
+
+async def test_an_abort_keeps_the_aborted_status(conn, finalizer) -> None:
+    """`set_final_overview` used to set `done` itself, so `abort` was undone the
+    moment the session was finalized."""
+    await _session(conn, status="aborted")
+
+    final = await finalizer(StopReason.EXTERNAL)
+
+    assert final.status == "aborted"
+    assert final.final_overview == "final/overview-1.md"
+
+
+async def test_any_other_stop_ends_done(conn, finalizer) -> None:
+    await _session(conn)
+
+    final = await finalizer(StopReason.ELO_STABLE)
+
+    assert final.status == "done"
+    assert final.final_overview == "final/overview-1.md"
+
+
+async def test_a_session_finalized_twice_keeps_the_second_overview(conn, finalizer) -> None:
+    """Resuming a finished session finalizes it again. The second final task
+    used to collide on its idempotency key and never got a row, so the model
+    call failed its transcript's foreign key and the paid-for overview was
+    replaced by the plain fallback."""
+    await _session(conn)
+
+    await finalizer(StopReason.ELO_STABLE)
+    final = await finalizer(StopReason.ELO_STABLE)
+
+    assert len(set(_FakeMetaReview.runs)) == 2
+    assert final.final_overview == "final/overview-2.md"
+
+
+async def test_finalizing_cancels_tasks_a_cancelled_worker_left_behind(conn, finalizer) -> None:
+    await _session(conn)
+    await _task(conn, "pending")
+    await _task(conn, "leased", status="leased")
+    await _task(conn, "running", status="in_progress")
+    await _task(conn, "finished")
+    await task_repo.complete(conn, (await task_repo.claim_one(conn, SID, "w", 60)).id)
+
+    await finalizer(StopReason.ELO_STABLE)
+
+    counts = await task_repo.count_by_status(conn, SID)
+    assert counts.pop("done") == 2, "the finished task and the final overview stay done"
+    assert counts == {"cancelled": 3}
+
+
+class _SlowAgent:
+    def __init__(self) -> None:
+        self.started = 0
+        self.cancelled = 0
+
+    async def execute(self, task: Task) -> TaskResult:
+        self.started += 1
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        return TaskResult(kind="noop")
+
+
+async def test_abort_stops_running_tasks_without_waiting_for_them(
+    tmp_cfg, conn, monkeypatch
+) -> None:
+    """The loop only looked at the session when a task finished, then waited
+    for every running task: after `abort`, a long model call kept the process
+    alive for as long as it took."""
+    monkeypatch.setattr(supervisor_mod, "_POLL_SECONDS", 0.05)
+    session = await _session(conn)
+    for i in range(4):
+        await _task(conn, f"k{i}")
+    agent = _SlowAgent()
+    monkeypatch.setattr(Supervisor, "_build_agents", lambda self, deps: {"generation": agent})
+    deps = AgentDeps(cfg=tmp_cfg, db=conn, llm=MagicMock(), tools=MagicMock())
+    tracker = StabilityTracker(k=5, n=3, eps=0.0, min_ideas=1, min_matches=1)
+
+    loop = asyncio.create_task(Supervisor(tmp_cfg)._main_loop(conn, deps, session, tracker))
+    while agent.started < tmp_cfg.run.concurrency:
+        await asyncio.sleep(0.01)
+    cli = await db_mod.connect(tmp_cfg)       # `co-scientist abort` is another process
+    try:
+        await sess_repo.set_status(cli, SID, "aborted")
+    finally:
+        await cli.close()
+
+    asked = time.monotonic()
+    reason = await asyncio.wait_for(loop, timeout=5)
+
+    assert reason == StopReason.EXTERNAL
+    assert time.monotonic() - asked < 2
+    assert agent.cancelled == agent.started == tmp_cfg.run.concurrency
