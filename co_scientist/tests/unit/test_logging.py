@@ -4,7 +4,8 @@ structlog prints to the stream it was given and keeps it.
 Logging set up under click's `CliRunner` was therefore bound to the runner's
 stream, which a current click closes afterwards, so every later log call raised
 `I/O operation on closed file` from inside the code that was logging.
-A pipe whose reader has exited does the same to a real run.
+A pipe whose reader has exited does the same to a real run, and so does a
+process started with no stdout at all, where `sys.stdout` is None.
 """
 
 from __future__ import annotations
@@ -42,6 +43,11 @@ def _closed_stream() -> io.StringIO:
     return stream
 
 
+def _no_stdout() -> None:
+    """What `sys.stdout` is for a process started with its stdout closed (`cmd >&-`)."""
+    return None
+
+
 def test_logging_set_up_under_a_temporary_stdout_does_not_outlive_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -60,7 +66,9 @@ def test_logging_set_up_under_a_temporary_stdout_does_not_outlive_it(
     assert (record["event"], record["n"], record["level"]) == ("after", 2, "info")
 
 
-@pytest.mark.parametrize("stream", [_closed_stream, _BrokenPipe], ids=["closed", "broken-pipe"])
+@pytest.mark.parametrize(
+    "stream", [_closed_stream, _BrokenPipe, _no_stdout], ids=["closed", "broken-pipe", "no-stdout"]
+)
 def test_a_stdout_that_cannot_be_written_drops_the_line_instead_of_raising(
     monkeypatch: pytest.MonkeyPatch, stream: Any
 ) -> None:
