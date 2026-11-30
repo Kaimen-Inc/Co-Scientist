@@ -21,7 +21,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from .config import ConfigError, load_config
-from .evals.runner import agents_with_fixtures, run_agent, run_all
+from .evals.runner import agents_with_fixtures, run_agent, run_all, scored_fixtures
 from .logging import get_logger, setup_logging
 from .models import FeedbackKind
 from .storage import db as db_mod
@@ -51,6 +51,8 @@ app.add_typer(tools_app, name="tools")
 # `array[/x]` raises MarkupError. Emoji codes are off for the same reason: a goal
 # such as "dilute 1:100:1000" must not turn into an emoji.
 console = Console(emoji=False)
+# For a message that must not land in the data a command prints (`eval` prints JSON).
+err_console = Console(stderr=True, emoji=False)
 log = get_logger("cli")
 
 
@@ -674,6 +676,14 @@ def eval_cmd(
     else:
         result = asyncio.run(run_all(cfg, offline=offline))
     console.print_json(data=result)
+
+    # A judge that failed every call used to look like a run with a score of 0.0.
+    if not offline and scored_fixtures(result) == 0:
+        err_console.print(
+            "[red]No fixture was scored, so this run measured nothing. "
+            "The notes in the report say why.[/red]"
+        )
+        raise typer.Exit(1)
 
 
 @app.command("bench")

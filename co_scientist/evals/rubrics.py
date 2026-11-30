@@ -13,6 +13,7 @@ subscription — the judge is deliberately cheap to run so evals stay routine.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,15 +33,46 @@ class RubricCriterion:
 JUDGE_TOOL: dict[str, Any] = RECORD_RUBRIC_SCORE_TOOL
 
 
-def weighted_total(rubric: list[RubricCriterion], scores: list[dict[str, Any]]) -> float:
-    by_name = {s["name"]: int(s["score"]) for s in scores}
-    num = 0.0
-    den = 0.0
-    for c in rubric:
-        if c.name in by_name:
-            num += c.weight * by_name[c.name]
-            den += c.weight * 5.0
+def _read_score(entry: Any) -> tuple[str, int]:
+    """The (criterion, score) of one entry of the judge's `scores`.
+
+    The tool schema asks for an integer from 1 to 5, but an API backend does not
+    enforce it. "4" and 4.0 are read as 4; 4.5, 6 and True are not scores.
+    """
+    if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+        raise ValueError(f"entry {entry!r} has no criterion name")
+    raw: Any = entry.get("score")
+    score: float | None = None
+    if not isinstance(raw, bool):
+        with contextlib.suppress(TypeError, ValueError):
+            score = float(raw)
+    if score is None or not score.is_integer() or not 1 <= score <= 5:
+        raise ValueError(f"score {raw!r} for {entry['name']!r} is not a whole number from 1 to 5")
+    return entry["name"], int(score)
+
+
+def weighted_total(rubric: list[RubricCriterion], scores: Any) -> float:
+    """The weighted mean of the scored criteria, as a fraction of the top score.
+
+    Raises ValueError unless `scores` is a list of well-formed entries and at
+    least one of them names a criterion of `rubric`. Entries for other criteria
+    are ignored.
+    """
+    if not isinstance(scores, list):
+        raise ValueError(f"scores is {type(scores).__name__}, not a list")
+    by_name = dict(_read_score(s) for s in scores)
+    scored = [c for c in rubric if c.name in by_name]
+    if not scored:
+        raise ValueError("none of the rubric's criteria is scored")
+    num = sum(c.weight * by_name[c.name] for c in scored)
+    den = sum(c.weight * 5.0 for c in scored)
     return (num / den) if den > 0 else 0.0
+
+
+def _unscored(notes: str) -> dict[str, Any]:
+    """A judgement with no score. `weighted` is None, not 0.0: the runner averages the
+    scores it has, and a failed call says nothing about how good the work was."""
+    return {"scores": [], "weighted": None, "notes": notes}
 
 
 async def judge(
@@ -50,7 +82,10 @@ async def judge(
     candidate: str,
     label: str,
 ) -> dict[str, Any]:
-    """Issue one judge call. Returns {scores: [...], weighted: float}.
+    """Issue one judge call. Returns {scores: [...], weighted: float | None, notes}.
+
+    `weighted` is None when no score could be had (the backend failed, or the
+    response had no usable scores) and `notes` says why.
 
     Routes through whichever LLM provider is configured in `cfg.llm.provider`.
     No retries here — the eval runner aggregates over many fixtures, so a
@@ -93,7 +128,7 @@ async def _judge_via_backend(
     try:
         provider = get_provider(cfg, db=None, budget=budget)
     except Exception as e:  # backend missing / not signed in
-        return {"scores": [], "weighted": 0.0, "notes": f"judge unavailable: {e}"}
+        return _unscored(f"judge unavailable: {e}")
 
     spec = AgentCallSpec(
         route=route(cfg, "judge"),
@@ -110,15 +145,19 @@ async def _judge_via_backend(
     try:
         resp = await provider.call(spec, ctx)
     except Exception as e:
-        return {"scores": [], "weighted": 0.0, "notes": f"judge call failed: {e}"}
+        return _unscored(f"judge call failed: {e}")
 
     payload = resp.tool_input("record_rubric_score")
     if payload is None:
-        return {"scores": [], "weighted": 0.0, "notes": "no rubric score recorded"}
-    scores = payload.get("scores", [])
+        return _unscored("no rubric score recorded")
+    scores = payload.get("scores")
+    try:
+        weighted = weighted_total(rubric, scores)
+    except ValueError as e:
+        return _unscored(f"judge returned malformed scores: {e}")
     return {
         "scores": scores,
-        "weighted": weighted_total(rubric, scores),
+        "weighted": weighted,
         "notes": payload.get("overall_notes", ""),
     }
 

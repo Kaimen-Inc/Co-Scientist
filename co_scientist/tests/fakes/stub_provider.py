@@ -45,3 +45,17 @@ class StubProvider:
             raw=raw, transcript_id="", cost_usd=0.0, input_tokens=1, output_tokens=1,
             cache_read=0, cache_write=0, capture=capture,
         )
+
+
+class FailsOnFirstCall(StubProvider):
+    """Raises on the first call, as a backend does on a 503, then answers like `StubProvider`."""
+
+    def __init__(self, style: str, tool: str, payload: dict[str, Any]) -> None:
+        super().__init__(style, tool, payload)
+        self.calls = 0
+
+    async def call(self, spec: Any, ctx: Any, **kwargs: Any) -> LLMResponse:
+        self.calls += 1
+        if self.calls == 1:
+            raise RuntimeError("503 overloaded")
+        return await super().call(spec, ctx, **kwargs)

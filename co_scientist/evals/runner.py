@@ -142,9 +142,17 @@ async def run_agent(
         "agent": agent,
         "n_fixtures": len(results),
         "structural_pass_rate": sum(1 for r in results if r.structural_ok) / max(1, len(results)),
+        # The mean is over the fixtures the judge scored, so say how many that was.
+        "n_scored": len(weighted_scores),
         "mean_weighted": sum(weighted_scores) / len(weighted_scores) if weighted_scores else None,
         "results": [asdict(r) for r in results],
     }
+
+
+def scored_fixtures(result: dict[str, Any]) -> int:
+    """How many fixtures got a judge score, in the result of `run_agent` or `run_all`."""
+    agents = result["agents"].values() if "agents" in result else [result]
+    return sum(a.get("n_scored", 0) for a in agents)
 
 
 async def run_all(cfg: Config, *, offline: bool = False) -> dict[str, Any]:
