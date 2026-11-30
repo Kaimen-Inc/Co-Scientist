@@ -24,8 +24,10 @@ from co_scientist.mcp.protocol import (
 )
 from co_scientist.mcp.server import (
     CoScientistMcpServer,
+    _write_json,
     validate_against_schema,
 )
+from co_scientist.tests.fakes.net import fake_dns, mock_http
 from co_scientist.tools.base import ToolResult
 from co_scientist.tools.urls import extract_urls
 
@@ -186,6 +188,110 @@ async def test_research_tool_timeout_is_bounded(
 
     assert result["isError"] is True
     assert "timed out" in _text(result)
+
+
+# --------------------------------------------------------------------------- #
+# the files this process writes must hold whatever text the model sent
+
+TEXTS = [
+    pytest.param("plain", id="ascii"),
+    pytest.param("café 中文 \U0001f9ec", id="non-ascii"),
+    # A model's JSON escape "\ud835" decodes to a lone surrogate, which UTF-8 cannot encode.
+    pytest.param("cut off mid-pair: \ud835 end", id="lone-surrogate"),
+]
+
+
+@pytest.mark.parametrize("text", TEXTS)
+async def test_a_record_is_written_whatever_the_text(
+    server: CoScientistMcpServer, text: str
+) -> None:
+    plan = {"objective": text, "preferences": [], "idea_attributes": []}
+
+    result = await server.handle("record_research_plan", plan)
+
+    assert result["isError"] is False
+    (path,) = server.capture_dir.glob("record-*.json")
+    path.read_bytes().decode("ascii")                    # pure ASCII: no encoding rejects it
+    assert json.loads(path.read_text(encoding="utf-8"))["input"] == plan
+    assert [p.name for p in server.capture_dir.iterdir()] == [path.name]      # no temp file
+
+
+@pytest.mark.parametrize("text", TEXTS)
+async def test_the_provenance_log_holds_whatever_the_text(
+    server: CoScientistMcpServer, monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    async def fake_call(args: dict[str, Any], ctx: Any) -> ToolResult:
+        return ToolResult(content={"results": [{"title": "t", "url": "https://pubmed.example/1"}]})
+
+    monkeypatch.setattr(server.research_tools["pubmed_search"], "call", fake_call)
+
+    result = await server.handle("pubmed_search", {"query": text})
+
+    assert result["isError"] is False
+    lines = (server.capture_dir / "tools.jsonl").read_bytes().decode("ascii").splitlines()
+    (entry,) = (json.loads(line) for line in lines)
+    assert entry["args"] == {"query": text}
+    assert entry["urls"] == ["https://pubmed.example/1"]
+
+
+async def test_a_web_fetch_of_a_lone_surrogate_url_is_answered_and_logged(
+    server: CoScientistMcpServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tool refuses the URL before it touches the network, and the model has to be told so.
+
+    The provenance line used to fail to encode, so the agent got an internal error in
+    place of the tool's own answer and the call was never logged.
+    """
+    def no_request(request: Any) -> Any:
+        raise AssertionError(f"unexpected request to {request.url}")
+
+    fake_dns(monkeypatch, {})
+    mock_http(monkeypatch, no_request)
+    url = "https://example.org/\ud835"
+
+    result = await server.handle("web_fetch", {"url": url})
+
+    assert result["isError"] is True
+    assert "invalid URL" in _text(result)
+    lines = (server.capture_dir / "tools.jsonl").read_bytes().decode("ascii").splitlines()
+    (entry,) = (json.loads(line) for line in lines)
+    assert (entry["name"], entry["is_error"], entry["args"]) == ("web_fetch", True, {"url": url})
+
+
+def test_a_write_that_fails_leaves_no_temp_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def disk_full(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        self.touch()                                 # the file exists, the data did not fit
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "write_text", disk_full)
+        with pytest.raises(OSError, match="No space"):
+            _write_json(tmp_path / "record-0001-x.json", {"a": 1})
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_rename_that_fails_leaves_no_temp_file_and_no_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(self: Path, target: Any) -> Path:
+        raise PermissionError(13, "Permission denied")
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "replace", refuse)
+        with pytest.raises(PermissionError):
+            _write_json(tmp_path / "record-0001-x.json", {"a": 1})
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_payload_that_cannot_be_serialised_creates_no_file(tmp_path: Path) -> None:
+    with pytest.raises(TypeError):
+        _write_json(tmp_path / "record-0001-x.json", {("tuple", "key"): 1})
+
+    assert list(tmp_path.iterdir()) == []
 
 
 # --------------------------------------------------------------------------- #
