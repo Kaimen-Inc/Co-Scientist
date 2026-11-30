@@ -78,8 +78,9 @@ class TokenBudget:
                     f"session budget exhausted (used_usd={self._global.used_usd:.2f},"
                     f" reserved={self._global.reserved_usd:.2f}, cap={self.budget_usd:.2f})"
                 )
-            # Per-agent share (skip for never-degrade agents — caller passes 'metareview_final'
-            # via the same agent='metareview' key, but the reserve covers it).
+            # Per-agent share, plus half the reserve. No call is exempt, the final overview
+            # included: it is one call, a small part of the metareview cap at the default
+            # budget, so the share binds it only after the agent has spent most of its own.
             cap_usd = self.share_usd(agent) + self.cfg.budget_shares.reserve * self.budget_usd / 2
             if ctr.used_usd + ctr.reserved_usd + est_usd > cap_usd:
                 raise BudgetExceeded(

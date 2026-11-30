@@ -33,6 +33,7 @@ from co_scientist.models import (
 from co_scientist.models.session import SessionStatus
 from co_scientist.orchestrator.termination import StabilityTracker, StopReason
 from co_scientist.storage import db as db_mod
+from co_scientist.storage.artifacts import write_text
 from co_scientist.storage.repos import hypotheses as hyp_repo
 from co_scientist.storage.repos import sessions as sess_repo
 from co_scientist.storage.repos import tasks as task_repo
@@ -781,6 +782,43 @@ async def test_a_failed_final_overview_is_dead_lettered_not_requeued(
         row = await cur.fetchone()
     assert row["attempts"] == 1
     assert "model unavailable" in row["last_error"]
+
+
+async def test_a_failed_final_overview_does_not_replace_the_one_the_session_has(
+    tmp_cfg, conn, finalizer, monkeypatch
+) -> None:
+    """The plain overview is for a session that has none. A resumed session that cannot
+    get a new one (its budget, a provider error) had the plain list written over the
+    overview it already had, at the same path, and the text that was paid for was gone."""
+    await _session(conn)
+    real = await write_text(
+        tmp_cfg, SID, "final", "overview", ".md", "# The real overview\n\nA story."
+    )
+    await sess_repo.set_final_overview(conn, SID, real)
+    monkeypatch.setattr(supervisor_mod, "MetaReviewAgent", _BrokenMetaReview)
+
+    with capture_logs() as logs:
+        final = await finalizer(StopReason.ELO_STABLE)
+
+    assert final.status == "done"
+    assert final.final_overview == real
+    assert (tmp_cfg.data_dir / real).read_text(encoding="utf-8") == "# The real overview\n\nA story."
+    assert [e["event"] for e in logs if e["event"] == "final_overview_kept"], "says the old one stands"
+
+
+async def test_an_overview_the_agent_wrote_before_the_call_failed_is_kept_and_pointed_at(
+    tmp_cfg, conn, finalizer, monkeypatch
+) -> None:
+    """The agent writes the overview and the call fails after that, so the session has
+    the file and no pointer to it yet: the stand-in must not take its place."""
+    await _session(conn)
+    real = await write_text(tmp_cfg, SID, "final", "overview", ".md", "# Written, then it failed")
+    monkeypatch.setattr(supervisor_mod, "MetaReviewAgent", _BrokenMetaReview)
+
+    final = await finalizer(StopReason.ELO_STABLE)
+
+    assert final.final_overview == real
+    assert (tmp_cfg.data_dir / real).read_text(encoding="utf-8") == "# Written, then it failed"
 
 
 class _InterruptedMetaReview:

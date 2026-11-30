@@ -47,7 +47,7 @@ from ..orchestrator.termination import (
     snapshot_top_k,
 )
 from ..storage import db as db_mod
-from ..storage.artifacts import write_text
+from ..storage.artifacts import session_root, write_text
 from ..storage.repos import events as events_repo
 from ..storage.repos import feedback as fb_repo
 from ..storage.repos import hypotheses as hyp_repo
@@ -758,7 +758,7 @@ class Supervisor:
             # Dead, not requeued: the plain overview below stands in for it, and a
             # task left in the queue would run again, mid-session, on the next resume.
             await task_repo.fail(conn, final_task.id, error=str(e), max_attempts=1)
-            overview_path = await self._write_simple_overview(conn, session)
+            overview_path = await self._stand_in_overview(conn, session)
             await sess_repo.set_final_overview(conn, session.id, overview_path)
 
         # Every stop ends `done` except an abort, which keeps the status the
@@ -769,9 +769,22 @@ class Supervisor:
         await self._emit(conn, session.id, "session_done",
                          {"stop_reason": stop_reason.value if stop_reason else None})
 
-    async def _write_simple_overview(
+    async def _stand_in_overview(
         self, conn: aiosqlite.Connection, session: Session
     ) -> str:
+        """The path of the session's overview when the model could not write one: its
+        hypotheses, listed.
+
+        It stands in for an overview and never replaces one. A session finalized again
+        (resume) that cannot get a new overview, for its budget or a provider error, has
+        the one it already has at this same path, which is paid for and cannot be written
+        again, so that one stands.
+        """
+        existing = session_root(self.cfg, session.id) / "final" / "overview.md"
+        if existing.is_file() and existing.stat().st_size > 0:
+            kept = str(existing.relative_to(self.cfg.data_dir))
+            log.warning("final_overview_kept", path=kept)
+            return kept
         hyps = await hyp_repo.list_for_session(conn, session.id)
         parts: list[str] = [
             f"# Research overview — session {session.id}",
