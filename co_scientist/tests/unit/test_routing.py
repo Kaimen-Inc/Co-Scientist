@@ -149,6 +149,40 @@ def test_unknown_opus_class_model_uses_opus_pricing() -> None:
     assert opus > sonnet
 
 
+# Opus cost three times as much before 4.5. Every spelling a user can put in
+# `[models]` must reach that rate, not the current Opus rate of the family hint.
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-opus-4-20250514", "claude-opus-4-0",
+        "claude-opus-4-1-20250805", "claude-opus-4-1",
+        "claude-3-opus-20240229", "claude-3-opus-latest",
+        "anthropic/claude-opus-4", "anthropic/claude-opus-4.1", "anthropic/claude-3-opus",
+        "anthropic.claude-opus-4-1-20250805-v1:0", "claude-opus-4-1@20250805",
+    ],
+)
+def test_opus_before_4_5_is_priced_at_its_own_higher_rate(model: str) -> None:
+    cost = estimate_cost_usd(
+        model=model, input_tokens=1_000_000, output_tokens=1_000_000,
+        cache_write=1_000_000, cache_read=1_000_000,
+    )
+
+    assert cost == pytest.approx(15.0 + 75.0 + 18.75 + 1.5)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-opus-4-5", "claude-opus-4-5-20251101", "claude-opus-4-6", "claude-opus-4-7",
+        "claude-opus-5-5", "anthropic/claude-opus-4.8", "opus",
+    ],
+)
+def test_opus_from_4_5_on_keeps_the_current_rate(model: str) -> None:
+    cost = estimate_cost_usd(model=model, input_tokens=1_000_000, output_tokens=1_000_000)
+
+    assert cost == 30.0
+
+
 def test_known_model_takes_precedence_over_family_hint() -> None:
     """`gemini-3-flash-preview` is in the table; the family hint should not
     override the explicit entry."""
