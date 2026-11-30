@@ -18,10 +18,14 @@ from rich.console import Console
 from rich.table import Table
 
 from .config import load_config
+from .evals.runner import agents_with_fixtures, run_agent, run_all
 from .logging import get_logger, setup_logging
 from .storage import db as db_mod
 
 VERSION = "0.1.0"
+
+# Resolved once so the `eval` help and its check cannot disagree about what exists.
+_EVAL_AGENTS = agents_with_fixtures()
 
 app = typer.Typer(
     help="AI Co-Scientist — multi-agent hypothesis generation, ranking, and synthesis.",
@@ -531,12 +535,21 @@ def estimate(ctx: typer.Context) -> None:
 @app.command("eval")
 def eval_cmd(
     ctx: typer.Context,
-    agent: str | None = typer.Argument(None, help="generation|reflection|ranking|overview"),
+    agent: str | None = typer.Argument(
+        None,
+        help=f"{'|'.join(_EVAL_AGENTS)}: the agents with bundled fixtures. Omit to run them all.",
+    ),
     offline: bool = typer.Option(False, "--offline", help="Structural checks only; no judge."),
 ) -> None:
     """Run the eval rubric runner over the bundled fixtures."""
     cfg, _ = ctx.obj
-    from .evals.runner import run_agent, run_all
+
+    if agent is not None and agent not in _EVAL_AGENTS:
+        console.print(
+            f"[red]No eval fixtures for agent {agent!r}. "
+            f"Agents with fixtures: {', '.join(_EVAL_AGENTS)}.[/red]"
+        )
+        raise typer.Exit(2)
 
     if agent:
         result = asyncio.run(run_agent(cfg, agent, offline=offline))
