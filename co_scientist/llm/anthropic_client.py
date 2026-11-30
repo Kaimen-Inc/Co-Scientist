@@ -296,9 +296,11 @@ def build_request(spec: AgentCallSpec) -> dict[str, Any]:
         and _rejects_forced_tool_choice(model)
     ):
         # The newest models only accept `auto`. Steer from the prompt instead,
-        # which also lets thinking stay on.
+        # which also lets thinking stay on. Only the type changes, and the tool's
+        # name goes: `disable_parallel_tool_use` and any other option stay.
         system.append({"type": "text", "text": _forced_tool_instruction(tool_choice)})
-        tool_choice = {"type": "auto"}
+        tool_choice = {k: v for k, v in tool_choice.items() if k != "name"}
+        tool_choice["type"] = "auto"
 
     request: dict[str, Any] = {
         "model": model,

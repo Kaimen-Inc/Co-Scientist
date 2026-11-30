@@ -226,6 +226,16 @@ def test_forced_tool_choice_becomes_auto_plus_an_instruction(model: str) -> None
     assert req["thinking"] == {"type": "adaptive"}
 
 
+@pytest.mark.parametrize("forced", [{"type": "tool", "name": "record_hypothesis"}, {"type": "any"}])
+def test_the_other_keys_of_a_forced_tool_choice_survive_the_rewrite(forced: dict[str, str]) -> None:
+    """`disable_parallel_tool_use` is what keeps a one-shot judge to one tool call."""
+    req = build_request(
+        _spec("claude-opus-5-5", tool_choice={**forced, "disable_parallel_tool_use": True})
+    )
+
+    assert req["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
+
+
 def test_an_any_tool_choice_gets_a_generic_instruction() -> None:
     req = build_request(_spec("claude-opus-5-5", tool_choice={"type": "any"}))
 
