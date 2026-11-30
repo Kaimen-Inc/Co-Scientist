@@ -7,9 +7,11 @@ An open source re-implementation of Google's **AI co-scientist** ([Gottweis et a
 The agent roster, prompts, and control flow follow the paper, except where marked "designed, not yet wired" below.
 Source materials that were used to instruct the coding agent (mainly Claude Code) include:
 
-- [`reference/8 Pseudocode of Co-Scientist agents`](reference/) — the supplementary pseudocode for Supervisor, Generation, Reflection, Ranking, Evolution, Proximity, Meta-review.
-- [`reference/9 Prompts for the specialized agents in .md`](reference/) — the per-agent prompts from the paper's supplement, used verbatim (modulo Jinja interpolation) in [`config/prompts/`](config/prompts/).
-- [`reference/AICoScientist-*.png`](reference/) — the architecture and component diagrams from the paper.
+- `reference/8 Pseudocode of Co-Scientist agents`: the supplementary pseudocode for Supervisor, Generation, Reflection, Ranking, Evolution, Proximity, Meta-review.
+- `reference/9 Prompts for the specialized agents in .md`: the per-agent prompts from the paper's supplement, used verbatim (modulo Jinja interpolation) in [`config/prompts/`](config/prompts/).
+- `reference/AICoScientist-*.png`: the architecture and component diagrams from the paper.
+
+The `reference/` directory is gitignored, so a fresh clone does not contain these files.
 
 The agents:
 
@@ -320,11 +322,21 @@ max_parallel = 3          # bounded by the subscription rate limit, not CPU
 replace_system_prompt = true
 
 [models]
-# `--model` accepts full ids, and those are what `[thinking]` budgets and the
-# price table key off — so the defaults work unchanged under this backend.
-generation = "claude-opus-4-7"
-ranking_pairwise = "claude-sonnet-4-6"
-classifier = "claude-haiku-4-5-20251001"
+# Replace ALL of them. A key left out keeps its OpenRouter default
+# ("anthropic/claude-opus-4-7"), which `claude --model` does not accept, and
+# `co-scientist doctor` flags it. Full ids or the aliases "opus" / "sonnet" /
+# "haiku" both work, as long as there is no vendor prefix.
+parse_goal          = "claude-sonnet-4-6"
+generation          = "claude-opus-4-7"
+reflection          = "claude-opus-4-7"
+evolution           = "claude-opus-4-7"
+ranking_pairwise    = "claude-sonnet-4-6"
+ranking_debate      = "claude-sonnet-4-6"
+ranking_priority    = "claude-opus-4-7"
+metareview_feedback = "claude-sonnet-4-6"
+metareview_final    = "claude-opus-4-7"
+classifier          = "claude-haiku-4-5-20251001"
+judge               = "claude-sonnet-4-6"
 ```
 
 Any `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` present in your environment is
@@ -506,7 +518,7 @@ The auto-generated [`docs/BENCH_RESULTS.md`](docs/BENCH_RESULTS.md) (rebuild wit
 
 ### Mechanics
 
-- **Generation runs in parallel** per candidate under a deep-copied Config (`cfg.llm.provider`, `cfg.models.*`, thinking budgets zeroed for non-Anthropic).
+- **Generation runs in parallel** per candidate under a deep-copied Config (`cfg.llm.provider`, `cfg.models.*`, budget shares flattened onto generation; `[thinking]` budgets are kept as configured and each backend decides what to do with them).
 - **Round-robin pairings**: every pair plays `--matches` head-to-heads (one random hypothesis from each side per match).
 - **Structured verdict** via a forced `record_verdict` function call — no fragile `better idea: <N>` text parsing across providers.
 - Bench runs are **isolated from regular sessions** — they don't write to `tournament_matches` or affect any session's leaderboard.
@@ -529,7 +541,7 @@ co_scientist/
   obs/          # metrics (tokens, cost, cache hit ratio, latency)
   web/          # FastAPI + htmx + SSE UI + sanitized markdown renderer
   evals/        # per-agent + e2e + regression evals
-  tests/        # 213 unit tests + fixtures + smoke
+  tests/        # unit tests + fixtures + smoke
 config/
   default.toml
   prompts/      # 14 Jinja2 templates (one per agent.mode), derived from
@@ -538,7 +550,7 @@ docs/
   BENCH_RESULTS.md   # every bench ever run (auto-generated)
 scripts/
   build_bench_report.py
-reference/      # paper source materials (pseudocode, prompts, diagrams)
+reference/      # gitignored; paper source materials (pseudocode, prompts, diagrams)
 data/           # gitignored; runtime artifacts (SQLite, FAISS, transcripts)
 vendor/         # gitignored; pinned clone of google-deepmind/science-skills
 ```
