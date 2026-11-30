@@ -443,13 +443,22 @@ def _deep_merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+class ConfigError(ValueError):
+    """A config file exists but cannot be used. The message names the file."""
+
+
 def _read_toml(path: Path, *, required: bool = False) -> dict[str, Any]:
     if not path.exists():
         if required:
             raise FileNotFoundError(f"co-scientist is missing its default config: {path}")
         return {}
     with path.open("rb") as f:
-        return tomllib.load(f)
+        try:
+            return tomllib.load(f)
+        except tomllib.TOMLDecodeError as e:
+            # tomllib reports the line and column but not which of the layered
+            # files it was reading.
+            raise ConfigError(f"{path}: {e}") from e
 
 
 def load_config(extra_path: Path | None = None) -> Config:

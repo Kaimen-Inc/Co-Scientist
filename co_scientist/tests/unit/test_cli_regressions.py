@@ -1,0 +1,668 @@
+"""Regression tests for CLI defects, driven through the real Typer app.
+
+Every test invokes `co_scientist.cli.app` the way a user does. State is isolated:
+the data dir comes from a `--config` overlay, and HOME and the cwd point at empty
+temp dirs so `~/.co-scientist/config.toml` and `./co-scientist.toml` cannot leak in.
+The tests are synchronous because the commands call `asyncio.run` themselves.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from typer.main import get_command
+from typer.testing import CliRunner
+
+from co_scientist import cli as cli_mod
+from co_scientist.bench import PRESETS, BenchOutcome
+from co_scientist.config import Config, ConfigError, StorageCfg, load_config
+from co_scientist.llm.provider import BackendStatus
+from co_scientist.models import ResearchPlan, Session
+from co_scientist.storage import db as db_mod
+from co_scientist.storage.repos import feedback as fb_repo
+from co_scientist.storage.repos import sessions as sess_repo
+from co_scientist.web.app import create_app
+
+
+def make_session(
+    session_id: str,
+    *,
+    goal: str = "a goal",
+    status: str = "running",
+    final_overview: str | None = None,
+) -> Session:
+    now = datetime.now(UTC)
+    return Session(
+        id=session_id, created_at=now, updated_at=now, status=status,
+        research_goal=goal, research_plan=ResearchPlan(objective=goal),
+        config_snapshot={}, budget_tokens=1000, budget_usd=1.0,
+        final_overview=final_overview,
+    )
+
+
+@dataclass
+class Harness:
+    cfg: Config
+    overlay: Path
+    runner: CliRunner
+
+    def invoke(self, *args: str):
+        return self.runner.invoke(cli_mod.app, ["--config", str(self.overlay), *args])
+
+    def invoke_raw(self, *argv: str):
+        """Invoke with exactly these arguments, without the isolating --config overlay."""
+        return self.runner.invoke(cli_mod.app, list(argv))
+
+    def init_db(self) -> None:
+        asyncio.run(db_mod.init_db(self.cfg))
+
+    def query(self, fn):
+        """Run `await fn(conn)` against the database and return its result."""
+
+        async def _go():
+            conn = await db_mod.connect(self.cfg)
+            try:
+                return await fn(conn)
+            finally:
+                await conn.close()
+
+        return asyncio.run(_go())
+
+    def add_session(
+        self,
+        session_id: str = "ses_seed",
+        *,
+        goal: str = "a goal",
+        overview: str | None = None,
+        status: str = "running",
+    ) -> str:
+        """Insert a session (and its overview file, if given) the way the Supervisor would."""
+        self.init_db()
+        rel = None
+        if overview is not None:
+            rel = f"artifacts/{session_id}/final/overview.md"
+            path = self.cfg.data_dir / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(overview, encoding="utf-8")
+        session = make_session(session_id, goal=goal, status=status, final_overview=rel)
+        self.query(lambda conn: sess_repo.insert(conn, session))
+        return session_id
+
+    def session_status(self, session_id: str) -> str:
+        session = self.query(lambda conn: sess_repo.fetch(conn, session_id))
+        assert session is not None, f"no session {session_id}"
+        return session.status
+
+
+@pytest.fixture
+def h(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Harness:
+    home = tmp_path / "home"
+    cwd = tmp_path / "cwd"
+    home.mkdir()
+    cwd.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(cwd)
+
+    data_dir = tmp_path / "data"
+    overlay = tmp_path / "overlay.toml"
+    overlay.write_text(f'[storage]\ndata_dir = "{data_dir}"\n', encoding="utf-8")
+
+    # `setup_logging` points structlog at the stream that is `sys.stdout` right now.
+    # Under CliRunner that is a stream closed after the call, which would break the
+    # logging of every later test in the process.
+    monkeypatch.setattr(cli_mod, "setup_logging", lambda level="INFO": None)
+    # Without a terminal Rich assumes 80 columns and folds table cells across lines.
+    monkeypatch.setattr(cli_mod.console, "_width", 200)
+
+    cfg = Config(storage=StorageCfg(data_dir=str(data_dir)))
+    return Harness(cfg=cfg, overlay=overlay, runner=CliRunner())
+
+
+def assert_exit(result, code: int) -> None:
+    """The command ended with `code` through the CLI, not through an uncaught exception."""
+    assert result.exit_code == code, result.output
+    assert result.exception is None or isinstance(result.exception, SystemExit), (
+        f"uncaught {result.exception!r}\n{result.output}"
+    )
+
+
+def flat(text: str) -> str:
+    """Drop Rich panel borders and line wrapping so a message can be matched as one line."""
+    return " ".join(re.sub(r"[│╭╮╰╯─┃┏┓┗┛━]", " ", text).split())
+
+
+# --------------------------------------------------------------------------- #
+# Model-generated text is shown verbatim, never parsed as Rich markup.
+
+VERBATIM_SNIPPETS = [
+    pytest.param("supported by [hyp_0123456789abcdef] and [H-0123]", id="hypothesis-id"),
+    pytest.param("see [S1] and [n=5] subjects", id="source-and-count"),
+    pytest.param("[pubmed record](https://pubmed.ncbi.nlm.nih.gov/123/)", id="markdown-link"),
+    pytest.param("indexing array[/path] fails", id="closing-tag-lookalike"),
+    pytest.param("literal [bold]tags[/bold] and [red] stay", id="style-tags"),
+    pytest.param("a 1:100:1000 dilution series", id="emoji-code-lookalike"),
+    pytest.param("tab\tseparated\tcolumns", id="tabs"),
+    pytest.param(
+        "a long line, longer than eighty columns, with a link "
+        "[a long link text](https://example.org/a/very/long/path/that/goes/on/and/on/index.html)",
+        id="long-line",
+    ),
+]
+
+
+@pytest.mark.parametrize("snippet", VERBATIM_SNIPPETS)
+def test_report_prints_the_overview_verbatim(h: Harness, snippet: str) -> None:
+    overview = f"# Overview\n\n{snippet}\n"
+    sid = h.add_session(overview=overview)
+
+    result = h.invoke("report", sid)
+
+    assert_exit(result, 0)
+    assert result.output.rstrip("\n") == overview.rstrip("\n")
+
+
+def test_list_shows_the_goal_verbatim(h: Harness) -> None:
+    goal = "Effect of [gene] knockout on IL-6 [n=5] at 1:100:1000"
+    h.add_session(goal=goal)
+
+    result = h.invoke("list")
+
+    assert_exit(result, 0)
+    assert goal in result.output
+
+
+def test_unknown_session_message_echoes_the_id_verbatim(h: Harness) -> None:
+    h.init_db()
+
+    result = h.invoke("status", "ses_[x]")
+
+    assert_exit(result, 1)
+    assert "No session ses_[x]" in result.output
+
+
+def test_tools_list_shows_descriptions_verbatim(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from co_scientist.tools.registry import ToolRegistry
+
+    description = "Query [gene] panels [n=5] and array[/path]"
+    monkeypatch.setattr(
+        ToolRegistry, "summary", lambda self: [{"name": "probe", "description": description}]
+    )
+
+    result = h.invoke("tools", "list")
+
+    assert_exit(result, 0)
+    assert description in result.output
+
+
+@pytest.mark.parametrize("command", [["init"], ["doctor"], ["run", "a goal"]])
+def test_backend_problem_text_is_shown_verbatim(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    detail = "login failed: [/usr/bin/tool] said [n=5]"
+    monkeypatch.setattr(
+        "co_scientist.llm.provider.check_backend",
+        lambda cfg: BackendStatus(
+            backend="openrouter", binary="", binary_path=None, version=None,
+            authenticated=False, detail=detail,
+        ),
+    )
+
+    result = h.invoke(*command)
+
+    assert result.exit_code in (0, 1), result.output
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.output
+    assert detail in result.output
+
+
+def test_doctor_shows_cli_probe_output_verbatim(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "co_scientist.llm.provider.check_backend",
+        lambda cfg: BackendStatus(
+            backend="claude_cli", binary="claude", binary_path="/opt/[x]/claude",
+            version="1.0 [beta]", authenticated=True, detail="signed in",
+        ),
+    )
+    stderr = "Traceback: could not start [/usr/bin/python] [Errno 2]"
+    monkeypatch.setattr(cli_mod, "_check_mcp", lambda: (False, stderr))
+
+    result = h.invoke("doctor")
+
+    assert_exit(result, 1)
+    for text in ("/opt/[x]/claude", "1.0 [beta]", stderr):
+        assert text in result.output
+
+
+def bench_outcome(candidates, **row_overrides) -> BenchOutcome:
+    """What `run_bench` returns, with one result row per candidate and no model calls."""
+    rows = [
+        {
+            "label": c.label, "model": c.model, "mode": c.mode, "n_hypotheses": 1,
+            "wins": 1, "losses": 0, "mean_elo": 1200.0, "cost_usd": 0.0,
+            "mean_latency_ms": 5, "gold_hits": 0, "gold_hit_names": [],
+            **row_overrides,
+        }
+        for c in candidates
+    ]
+    return BenchOutcome("bench_x", rows, 0, 0.0, "artifacts/bench_x.json")
+
+
+def test_bench_shows_bracketed_labels_verbatim(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict = {}
+
+    async def fake_run_bench(cfg, *, candidates, **kwargs) -> BenchOutcome:
+        seen["candidates"] = candidates
+        return bench_outcome(candidates)
+
+    monkeypatch.setattr("co_scientist.bench.run_bench", fake_run_bench)
+
+    result = h.invoke("bench", "--preset", "paper-aml-vs-raw")
+
+    assert_exit(result, 0)
+    direct = [c for c in seen["candidates"] if c.mode == "direct"]
+    assert direct and direct != seen["candidates"]
+    for c in seen["candidates"]:
+        # Once in the preset listing and once in the result table.
+        assert result.output.count(c.label) >= 2, c.label
+    assert result.output.count("[direct]") == len(direct)
+
+
+# --------------------------------------------------------------------------- #
+# An unknown session id is an error, not a silent success.
+
+
+@pytest.mark.parametrize("command", ["pause", "abort"])
+def test_pause_and_abort_reject_an_unknown_session(h: Harness, command: str) -> None:
+    h.init_db()
+
+    result = h.invoke(command, "ses_nope")
+
+    assert_exit(result, 1)
+    assert "No session ses_nope" in result.output
+    assert "Paused" not in result.output
+    assert "Aborted" not in result.output
+
+
+@pytest.mark.parametrize(("command", "expected"), [("pause", "paused"), ("abort", "aborted")])
+def test_pause_and_abort_update_a_known_session(h: Harness, command: str, expected: str) -> None:
+    sid = h.add_session(status="running")
+
+    result = h.invoke(command, sid)
+
+    assert_exit(result, 0)
+    assert h.session_status(sid) == expected
+
+
+def test_feedback_rejects_an_unknown_session(h: Harness) -> None:
+    h.init_db()
+
+    result = h.invoke("feedback", "ses_nope", "focus on metabolic pathways")
+
+    assert_exit(result, 1)
+    assert "No session ses_nope" in result.output
+
+
+def test_feedback_is_recorded_for_a_known_session(h: Harness) -> None:
+    sid = h.add_session()
+
+    result = h.invoke("feedback", sid, "focus on metabolic pathways")
+
+    assert_exit(result, 0)
+    recorded = h.query(lambda conn: fb_repo.active_for_session(conn, sid))
+    assert [f.text for f in recorded] == ["focus on metabolic pathways"]
+
+
+@pytest.mark.asyncio
+async def test_set_status_reports_whether_a_session_matched(conn) -> None:
+    await sess_repo.insert(conn, make_session("ses_known"))
+
+    assert await sess_repo.set_status(conn, "ses_known", "paused") is True
+    assert await sess_repo.set_status(conn, "ses_missing", "paused") is False
+    fetched = await sess_repo.fetch(conn, "ses_known")
+    assert fetched is not None
+    assert fetched.status == "paused"
+
+
+@pytest.mark.parametrize("action", ["pause", "resume", "abort"])
+def test_web_status_endpoints_return_404_for_an_unknown_session(h: Harness, action: str) -> None:
+    h.init_db()
+
+    with TestClient(create_app(h.cfg)) as client:
+        response = client.post(f"/api/sessions/ses_nope/{action}")
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("action", "before", "after"),
+    [
+        ("pause", "running", "paused"),
+        ("resume", "paused", "running"),
+        ("abort", "running", "aborted"),
+    ],
+)
+def test_web_status_endpoints_update_a_known_session(
+    h: Harness, action: str, before: str, after: str
+) -> None:
+    sid = h.add_session(status=before)
+
+    with TestClient(create_app(h.cfg)) as client:
+        response = client.post(f"/api/sessions/{sid}/{action}")
+
+    assert response.status_code == 200
+    assert h.session_status(sid) == after
+
+
+# --------------------------------------------------------------------------- #
+# Config files: a named file must exist, and a broken one is reported cleanly.
+
+
+@pytest.mark.parametrize("flag", ["--config", "-c"])
+def test_explicit_config_that_does_not_exist_is_a_usage_error(h: Harness, flag: str) -> None:
+    result = h.invoke_raw(flag, "does-not-exist.toml", "estimate")
+
+    assert_exit(result, 2)
+    assert "does-not-exist.toml" in flat(result.output)
+
+
+def test_explicit_config_that_is_a_directory_is_a_usage_error(
+    h: Harness, tmp_path: Path
+) -> None:
+    result = h.invoke_raw("--config", str(tmp_path), "estimate")
+
+    assert_exit(result, 2)
+
+
+def test_malformed_config_names_the_file_and_the_problem(h: Harness) -> None:
+    Path("bad.toml").write_text("[storage\ndata_dir = 'x'\n", encoding="utf-8")
+
+    result = h.invoke_raw("--config", "bad.toml", "estimate")
+
+    assert_exit(result, 2)
+    output = flat(result.output)
+    assert "error: bad.toml:" in output
+    assert "line 1" in output
+
+
+def test_malformed_config_error_is_not_folded_mid_path(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli_mod.console, "_width", 30)
+    name = "a-rather-long-config-file-name.toml"
+    Path(name).write_text("[storage\n", encoding="utf-8")
+
+    result = h.invoke_raw("--config", name, "estimate")
+
+    assert_exit(result, 2)
+    assert f"error: {name}: " in result.output
+
+
+def test_malformed_config_is_reported_even_for_help(h: Harness) -> None:
+    Path("bad.toml").write_text("[storage\n", encoding="utf-8")
+
+    result = h.invoke_raw("--config", "bad.toml", "run", "--help")
+
+    assert_exit(result, 2)
+    assert "error: bad.toml:" in flat(result.output)
+
+
+def test_malformed_implicit_config_names_that_file(h: Harness) -> None:
+    Path("co-scientist.toml").write_text("not = [valid\n", encoding="utf-8")
+
+    result = h.invoke("estimate")
+
+    assert_exit(result, 2)
+    output = flat(result.output)
+    assert "error:" in output
+    assert "co-scientist.toml:" in output
+
+
+def test_load_config_names_the_malformed_file(h: Harness) -> None:
+    # `h` points HOME and the cwd at empty dirs, so no real config layer is read first.
+    bad = Path("bad.toml")
+    bad.write_text("[storage\n", encoding="utf-8")
+
+    with pytest.raises(ConfigError, match=r"bad\.toml: "):
+        load_config(bad)
+
+
+# --------------------------------------------------------------------------- #
+# Commands that touch the database apply pending migrations first.
+
+
+@pytest.mark.parametrize(
+    ("argv", "code", "message"),
+    [
+        pytest.param(["list"], 0, "No sessions yet", id="list"),
+        pytest.param(["status", "ses_x"], 1, "No session ses_x", id="status"),
+        pytest.param(["report", "ses_x"], 1, "No final overview yet for ses_x", id="report"),
+        pytest.param(["pause", "ses_x"], 1, "No session ses_x", id="pause"),
+        pytest.param(["abort", "ses_x"], 1, "No session ses_x", id="abort"),
+        pytest.param(["feedback", "ses_x", "text"], 1, "No session ses_x", id="feedback"),
+    ],
+)
+def test_db_commands_work_on_a_pristine_data_dir(
+    h: Harness, argv: list[str], code: int, message: str
+) -> None:
+    assert not h.cfg.data_dir.exists()
+
+    result = h.invoke(*argv)
+
+    assert_exit(result, code)
+    assert message in result.output
+    assert "sessions" in h.query(db_mod.table_names)
+
+
+@pytest.mark.parametrize("argv", [["list", "--help"], ["run", "--help"], ["version"], ["estimate"]])
+def test_commands_that_do_not_touch_the_db_leave_the_data_dir_alone(
+    h: Harness, argv: list[str]
+) -> None:
+    result = h.invoke(*argv)
+
+    assert_exit(result, 0)
+    assert not h.cfg.data_dir.exists()
+
+
+class FakeSupervisor:
+    """Touches the database the way the real Supervisor does first, and never calls a model."""
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+
+    async def run_session(self, goal: str, *, resume_session_id: str | None = None, **kwargs):
+        conn = await db_mod.connect(self.cfg)
+        try:
+            if resume_session_id is None:
+                await sess_repo.insert(conn, make_session("ses_fake", goal=goal))
+                return "ses_fake"
+            await sess_repo.fetch(conn, resume_session_id)
+            return resume_session_id
+        finally:
+            await conn.close()
+
+
+@pytest.mark.parametrize("argv", [["run", "a goal"], ["resume", "ses_x"]])
+def test_run_and_resume_apply_migrations_before_the_supervisor_starts(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", FakeSupervisor)
+
+    result = h.invoke(*argv)
+
+    assert_exit(result, 0)
+    assert "Done." in result.output
+
+
+def test_bench_applies_pending_migrations_before_running(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An upgrade that adds migrations must not need a manual `init` before `bench`."""
+    h.init_db()
+
+    async def downgrade(conn) -> None:
+        await conn.executescript(
+            "DROP TABLE bench_matches; DROP TABLE bench_candidates; DROP TABLE bench_runs;"
+            "DELETE FROM schema_migrations WHERE version >= 3;"
+        )
+
+    h.query(downgrade)
+
+    async def fake_run_bench(cfg, *, candidates, **kwargs) -> BenchOutcome:
+        conn = await db_mod.connect(cfg)
+        try:
+            # Columns added by migrations 0004 and 0005 respectively.
+            await conn.execute("SELECT goldset_label FROM bench_runs")
+            await conn.execute("SELECT mode FROM bench_candidates")
+        finally:
+            await conn.close()
+        return bench_outcome(candidates)
+
+    monkeypatch.setattr("co_scientist.bench.run_bench", fake_run_bench)
+
+    result = h.invoke("bench", "a goal", "-c", "a=openrouter:m1", "-c", "b=openrouter:m2")
+
+    assert_exit(result, 0)
+
+
+def test_web_app_creates_the_database_on_startup(h: Harness) -> None:
+    assert not h.cfg.data_dir.exists()
+
+    with TestClient(create_app(h.cfg)) as client:
+        assert client.get("/").status_code == 200
+        assert client.get("/api/sessions/ses_nope").status_code == 404
+
+
+# --------------------------------------------------------------------------- #
+# Bad option values are rejected at parse time, before any work starts.
+
+
+@pytest.mark.parametrize("target", ["nope.txt", "."], ids=["missing", "directory"])
+def test_run_rejects_an_unusable_preferences_file_before_the_estimate(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+
+    result = h.invoke("run", "a goal", "--preferences-file", target)
+
+    assert_exit(result, 2)
+    assert "Pre-flight estimate" not in result.output
+
+
+def test_run_passes_the_preferences_file_text_to_the_supervisor(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict = {}
+
+    class RecordingSupervisor(FakeSupervisor):
+        async def run_session(self, goal: str, **kwargs):
+            seen.update(kwargs)
+            return await super().run_session(goal, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", RecordingSupervisor)
+    Path("prefs.txt").write_text("prefer oral drugs\n", encoding="utf-8")
+
+    result = h.invoke("run", "a goal", "--preferences-file", "prefs.txt")
+
+    assert_exit(result, 0)
+    assert seen["preferences_text"] == "prefer oral drugs\n"
+
+
+def test_report_rejects_an_unknown_format(h: Harness) -> None:
+    sid = h.add_session(overview="# Overview\n")
+
+    result = h.invoke("report", sid, "--format", "xml")
+
+    assert_exit(result, 2)
+    output = flat(result.output)
+    assert "xml" in output
+    assert "md" in output
+    assert "json" in output
+    assert "# Overview" not in result.output
+
+
+def test_report_json_format_carries_the_overview_verbatim(h: Harness) -> None:
+    overview = "# Overview\n\nsupported by [hyp_0123456789abcdef], array[/path]\n"
+    sid = h.add_session(overview=overview)
+
+    result = h.invoke("report", sid, "--format", "json")
+
+    assert_exit(result, 0)
+    payload = json.loads(result.output)
+    assert payload["session_id"] == sid
+    assert payload["content"] == overview
+
+
+# --------------------------------------------------------------------------- #
+# Help text and table headers say what is true.
+
+
+def _bench_option_help(name: str) -> str:
+    bench = get_command(cli_mod.app).commands["bench"]
+    return next(p.help for p in bench.params if p.name == name)
+
+
+def test_bench_preset_help_names_every_registered_preset() -> None:
+    """The help text hard-codes the names (importing the registry would load the whole
+    agent stack on every CLI start), so this fails when the two drift apart."""
+    help_text = _bench_option_help("preset")
+
+    for name in PRESETS:
+        assert re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", help_text), name
+
+
+def test_bench_candidate_help_keeps_the_mode_suffix(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Typer renders help on its own console; keep it wide so no word is folded.
+    monkeypatch.setattr("typer.rich_utils.MAX_WIDTH", 200)
+
+    result = h.invoke("bench", "--help")
+
+    assert_exit(result, 0)
+    assert "label=backend:model[@mode]" in flat(result.output)
+
+
+def test_bench_candidate_error_keeps_the_mode_suffix(h: Harness) -> None:
+    result = h.invoke("bench", "a goal", "-c", "nonsense")
+
+    assert_exit(result, 2)
+    assert "label=backend:model[@mode], got 'nonsense'" in flat(result.output)
+
+
+def test_tools_help_only_claims_what_exists(h: Harness) -> None:
+    result = h.invoke("tools", "--help")
+
+    assert_exit(result, 0)
+    output = flat(result.output)
+    assert "invocation" not in output
+    assert "list" in output
+
+
+def test_bench_table_labels_latency_as_the_mean(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fake_run_bench(cfg, *, candidates, **kwargs) -> BenchOutcome:
+        return bench_outcome(candidates, mean_latency_ms=1234)
+
+    monkeypatch.setattr("co_scientist.bench.run_bench", fake_run_bench)
+
+    result = h.invoke("bench", "a goal", "-c", "a=openrouter:m1", "-c", "b=openrouter:m2")
+
+    assert_exit(result, 0)
+    assert "mean_ms" in result.output
+    assert "p50" not in result.output
+    assert "1234" in result.output

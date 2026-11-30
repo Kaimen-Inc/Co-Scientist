@@ -46,7 +46,15 @@ TEMPLATES = Jinja2Templates(directory=HERE / "templates")
 
 def create_app(cfg: Config | None = None) -> FastAPI:
     cfg = cfg or load_config()
-    app = FastAPI(title="AI Co-Scientist")
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        # Every handler opens the database directly, so create or upgrade it
+        # before serving, however the app was launched.
+        await db_mod.init_db(cfg)
+        yield
+
+    app = FastAPI(title="AI Co-Scientist", lifespan=lifespan)
     app.state.cfg = cfg
     app.state.background_runs: dict[str, asyncio.Task] = {}
 
@@ -232,7 +240,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     async def api_pause(session_id: str) -> JSONResponse:
         conn = await db_mod.connect(cfg)
         try:
-            await sess_repo.set_status(conn, session_id, "paused")
+            if not await sess_repo.set_status(conn, session_id, "paused"):
+                raise HTTPException(status_code=404, detail="session not found")
             await GLOBAL_BUS.publish(session_id, "session_paused", {})
             return JSONResponse({"ok": True})
         finally:
@@ -242,7 +251,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     async def api_resume(session_id: str) -> JSONResponse:
         conn = await db_mod.connect(cfg)
         try:
-            await sess_repo.set_status(conn, session_id, "running")
+            if not await sess_repo.set_status(conn, session_id, "running"):
+                raise HTTPException(status_code=404, detail="session not found")
             await GLOBAL_BUS.publish(session_id, "session_resumed", {})
             return JSONResponse({"ok": True})
         finally:
@@ -252,7 +262,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     async def api_abort(session_id: str) -> JSONResponse:
         conn = await db_mod.connect(cfg)
         try:
-            await sess_repo.set_status(conn, session_id, "aborted")
+            if not await sess_repo.set_status(conn, session_id, "aborted"):
+                raise HTTPException(status_code=404, detail="session not found")
             await GLOBAL_BUS.publish(session_id, "session_aborted", {})
             return JSONResponse({"ok": True})
         finally:

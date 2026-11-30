@@ -13,11 +13,13 @@ import os
 from datetime import UTC, datetime
 from pathlib import Path
 
+import click
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
-from .config import load_config
+from .config import ConfigError, load_config
 from .logging import get_logger, setup_logging
 from .storage import db as db_mod
 
@@ -28,16 +30,28 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
-tools_app = typer.Typer(help="Tool registry inspection and debug invocation.", no_args_is_help=True)
+tools_app = typer.Typer(
+    help="List the registered tools and which agents can call them.", no_args_is_help=True
+)
 app.add_typer(tools_app, name="tools")
 
-console = Console()
+# Everything printed through `console` is Rich markup. Text that did not come from
+# this file (goals, tool descriptions, subprocess output, user input) goes through
+# `escape()` first, or `[gene]` is read as a style tag and silently dropped, and
+# `array[/x]` raises MarkupError. Emoji codes are off for the same reason: a goal
+# such as "dilute 1:100:1000" must not turn into an emoji.
+console = Console(emoji=False)
 log = get_logger("cli")
 
 
 def _common_setup(config_file: Path | None = None, verbose: bool = False) -> tuple:
     setup_logging("DEBUG" if verbose else "INFO")
-    cfg = load_config(config_file)
+    try:
+        cfg = load_config(config_file)
+    except ConfigError as e:
+        # soft_wrap: a long path must not be folded mid-name by Rich.
+        console.print(f"[red]error:[/red] {escape(str(e))}", soft_wrap=True)
+        raise typer.Exit(2) from e
     return cfg, log
 
 
@@ -45,7 +59,8 @@ def _common_setup(config_file: Path | None = None, verbose: bool = False) -> tup
 def _main(
     ctx: typer.Context,
     config_file: Path | None = typer.Option(
-        None, "--config", "-c", help="Path to an extra TOML config to overlay."
+        None, "--config", "-c", exists=True, dir_okay=False,
+        help="Path to an extra TOML config to overlay.",
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose (DEBUG) logging."),
 ) -> None:
@@ -61,16 +76,32 @@ def _require_backend(cfg) -> None:
     # runs before every session, and the alternative is finding out at the first
     # model call — a 404 once the session is already going.
     for problem in check_models(cfg):
-        console.print(f"[yellow]warning:[/yellow] {problem}")
+        console.print(f"[yellow]warning:[/yellow] {escape(problem)}")
 
     status = check_backend(cfg)
     if status.ok:
         return
     console.print(
-        f"[red]Backend {status.backend} is not ready:[/red] {status.detail}"
+        f"[red]Backend {status.backend} is not ready:[/red] {escape(status.detail)}"
     )
     console.print("[dim]Run `co-scientist doctor` for details.[/dim]")
     raise typer.Exit(1)
+
+
+def _ensure_db(cfg) -> None:
+    """Create the database and apply pending migrations before a command uses it.
+
+    `db_mod.connect` alone leaves an empty database file on a fresh data dir, and a
+    release that adds a migration would break every command until `init` is rerun:
+    the first query dies with "no such table". `init_db` is idempotent.
+    """
+    asyncio.run(db_mod.init_db(cfg))
+
+
+def _no_such_session(session_id: str) -> typer.Exit:
+    """Report an unknown session id; the caller raises the returned exit."""
+    console.print(f"[red]No session {escape(session_id)}[/red]")
+    return typer.Exit(1)
 
 
 def _embeddings_row(cfg) -> str:
@@ -103,9 +134,12 @@ def doctor(ctx: typer.Context) -> None:
     if is_cli:
         # Only meaningful for a backend that shells out to something.
         tbl.add_row(
-            "binary", status.binary_path or f"[red]{status.binary} not found[/red]"
+            "binary",
+            escape(status.binary_path)
+            if status.binary_path
+            else f"[red]{escape(status.binary)} not found[/red]",
         )
-        tbl.add_row("version", status.version or "[red]—[/red]")
+        tbl.add_row("version", escape(status.version) if status.version else "[red]—[/red]")
     if is_cli:
         tbl.add_row(
             "subscription",
@@ -116,7 +150,7 @@ def doctor(ctx: typer.Context) -> None:
             "credentials",
             "[green]ok[/green]" if status.authenticated else "[red]missing[/red]",
         )
-    tbl.add_row("detail", status.detail)
+    tbl.add_row("detail", escape(status.detail))
 
     # The MCP server exists to give a CLI backend forced tool use and URL
     # provenance. An API provider gets both from the API itself and never
@@ -125,7 +159,8 @@ def doctor(ctx: typer.Context) -> None:
     if is_cli:
         ok_mcp, mcp_detail = _check_mcp()
         tbl.add_row(
-            "MCP server", "[green]ok[/green]" if ok_mcp else f"[red]{mcp_detail}[/red]"
+            "MCP server",
+            "[green]ok[/green]" if ok_mcp else f"[red]{escape(mcp_detail)}[/red]",
         )
         if ok_mcp:
             tbl.add_row("MCP tools", mcp_detail)
@@ -140,7 +175,7 @@ def doctor(ctx: typer.Context) -> None:
     console.print(tbl)
 
     for problem in model_problems:
-        console.print(f"[yellow]warning:[/yellow] {problem}")
+        console.print(f"[yellow]warning:[/yellow] {escape(problem)}")
 
     if not (status.ok and ok_mcp):
         raise typer.Exit(1)
@@ -220,7 +255,7 @@ def init(ctx: typer.Context) -> None:
         f"{status.backend} ({status.binary})" if is_cli else status.backend,
     )
     if is_cli:
-        tbl.add_row("CLI", status.version or "[red]not found[/red]")
+        tbl.add_row("CLI", escape(status.version) if status.version else "[red]not found[/red]")
     tbl.add_row(
         "subscription" if is_cli else "credentials",
         ("yes" if is_cli else "ok") if status.authenticated
@@ -231,7 +266,7 @@ def init(ctx: typer.Context) -> None:
     console.print(tbl)
 
     if not status.ok:
-        console.print(f"[yellow]{status.detail}[/yellow]")
+        console.print(f"[yellow]{escape(status.detail)}[/yellow]")
         console.print("[dim]Run `co-scientist doctor` for the full check.[/dim]")
 
 
@@ -239,6 +274,7 @@ def init(ctx: typer.Context) -> None:
 def list_sessions(ctx: typer.Context) -> None:
     """List all sessions in the local database."""
     cfg, _ = ctx.obj
+    _ensure_db(cfg)
 
     async def _run() -> list[dict]:
         conn = await db_mod.connect(cfg)
@@ -273,7 +309,7 @@ def list_sessions(ctx: typer.Context) -> None:
         tbl.add_row(
             r["id"],
             r["status"],
-            (r["research_goal"] or "")[:80],
+            escape((r["research_goal"] or "")[:80]),
             str(r["n_hyps"]),
             f"{r['top_elo']:.0f}" if r["top_elo"] is not None else "—",
             f"${r['budget_used_usd']:.2f} / ${r['budget_usd']:.2f}",
@@ -286,6 +322,7 @@ def list_sessions(ctx: typer.Context) -> None:
 def status(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
     """Show detailed status for one session."""
     cfg, _ = ctx.obj
+    _ensure_db(cfg)
 
     async def _run() -> dict:
         conn = await db_mod.connect(cfg)
@@ -316,8 +353,7 @@ def status(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
 
     out = asyncio.run(_run())
     if not out:
-        console.print(f"[red]No session {session_id}[/red]")
-        raise typer.Exit(1)
+        raise _no_such_session(session_id)
     console.print_json(data=out)
 
 
@@ -326,7 +362,8 @@ def run(
     ctx: typer.Context,
     goal: str = typer.Argument(..., help="Research goal in natural language."),
     preferences_file: Path | None = typer.Option(
-        None, "--preferences-file", help="Path to a text file with extra preferences."
+        None, "--preferences-file", exists=True, dir_okay=False,
+        help="Path to a text file with extra preferences.",
     ),
     n_initial: int = typer.Option(
         3, "--n", help="Number of initial Generation calls (parallel)."
@@ -364,6 +401,7 @@ def run(
         console.print(f"[yellow]{est.warning}[/yellow]")
 
     prefs = preferences_file.read_text(encoding="utf-8") if preferences_file else None
+    _ensure_db(cfg)
     from .agents.supervisor import Supervisor
 
     sup = Supervisor(cfg)
@@ -383,6 +421,7 @@ def resume(
     """Resume a paused or interrupted session."""
     cfg, _ = ctx.obj
     _require_backend(cfg)
+    _ensure_db(cfg)
     from .agents.supervisor import Supervisor
 
     sup = Supervisor(cfg)
@@ -394,17 +433,19 @@ def resume(
 def pause(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
     """Pause a running session. Workers drain; the loop sleeps until resume."""
     cfg, _ = ctx.obj
+    _ensure_db(cfg)
 
-    async def _do() -> None:
+    async def _do() -> bool:
         conn = await db_mod.connect(cfg)
         try:
             from .storage.repos import sessions as sess_repo
 
-            await sess_repo.set_status(conn, session_id, "paused")
+            return await sess_repo.set_status(conn, session_id, "paused")
         finally:
             await conn.close()
 
-    asyncio.run(_do())
+    if not asyncio.run(_do()):
+        raise _no_such_session(session_id)
     console.print(f"[yellow]Paused[/yellow] session={session_id}")
 
 
@@ -413,17 +454,19 @@ def abort(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
     """Abort a running session: running tasks are cancelled and the session keeps
     the `aborted` status. `resume` picks it up again."""
     cfg, _ = ctx.obj
+    _ensure_db(cfg)
 
-    async def _do() -> None:
+    async def _do() -> bool:
         conn = await db_mod.connect(cfg)
         try:
             from .storage.repos import sessions as sess_repo
 
-            await sess_repo.set_status(conn, session_id, "aborted")
+            return await sess_repo.set_status(conn, session_id, "aborted")
         finally:
             await conn.close()
 
-    asyncio.run(_do())
+    if not asyncio.run(_do()):
+        raise _no_such_session(session_id)
     console.print(f"[red]Aborted[/red] session={session_id}")
 
 
@@ -442,14 +485,20 @@ def feedback(
 ) -> None:
     """Inject researcher feedback into a running (or future) session."""
     cfg, _ = ctx.obj
+    _ensure_db(cfg)
     from . import ids as _ids
     from .models import SystemFeedback
     from .storage.repos import feedback as fb_repo
     from .storage.repos import hypotheses as hyp_repo
+    from .storage.repos import sessions as sess_repo
 
-    async def _do() -> None:
+    async def _do() -> bool:
         conn = await db_mod.connect(cfg)
         try:
+            # The feedback row has a foreign key on the session, so an unknown id
+            # would otherwise surface as a raw IntegrityError.
+            if await sess_repo.fetch(conn, session_id) is None:
+                return False
             fb = SystemFeedback(
                 id=_ids.feedback_id(), session_id=session_id,
                 created_at=datetime.now(UTC),
@@ -462,10 +511,12 @@ def feedback(
                 await hyp_repo.set_state(conn, target, "pinned")
             elif kind == "rejection" and target:
                 await hyp_repo.set_state(conn, target, "rejected")
+            return True
         finally:
             await conn.close()
 
-    asyncio.run(_do())
+    if not asyncio.run(_do()):
+        raise _no_such_session(session_id)
     console.print(f"[green]Feedback recorded[/green] for session={session_id}")
 
 
@@ -473,10 +524,14 @@ def feedback(
 def report(
     ctx: typer.Context,
     session_id: str = typer.Argument(...),
-    format: str = typer.Option("md", "--format", "-f", help="md or json"),
+    format: str = typer.Option(
+        "md", "--format", "-f", click_type=click.Choice(["md", "json"]),
+        help="Output format.",
+    ),
 ) -> None:
     """Print the final research overview for a session (when available)."""
     cfg, _ = ctx.obj
+    _ensure_db(cfg)
 
     async def _path() -> Path | None:
         conn = await db_mod.connect(cfg)
@@ -493,13 +548,16 @@ def report(
 
     p = asyncio.run(_path())
     if p is None:
-        console.print(f"[red]No final overview yet for {session_id}[/red]")
+        console.print(f"[red]No final overview yet for {escape(session_id)}[/red]")
         raise typer.Exit(1)
     text = p.read_text(encoding="utf-8")
     if format == "json":
         console.print_json(data={"session_id": session_id, "path": str(p), "content": text})
     else:
-        console.print(text)
+        # The overview is model-written markdown, so it goes out untouched. Even
+        # with markup off, `console.print` would still re-wrap lines at 80 columns
+        # when piped (folding URLs and citations) and expand tabs.
+        typer.echo(text)
 
 
 @app.command()
@@ -554,18 +612,22 @@ def bench_cmd(
     ),
     preset: str | None = typer.Option(
         None, "--preset",
+        # Names are spelled out because importing the preset registry here would
+        # load the whole agent stack on every CLI start. A unit test checks this
+        # list against PRESETS.
         help=(
-            "Use a built-in candidate list. Available: "
-            "'paper' (Co-Scientist paper baselines + Haiku), "
-            "'paper-aml' (same candidates + AML drug-repurposing goal + "
-            "5-drug recall scoring against the paper's answer key). "
+            "Use a built-in candidate list: paper, paper-aml, paper-aml-vs-raw, "
+            "frontier-aml-vs-raw (OpenRouter models), claude-aml, claude-aml-vs-raw, "
+            "cross-backend-aml (subscription CLIs). The README says what each does. "
             "Mutually exclusive with --candidate."
         ),
     ),
     candidate: list[str] = typer.Option(
         None, "--candidate", "-c",
+        # The backslash before [@mode] stops Rich from reading it as a style tag
+        # and dropping it from the help.
         help=(
-            "Repeat: label=backend:model[@mode]. Mode is `pipeline` "
+            "Repeat: label=backend:model\\[@mode]. Mode is `pipeline` "
             "(default) or `direct` (single raw LM call, no tools). e.g. "
             "'opus=claude_cli:opus', "
             "'opus-raw=claude_cli:opus@direct'."
@@ -630,8 +692,10 @@ def bench_cmd(
             goldset = p.goldset
         console.print(f"[dim]Using preset '{p.name}': {p.description}[/dim]")
         for c in candidates:
-            mode_suffix = f" [{c.mode}]" if c.mode != "pipeline" else ""
-            console.print(f"[dim]  • {c.label}{mode_suffix}: {c.provider}:{c.model}[/dim]")
+            mode_suffix = escape(f" [{c.mode}]") if c.mode != "pipeline" else ""
+            console.print(
+                f"[dim]  • {escape(c.label)}{mode_suffix}: {c.provider}:{escape(c.model)}[/dim]"
+            )
     else:
         if not candidate:
             console.print(
@@ -642,7 +706,8 @@ def bench_cmd(
         for entry in candidate:
             if "=" not in entry or ":" not in entry.split("=", 1)[1]:
                 console.print(
-                    f"[red]--candidate must look like label=backend:model[@mode], got {entry!r}[/red]"
+                    "[red]--candidate must look like label=backend:model\\[@mode], "
+                    f"got {escape(repr(entry))}[/red]"
                 )
                 raise typer.Exit(2)
             label, rest = entry.split("=", 1)
@@ -653,7 +718,7 @@ def bench_cmd(
                 mode = mode.strip().lower()
                 if mode not in ("pipeline", "direct"):
                     console.print(
-                        f"[red]unknown mode {mode!r} in {entry!r}; "
+                        f"[red]unknown mode {escape(repr(mode))} in {escape(repr(entry))}; "
                         f"use `pipeline` or `direct`[/red]"
                     )
                     raise typer.Exit(2)
@@ -674,7 +739,7 @@ def bench_cmd(
         else:
             names = ", ".join(sorted(GOLDSETS))
             console.print(
-                f"[red]unknown gold set {goldset_label!r}. "
+                f"[red]unknown gold set {escape(repr(goldset_label))}. "
                 f"Available: {names}, or 'none'.[/red]"
             )
             raise typer.Exit(2)
@@ -692,10 +757,11 @@ def bench_cmd(
     if judge is None:
         judge = "claude_cli:sonnet"
     if ":" not in judge:
-        console.print(f"[red]--judge must look like backend:model, got {judge!r}[/red]")
+        console.print(f"[red]--judge must look like backend:model, got {escape(repr(judge))}[/red]")
         raise typer.Exit(2)
     judge_provider, judge_model = judge.split(":", 1)
 
+    _ensure_db(cfg)
     outcome = asyncio.run(
         run_bench(
             cfg, goal=goal, candidates=candidates,
@@ -723,12 +789,12 @@ def bench_cmd(
     if has_gold:
         tbl.add_column("gold hits", justify="right")
     tbl.add_column("$ spent", justify="right")
-    tbl.add_column("p50_ms", justify="right")
+    tbl.add_column("mean_ms", justify="right")
     for i, row in enumerate(outcome.candidates, 1):
         row_cells = [
-            str(i), row["label"],
+            str(i), escape(row["label"]),
             row.get("mode") or "pipeline",
-            row["model"],
+            escape(row["model"]),
             str(row["n_hypotheses"]),
             f"{row['wins']}-{row['losses']}",
             f"{row['mean_elo']:.0f}" if row["mean_elo"] is not None else "—",
@@ -751,7 +817,7 @@ def bench_cmd(
             hits = row.get("gold_hit_names") or []
             if hits:
                 console.print(
-                    f"[dim]  {row['label']} surfaced: {', '.join(hits)}[/dim]"
+                    f"[dim]  {escape(row['label'])} surfaced: {', '.join(hits)}[/dim]"
                 )
 
 
@@ -766,7 +832,7 @@ def tools_list(ctx: typer.Context) -> None:
     tbl.add_column("name", style="bold")
     tbl.add_column("description", overflow="fold")
     for item in reg.summary():
-        tbl.add_row(item["name"], item["description"])
+        tbl.add_row(escape(item["name"]), escape(item["description"]))
     console.print(tbl)
 
     # Show per-agent allowlist resolution counts
