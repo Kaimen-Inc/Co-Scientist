@@ -202,7 +202,9 @@ class OpenAIClient:
             or os.environ.get("OPENAI_BASE_URL")
             or preset_base_url
         )
-        kwargs: dict[str, Any] = {"api_key": api_key}
+        # `max_retries=0`: `with_retry` owns retrying. The SDK's own two retries
+        # would stack beneath it and make `[retry]` a lie.
+        kwargs: dict[str, Any] = {"api_key": api_key, "max_retries": 0}
         if base_url:
             kwargs["base_url"] = base_url
         if default_headers:

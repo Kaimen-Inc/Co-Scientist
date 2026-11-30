@@ -75,7 +75,9 @@ class AnthropicClient:
         api_key = cfg.secrets.ANTHROPIC_API_KEY or os.environ.get("ANTHROPIC_API_KEY") or ""
         if not api_key:
             raise RuntimeError("ANTHROPIC_API_KEY not set")
-        self._client = AsyncAnthropic(api_key=api_key)
+        # `max_retries=0`: `with_retry` owns retrying. The SDK's own two retries
+        # would stack beneath it and make `[retry]` a lie.
+        self._client = AsyncAnthropic(api_key=api_key, max_retries=0)
 
     # ----------------------------- main call ----------------------------- #
 
