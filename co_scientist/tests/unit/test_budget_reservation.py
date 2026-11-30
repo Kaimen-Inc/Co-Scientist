@@ -9,6 +9,7 @@ malformed responses could exhaust a budget that was barely spent.
 from __future__ import annotations
 
 import json
+import sys
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
@@ -174,6 +175,7 @@ async def test_anthropic_client_releases_when_the_usage_cannot_be_priced(
 async def test_cli_provider_releases_when_the_outcome_cannot_be_priced(
     tmp_cfg, monkeypatch
 ) -> None:
+    tmp_cfg.llm.claude_cli.binary = sys.executable      # any resolvable path will do
     budget = _budget(tmp_cfg)
     provider = ClaudeCliProvider(tmp_cfg, db=None, budget=budget)
 

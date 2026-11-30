@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -37,3 +39,16 @@ def test_the_developers_local_config_files_do_not_leak_into_tests() -> None:
 
     assert cfg.run.budget_usd == 25.0
     assert cfg.run.concurrency == 4
+
+
+def test_the_agent_clis_are_not_found_even_where_they_are_installed() -> None:
+    """A CI runner has neither `claude` nor `codex`; a laptop usually has both.
+    A test that needs one supplies a fake by absolute path, so it cannot pass
+    here and fail there."""
+    assert shutil.which("claude") is None
+    assert shutil.which("codex") is None
+
+
+def test_a_fake_cli_given_by_absolute_path_still_resolves() -> None:
+    """The guard hides two names, not the way a test supplies its own."""
+    assert shutil.which(sys.executable) == sys.executable

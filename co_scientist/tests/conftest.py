@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -13,6 +15,11 @@ from co_scientist.storage import db as db_mod
 # Environment variables that change which key or endpoint the code picks, beyond
 # the secrets themselves.
 _ENDPOINT_ENV_VARS = ("OPENAI_BASE_URL",)
+
+# The agent CLIs the subscription backends drive. Only some machines have them
+# installed, so a test supplies its own fake (by absolute path) instead of finding
+# the real one.
+_AGENT_CLIS = ("claude", "codex")
 
 # The provider keys the `keyless` fixture clears.
 _LLM_KEY_ENV_VARS = (
@@ -34,6 +41,8 @@ def _hermetic_environment(
     instead run with the real one. Tests that need a key set it explicitly.
     The names come from `Secrets` so a newly added secret is covered without
     touching this file.
+    The real `claude` and `codex` are hidden for the same reason: a test that
+    resolves one passes on a machine that has it and fails on CI, which does not.
     """
     for name in (*Secrets.model_fields, *_ENDPOINT_ENV_VARS):
         monkeypatch.delenv(name, raising=False)
@@ -43,6 +52,13 @@ def _hermetic_environment(
     # any test that loads the config would see that developer's models and budget.
     monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
     monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
+
+    real_which = shutil.which
+
+    def which(cmd: str, *args: Any, **kwargs: Any) -> str | None:
+        return None if cmd in _AGENT_CLIS else real_which(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "which", which)
 
 
 @pytest_asyncio.fixture
