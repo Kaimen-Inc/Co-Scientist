@@ -123,6 +123,114 @@ def test_bench_checks_each_backend_once_and_skips_an_unused_judge(
     assert run_bench.await_count == 2
 
 
+# --------------------------------------------------------------------------- #
+# Preflight: input the bench cannot run with is refused with exit 2, before any
+# backend is probed or any money is spent.
+
+
+def test_bench_rejects_an_unknown_candidate_backend(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    """`check_backend` maps an unknown name to openrouter, so a typo used to run there."""
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+
+    result = cli(
+        "bench", "G", "-c", "a=openrouter:openai/gpt-5", "-c", "b=claude_clii:opus",
+        "--judge", "openrouter:openai/gpt-5",
+    )
+
+    assert result.exit_code == 2
+    assert "claude_clii" in result.output
+    assert "for candidate b" in result.output
+    assert "claude_cli" in result.output              # the known names are listed
+    run_bench.assert_not_called()
+
+
+def test_bench_rejects_an_unknown_judge_backend(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+
+    result = cli("bench", "G", *CANDIDATES, "--judge", "typo:x")
+
+    assert result.exit_code == 2
+    assert "typo" in result.output
+    assert "for the judge" in result.output
+    run_bench.assert_not_called()
+
+
+def test_bench_accepts_a_backend_name_in_any_case(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`get_provider` and `check_backend` are case-insensitive, so the bench is too."""
+    monkeypatch.setattr(
+        "co_scientist.llm.provider.check_backend", lambda cfg: _ready(cfg.llm.provider)
+    )
+
+    result = cli("bench", "G", "-c", "a=OpenRouter:x", "-c", "b=Groq:y", "--judge", "GROQ:j")
+
+    assert result.exit_code == 0
+    assert run_bench.await_args is not None
+    assert [c.provider for c in run_bench.await_args.kwargs["candidates"]] == ["openrouter", "groq"]
+    assert run_bench.await_args.kwargs["judge_provider"] == "groq"
+
+
+def test_not_ready_message_names_the_candidates_and_the_judge_that_need_the_backend(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+
+    result = cli("bench", "G", *CANDIDATES, "--judge", "groq:llama-3.3-70b")
+    assert result.exit_code == 1
+    assert "Backend groq is not ready (used by the judge)" in result.output
+
+    result = cli(
+        "bench", "G", "-c", "a=openrouter:x", "-c", "b=groq:y", "-c", "c=groq:z",
+        "--judge", "openrouter:j",
+    )
+    assert result.exit_code == 1
+    assert "Backend groq is not ready (used by candidate b, candidate c)" in result.output
+    run_bench.assert_not_called()
+
+
+def test_bench_unknown_preset_lists_the_available_ones(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    result = cli("bench", "G", "--preset", "totally-made-up")
+
+    assert result.exit_code == 2
+    assert isinstance(result.exception, SystemExit)     # not a KeyError traceback
+    assert "totally-made-up" in result.output
+    assert "claude-aml" in result.output
+    run_bench.assert_not_called()
+
+
+def test_bench_with_one_candidate_and_matches_is_refused_before_any_probe(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    """run_bench raised ValueError for this, after the backend probe, as a traceback."""
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+
+    result = cli("bench", "G", "-c", "a=openrouter:x", "--judge", "openrouter:j")
+
+    assert result.exit_code == 2
+    assert isinstance(result.exception, SystemExit)
+    assert "at least two candidates" in result.output
+    assert "--matches 0" in result.output
+    run_bench.assert_not_called()
+
+
+def test_bench_with_one_candidate_and_no_matches_is_fine(
+    cli: Invoke, keyless: Config, run_bench: AsyncMock
+) -> None:
+    keyless.secrets.OPENROUTER_API_KEY = "sk-or-fake"
+
+    result = cli("bench", "G", "-c", "a=openrouter:x", "--matches", "0")
+
+    assert result.exit_code == 0
+    run_bench.assert_awaited_once()
+
+
 def _failed(label: str, error: str) -> dict[str, Any]:
     return _row(
         label, n_hypotheses=0, wins=0, losses=0, mean_elo=None, cost_usd=0.0,

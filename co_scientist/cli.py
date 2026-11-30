@@ -91,15 +91,20 @@ def _require_backend(cfg) -> None:
     _require_ready(cfg)
 
 
-def _require_ready(cfg) -> None:
-    """Exit 1 with the reason unless the backend `cfg` selects can be used."""
+def _require_ready(cfg, *, used_by: str | None = None) -> None:
+    """Exit 1 with the reason unless the backend `cfg` selects can be used.
+
+    `used_by` says who asked for the backend when it is not the base config's
+    (a bench candidate or judge), so the message points at the right argument.
+    """
     from .llm.provider import check_backend
 
     status = check_backend(cfg)
     if status.ok:
         return
+    who = f" (used by {escape(used_by)})" if used_by else ""
     console.print(
-        f"[red]Backend {status.backend} is not ready:[/red] {escape(status.detail)}"
+        f"[red]Backend {status.backend} is not ready{who}:[/red] {escape(status.detail)}"
     )
     console.print("[dim]Run `co-scientist doctor` for details.[/dim]")
     raise typer.Exit(1)
@@ -113,6 +118,23 @@ def _ensure_db(cfg) -> None:
     the first query dies with "no such table". `init_db` is idempotent.
     """
     asyncio.run(db_mod.init_db(cfg))
+
+
+def _known_provider(provider: str, role: str) -> str:
+    """The canonical name of a backend typed on the bench command line.
+
+    `get_provider` and `check_backend` read an unknown name as openrouter, so a typo
+    would otherwise run, and be billed, on a backend nobody asked for. Both accept
+    any case, so this does too.
+    """
+    from .llm.provider import KNOWN_PROVIDERS
+
+    name = provider.strip().lower()
+    if name not in KNOWN_PROVIDERS:
+        console.print(f"[red]Unknown backend {escape(repr(provider))} for {escape(role)}.[/red]")
+        console.print(f"[dim]Known backends: {', '.join(sorted(KNOWN_PROVIDERS))}[/dim]")
+        raise typer.Exit(2)
+    return name
 
 
 def _no_such_session(session_id: str) -> typer.Exit:
@@ -732,7 +754,11 @@ def bench_cmd(
     candidates: list[BenchCandidate]
     goldset = None
     if preset:
-        p = get_preset(preset)
+        try:
+            p = get_preset(preset)
+        except KeyError as e:
+            console.print(f"[red]{escape(e.args[0])}[/red]")
+            raise typer.Exit(2) from e
         candidates = list(p.candidates)
         if judge is None:
             judge = p.suggested_judge
@@ -773,6 +799,7 @@ def bench_cmd(
                     )
                     raise typer.Exit(2)
             provider, model = rest.split(":", 1)
+            provider = _known_provider(provider, f"candidate {label}")
             candidates.append(BenchCandidate(
                 label=label, provider=provider, model=model, mode=mode,
             ))
@@ -810,17 +837,28 @@ def bench_cmd(
         console.print(f"[red]--judge must look like backend:model, got {escape(repr(judge))}[/red]")
         raise typer.Exit(2)
     judge_provider, judge_model = judge.split(":", 1)
+    judge_provider = _known_provider(judge_provider, "the judge")
+
+    # run_bench refuses this too, but as a traceback and after the probes below.
+    if len(candidates) < 2 and matches > 0:
+        console.print(
+            "[red]A tournament needs at least two candidates. "
+            "Add another --candidate, or pass --matches 0 to only generate.[/red]"
+        )
+        raise typer.Exit(2)
 
     # Every backend the bench touches must be usable, not just the one
     # `[llm] provider` names. Fail now, before a generation call is paid for.
     # The judge only counts when matches are played.
-    providers = {c.provider for c in candidates}
+    used_by: dict[str, list[str]] = {}
+    for c in candidates:
+        used_by.setdefault(c.provider, []).append(f"candidate {c.label}")
     if matches > 0:
-        providers.add(judge_provider)
-    for provider in sorted(providers):
+        used_by.setdefault(judge_provider, []).append("the judge")
+    for provider in sorted(used_by):
         probe = cfg.model_copy(deep=True)
         probe.llm.provider = provider
-        _require_ready(probe)
+        _require_ready(probe, used_by=", ".join(used_by[provider]))
 
     _ensure_db(cfg)
     outcome = asyncio.run(
