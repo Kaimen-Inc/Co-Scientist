@@ -13,6 +13,7 @@ from xml.etree import ElementTree as ET
 import httpx
 
 from ..base import ToolCtx, ToolResult
+from ._http import get_with_retry
 
 ARXIV_URL = "https://export.arxiv.org/api/query"
 _NS = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
@@ -54,7 +55,8 @@ class ArxivSearchTool:
 
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
-                r = await client.get(
+                r = await get_with_retry(
+                    client,
                     ARXIV_URL,
                     params={
                         "search_query": f"all:{query}",
@@ -63,7 +65,6 @@ class ArxivSearchTool:
                         "sortOrder": "descending",
                     },
                 )
-                r.raise_for_status()
                 records = await asyncio.to_thread(_parse_atom, r.text)
         except httpx.HTTPError as e:
             return ToolResult(is_error=True, error_message=f"arxiv failed: {e}")
