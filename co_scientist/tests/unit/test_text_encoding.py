@@ -4,12 +4,15 @@
 Windows. The database schema holds an em dash, a packaged eval fixture holds an em dash and an
 arrow, and a skill's front matter can hold anything, so `init` stopped on the schema, a fixture
 could come out as mojibake, and a skill's description lost its non-ASCII characters
-(`errors="ignore"`).
+(`errors="ignore"`), and `doctor` took the status text of a CLI it could not decode for a CLI
+that would not run.
 The default encoding is fixed when the interpreter starts, so the code runs in a child process.
+A scan of the source keeps a new read from coming back.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import subprocess
@@ -19,11 +22,13 @@ from pathlib import Path
 import pytest
 
 import co_scientist
+from co_scientist.config import ConfigError, load_config
 from co_scientist.tools.science_skills import parse_skill_md
 
 CHILD = r"""
 import asyncio
 import locale
+import subprocess
 import sys
 from pathlib import Path
 
@@ -32,6 +37,7 @@ if locale.getpreferredencoding(False).lower().replace("-", "") == "utf8":
 
 from co_scientist.config import Config
 from co_scientist.evals import runner
+from co_scientist.llm.provider import _probe
 from co_scientist.storage import db
 from co_scientist.tools.science_skills import parse_skill_md
 
@@ -48,6 +54,11 @@ assert read["note"] == "\u03b1-synuclein", read
 
 meta = parse_skill_md(skill)
 assert meta is not None and "\u03b1-synuclein" in meta.description, meta
+
+# a CLI's status text: a program that prints an em dash as the UTF-8 bytes a real one writes
+em_dash = "import sys; sys.stdout.buffer.write(bytes([0xE2, 0x80, 0x94]))"
+code, text = _probe(subprocess, [sys.executable, "-c", em_dash])
+assert (code, text) == (0, chr(0x2014)), ascii((code, text))
 print("read as UTF-8")
 """
 
@@ -98,3 +109,132 @@ def test_a_skill_saved_with_a_byte_order_mark_keeps_its_front_matter(tmp_path: P
 
     assert meta is not None
     assert (meta.name, meta.description, meta.timeout_seconds) == ("probe", "a screen", 7)
+
+
+def test_a_config_file_saved_with_a_byte_order_mark_loads(tmp_path: Path) -> None:
+    """tomllib does not skip a byte order mark: the same file with one stopped with `Invalid
+    statement (at line 1, column 1)`, which says nothing about the mark."""
+    mine = tmp_path / "mine.toml"
+    mine.write_bytes(b"\xef\xbb\xbf[run]\nmax_ideas = 7\n")
+
+    assert load_config(mine).run.max_ideas == 7
+
+
+def test_a_config_byte_that_is_not_utf8_is_reported_where_it_is_in_the_file(
+    tmp_path: Path,
+) -> None:
+    """The mark is three bytes of the file, so the offset of a bad byte after it counts them:
+    `utf-8-sig` would skip the mark first and name the byte three places early."""
+    mine = tmp_path / "mine.toml"
+    mine.write_bytes(b"\xef\xbb\xbf[run]\nmax_ideas = \xff\n")
+
+    with pytest.raises(ConfigError, match=r"mine\.toml: not valid UTF-8 \(.* at byte 21\)"):
+        load_config(mine)
+
+
+# --------------------------------------------------------------------------- #
+# The next one: a scan of the source for text opened with the machine's default encoding.
+
+
+def _arg(call: ast.Call, index: int, keyword: str) -> ast.expr | None:
+    """The argument at `index`, or the keyword of that name."""
+    for kw in call.keywords:
+        if kw.arg == keyword:
+            return kw.value
+    return call.args[index] if len(call.args) > index else None
+
+
+def _binary(mode: ast.expr | None) -> bool:
+    return isinstance(mode, ast.Constant) and isinstance(mode.value, str) and "b" in mode.value
+
+
+def _is_mode(node: ast.expr | None) -> bool:
+    """A string literal that can only be a file mode, so `open("https://...")` is not one."""
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and set(node.value) <= set("rwxabt+")
+    )
+
+
+def _true(node: ast.expr | None) -> bool:
+    return isinstance(node, ast.Constant) and node.value is True
+
+
+def _default_encoding_lines(source: str) -> list[int]:
+    """Lines that open a text file or a text pipe and name no encoding: `open`, `Path.open`,
+    `read_text`, `write_text`, and `subprocess` with `text=True`."""
+    lines = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call) or any(kw.arg == "encoding" for kw in node.keywords):
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+        if name == "open" and isinstance(func, ast.Name):          # open(file, mode)
+            hit = not _binary(_arg(node, 1, "mode"))
+        elif name == "open":                                        # path.open(mode)
+            mode = _arg(node, 0, "mode")
+            hit = (not node.args and mode is None) or (_is_mode(mode) and not _binary(mode))
+        elif name == "read_text":                                   # Path's takes no data
+            hit = not node.args
+        elif name == "write_text":                                  # Path's takes just the data
+            hit = len(node.args) == 1
+        elif name in ("run", "Popen", "check_output", "check_call", "call"):
+            hit = _true(_arg(node, 99, "text")) or _true(_arg(node, 99, "universal_newlines"))
+        else:
+            hit = False
+        if hit:
+            lines.append(node.lineno)
+    return lines
+
+
+@pytest.mark.parametrize(
+    ("source", "flagged"),
+    [
+        ("open(p)", True),
+        ('open(p, "w")', True),
+        ("p.read_text()", True),
+        ("p.write_text(x)", True),
+        ("p.open()", True),
+        ('p.open("a")', True),
+        ("subprocess.run(a, text=True)", True),
+        ("subprocess.Popen(a, universal_newlines=True)", True),
+        ('subprocess.run(a, text=True, errors="replace")', True),
+        ('open(p, encoding="utf-8")', False),
+        ('open(p, "rb")', False),
+        ('open(p, mode="wb")', False),
+        ('p.read_text(encoding="utf-8")', False),
+        ('p.write_text(x, encoding="utf-8")', False),
+        ('p.open("rb")', False),
+        ('p.open("a", encoding="utf-8")', False),
+        ("webbrowser.open(url)", False),
+        ('write_text(cfg, session_id, "final", "overview", ".md", text)', False),   # our own helper
+        ('tarfile.open("x.tar")', False),
+        ("subprocess.run(a, capture_output=True)", False),
+        ('subprocess.run(a, text=True, encoding="utf-8")', False),
+    ],
+)
+def test_the_scan_flags_a_text_open_with_no_encoding_and_nothing_else(
+    source: str, flagged: bool
+) -> None:
+    assert bool(_default_encoding_lines(source)) is flagged
+
+
+def test_no_text_file_or_pipe_in_the_package_or_its_scripts_uses_the_default_encoding() -> None:
+    """That default is ASCII under `LC_ALL=C PYTHONUTF8=0` and cp1252 on Windows, and an em dash
+    or a Greek letter is not in either. Three reads of the package's own files and a maintainer's
+    script had missed it; this keeps the next from coming back. Name `encoding="utf-8"`."""
+    root = Path(co_scientist.__file__).resolve().parent.parent
+    sources = [
+        *(p for p in sorted((root / "co_scientist").rglob("*.py")) if "tests" not in p.parts),
+        *sorted((root / "scripts").glob("*.py")),
+    ]
+    assert sources, "found no source to scan"
+
+    found = [
+        f"{path.relative_to(root)}:{line}"
+        for path in sources
+        for line in _default_encoding_lines(path.read_text(encoding="utf-8"))
+    ]
+
+    assert not found, f'these name no encoding (add encoding="utf-8"): {", ".join(found)}'

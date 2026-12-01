@@ -288,7 +288,7 @@ def _check_mcp() -> tuple[bool, str]:
             proc = subprocess.run(
                 [sys.executable, "-P", "-m", "co_scientist.mcp.server"],
                 input=payload, capture_output=True, text=True,
-                timeout=60, env=env, check=False,
+                timeout=60, env=env, check=False, encoding="utf-8", errors="replace",
             )
         except (OSError, subprocess.SubprocessError) as e:
             return False, f"failed to start: {e!r}"
