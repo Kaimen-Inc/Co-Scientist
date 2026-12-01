@@ -369,19 +369,18 @@ def _check_cli_backend(cfg, name: str) -> BackendStatus:
     else:
         from .cli_backend.claude_code import MIN_VERSION, is_too_old
 
-        authenticated = _claude_signed_in()
-        detail = (
-            "Claude Code login found (account type not checked; a Console login bills per token)"
-            if authenticated
-            else "not signed in — run `claude` once and complete the login."
-        )
         if is_too_old(version):
             supported = False
+            # Not asked who is signed in: a release this old may not know `auth status`, and a
+            # subcommand it does not know can be taken for a prompt.
+            authenticated = _claude_signed_in()
             detail = (
                 f"Claude Code is too old ({version}): update to {'.'.join(map(str, MIN_VERSION))} "
                 "or newer. Calls keep your own hooks, MCP servers and CLAUDE.md out of them, "
                 "which needs flags that older releases do not all handle."
             )
+        else:
+            authenticated, detail = _claude_login(path)
 
     return BackendStatus(
         backend=name, binary=binary, binary_path=path, version=version,
@@ -446,17 +445,78 @@ def check_models(cfg) -> list[str]:
     return problems
 
 
+# What `claude auth status` calls the login of a Claude subscription and the long-lived token
+# `claude setup-token` makes from one. The other kinds (`api_key`, `api_key_helper`,
+# `third_party`) bill per token.
+_SUBSCRIPTION_LOGINS = frozenset({"claude.ai", "oauth_token"})
+
+_LOGIN_UNCHECKED = "Claude Code login found (account type not checked; a Console login bills per token)"
+_NOT_SIGNED_IN = (
+    "not signed in: a call would find no login (`claude --setting-sources project auth status` "
+    "says so). An apiKeyHelper or API key in your own settings does not count, because a call "
+    "does not load them. Run `claude` once and complete the login; over ssh or in cron, a locked "
+    "macOS keychain reads as signed out too."
+)
+_NOT_SIGNED_IN_FILES = "not signed in: run `claude` once and complete the login."
+
+
+def _claude_login(path: str) -> tuple[bool, str]:
+    """Ask `claude auth status` whether a call would find a login: (signed in, detail).
+
+    The CLI answers for itself. That is not what `~/.claude.json` says: when the macOS keychain is
+    out of reach (an ssh session, cron, a launchd job) the file still names the account while every
+    call stops at "Not logged in", so `doctor` passed and `run` started a session that failed on
+    its first call. The question is put the way a call puts it: under the same scrubbed environment,
+    with `--setting-sources project` and from an empty directory. A call loads no `apiKeyHelper` or
+    `env` from the settings in your home directory or in the project it was started from, and the
+    plain command counts them, so it called a login that no call could use a good one.
+    A signed-out CLI says `loggedIn: false` (and exits 1); `authMethod` names the kind of login.
+    It makes no model call.
+
+    Only the CLI saying so refuses a login. An answer that is missing or not understood falls back
+    on the login files, because a wrong refusal stops every run and a wrong pass only moves the
+    failure to the first call.
+    """
+    import json
+    import subprocess
+    import tempfile
+
+    # The path may be relative to this directory, and the question is asked from another one.
+    argv = [os.path.abspath(path), "--setting-sources", "project", "auth", "status"]
+    try:
+        with tempfile.TemporaryDirectory(prefix="cosci-auth-") as empty:
+            code, text = _probe(subprocess, argv, cwd=empty)
+    except OSError:                         # nowhere to ask from
+        code, text = None, ""
+    try:
+        status = json.loads(text)
+    except ValueError:
+        status = None
+    if not isinstance(status, dict):
+        status = {}
+    if status.get("loggedIn") is False:
+        return False, _NOT_SIGNED_IN
+    if code != 0:
+        # It did not run, or failed without saying why: the login files are the next best evidence.
+        return (True, _LOGIN_UNCHECKED) if _claude_signed_in() else (False, _NOT_SIGNED_IN_FILES)
+    method = status.get("authMethod")
+    if not isinstance(method, str) or not method:
+        return True, _LOGIN_UNCHECKED
+    if method in _SUBSCRIPTION_LOGINS:
+        return True, f"Claude Code login found ({method}, a subscription login)"
+    return True, (
+        f"Claude Code login found ({method}), which bills per token: "
+        "claude_cli is meant for a subscription login"
+    )
+
+
 def _claude_signed_in() -> bool:
-    """Detect a Claude Code login without spending quota.
+    """The login files, for when `claude auth status` cannot answer: True if one names an account.
 
-    Claude Code has no `login status` subcommand, and where it keeps the OAuth
-    token is platform-dependent: the macOS keychain, or a credentials file
-    elsewhere. `~/.claude.json` carries an `oauthAccount` record on every
-    platform once login completes, so that is the portable signal; the file
-    check covers installs that store credentials on disk.
-
-    A login is all this verifies. It does not look at the kind of account, so a
-    Console login, which bills per token, passes like a subscription one.
+    Where Claude Code keeps the OAuth token is platform-dependent: the macOS keychain, or a
+    credentials file elsewhere. `~/.claude.json` carries an `oauthAccount` record on every platform
+    once login completes, and the file check covers installs that store credentials on disk.
+    Neither says that the CLI can read the token now, which is why this is the fallback.
     """
     import json
     from pathlib import Path
@@ -490,20 +550,23 @@ def _codex_login(code: int | None, status_text: str) -> tuple[bool, str]:
     return signed_in, status_text or "no auth status reported"
 
 
-def _probe(subprocess_mod, argv: list[str]) -> tuple[int | None, str]:
+def _probe(
+    subprocess_mod, argv: list[str], *, cwd: str | None = None
+) -> tuple[int | None, str]:
     """Run a status command: (exit code, output), or (None, "") if it cannot run.
 
     It gets the same scrubbed environment as a real call. `codex login status`
     reports an exported CODEX_ACCESS_TOKEN in place of the stored login, but a
     call never sees that variable, so the unscrubbed answer would describe a
-    credential the backend does not use.
+    credential the backend does not use. It reads no terminal: a command that
+    stopped to ask something would hold `doctor` until the timeout.
     """
     from .cli_backend.base import sanitized_env
 
     try:
         out = subprocess_mod.run(
             argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=20, check=False, env=sanitized_env(),
+            timeout=20, check=False, env=sanitized_env(), cwd=cwd, stdin=subprocess_mod.DEVNULL,
         )
     except (OSError, ValueError, subprocess_mod.SubprocessError):
         return None, ""

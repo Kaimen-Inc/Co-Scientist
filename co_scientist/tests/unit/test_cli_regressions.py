@@ -358,6 +358,43 @@ def test_doctor_shows_the_end_of_the_output_of_a_server_that_would_not_start(
     assert "THE REASON" in detail
 
 
+async def _session_count(conn: Any) -> int:
+    async with conn.execute("SELECT COUNT(*) FROM sessions") as cur:
+        row = await cur.fetchone()
+    return int(row[0])
+
+
+def test_run_stops_before_any_session_when_claude_finds_no_login(
+    h: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`~/.claude.json` said "signed in" while `claude` said "Not logged in" (a keychain out of
+    reach over ssh or in cron), so `run` started a session that failed on its first call and left
+    it `failed`. The CLI is asked first, and nothing is written."""
+    fake = tmp_path / "claude"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo "2.1.333 (Claude Code)"; exit 0; fi\n'
+        "echo '{\"loggedIn\": false, \"authMethod\": \"none\"}'\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    h.overlay.write_text(
+        h.overlay.read_text(encoding="utf-8")
+        + f'[llm]\nprovider = "claude_cli"\n[llm.claude_cli]\nbinary = "{fake}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("co_scientist.llm.provider._claude_signed_in", lambda: True)
+    h.init_db()
+
+    result = h.invoke("run", "a goal")
+
+    assert_exit(result, 1)
+    assert "Backend claude_cli is not ready" in flat(result.output)
+    assert "auth status" in flat(result.output)
+    assert h.query(_session_count) == 0
+
+
 def test_doctor_starts_the_server_from_a_directory_that_shadows_the_standard_library(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

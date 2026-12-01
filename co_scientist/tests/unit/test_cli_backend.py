@@ -500,6 +500,35 @@ def test_bad_model_is_classified_terminal(
     assert not isinstance(e.value, CliRetryableError)
 
 
+def test_a_failure_the_cli_reports_with_a_success_subtype_is_not_labelled_a_success(
+    provider: ClaudeCliProvider, tmp_path: Path
+) -> None:
+    """Claude Code ends a call it refused (not logged in, say) normally, so its JSON says
+    `subtype: "success"` with `is_error: true` and the reason as the result. "claude error
+    [success]" read as a contradiction."""
+    stdout = json.dumps({
+        "is_error": True, "subtype": "success", "result": "Not logged in - Please run /login",
+    })
+
+    with pytest.raises(CliBackendError) as e:
+        provider.parse_outcome(stdout=stdout, stderr="", returncode=0, capture_dir=tmp_path)
+
+    assert str(e.value) == "claude error: Not logged in - Please run /login"
+
+
+def test_a_failure_subtype_that_says_something_stays_in_the_message(
+    provider: ClaudeCliProvider, tmp_path: Path
+) -> None:
+    stdout = json.dumps({
+        "is_error": True, "subtype": "error_max_turns", "result": "too many turns",
+    })
+
+    with pytest.raises(CliBackendError) as e:
+        provider.parse_outcome(stdout=stdout, stderr="", returncode=0, capture_dir=tmp_path)
+
+    assert str(e.value) == "claude error [error_max_turns]: too many turns"
+
+
 # --------------------------------------------------------------------------- #
 # capture → response
 

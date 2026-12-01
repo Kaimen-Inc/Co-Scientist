@@ -154,8 +154,11 @@ class ClaudeCliProvider(AgentCliProvider):
 
         if payload.get("is_error") or returncode != 0:
             message = str(payload.get("result") or stderr or "unknown error")
+            # A call the CLI refused itself (not logged in, say) still ends normally, so its subtype
+            # reads "success": naming it would contradict the message.
             subtype = str(payload.get("subtype") or "")
-            raise classify_failure(f"claude error [{subtype}]: {message[:800]}")
+            label = f" [{subtype}]" if subtype not in ("", "success") else ""
+            raise classify_failure(f"claude error{label}: {message[:800]}")
 
         usage = payload.get("usage") or {}
         return CliOutcome(
