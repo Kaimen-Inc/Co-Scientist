@@ -779,9 +779,18 @@ class Supervisor:
             await sess_repo.set_final_overview(conn, session.id, overview_path)
 
         # Every stop ends `done` except an abort, which keeps the status the
-        # user set, even one that arrived while the overview was being written.
+        # user set, even one that arrived while the overview was being written,
+        # and a run that produced no hypothesis, which `failed`: it had nothing to
+        # find, and `done` made the CLI say "Done." and exit 0 for it.
         if stop_reason != StopReason.EXTERNAL:
-            await sess_repo.mark_done(conn, session.id)
+            if await hyp_repo.list_for_session(conn, session.id):
+                await sess_repo.mark_done(conn, session.id)
+            else:
+                log.warning(
+                    "session_without_hypotheses",
+                    stop_reason=stop_reason.value if stop_reason else None,
+                )
+                await sess_repo.mark_failed(conn, session.id)
 
         await self._emit(conn, session.id, "session_done",
                          {"stop_reason": stop_reason.value if stop_reason else None})

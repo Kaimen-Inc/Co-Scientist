@@ -87,9 +87,18 @@ async def mark_done(conn: aiosqlite.Connection, session_id: str) -> bool:
     One statement, so an `abort` that lands while the session finishes cannot be
     overwritten between a read and the write. Returns False if it was kept.
     """
+    return await _end(conn, session_id, "done")
+
+
+async def mark_failed(conn: aiosqlite.Connection, session_id: str) -> bool:
+    """End a session as `failed`, the same way: an abort still stands."""
+    return await _end(conn, session_id, "failed")
+
+
+async def _end(conn: aiosqlite.Connection, session_id: str, status: str) -> bool:
     cur = await conn.execute(
-        "UPDATE sessions SET status='done', updated_at=? WHERE id=? AND status != 'aborted'",
-        (_now(), session_id),
+        "UPDATE sessions SET status=?, updated_at=? WHERE id=? AND status != 'aborted'",
+        (status, _now(), session_id),
     )
     changed = cur.rowcount > 0
     await conn.commit()

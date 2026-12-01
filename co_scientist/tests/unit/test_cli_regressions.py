@@ -1205,6 +1205,113 @@ def test_run_applies_migrations_before_the_supervisor_starts(
     assert "Done." in result.output
 
 
+class FoundNothingSupervisor(FakeSupervisor):
+    """A run whose every generation call failed: its session ends `failed` and is returned."""
+
+    async def run_session(self, goal: str, *, resume_session_id: str | None = None, **kwargs):
+        session_id = await super().run_session(
+            goal, resume_session_id=resume_session_id, **kwargs
+        )
+        conn = await db_mod.connect(self.cfg)
+        try:
+            await sess_repo.mark_failed(conn, session_id)
+        finally:
+            await conn.close()
+        return session_id
+
+
+class RaisingSupervisor:
+    """A backend error that outlived its retries, a wrong model name, an expired login."""
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+
+    async def run_session(self, goal: str, **kwargs: Any) -> str:
+        raise RuntimeError("claude error [error_during_execution]: invalid model name")
+
+
+def test_run_exits_1_when_the_run_produced_no_hypothesis(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It printed "Done." and exited 0 for a run whose every generation call had failed."""
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", FoundNothingSupervisor)
+
+    result = h.invoke("run", "a goal")
+
+    assert_exit(result, 1)
+    output = flat(result.output)
+    assert "No hypotheses were produced" in output
+    assert "ses_fake" in output
+    assert "start a new run" in output, "a failed session has nothing to resume"
+    assert "Done." not in output
+    assert "View report" not in output
+    assert h.session_status("ses_fake") == "failed"
+
+
+def test_resume_exits_1_when_the_run_still_has_no_hypothesis(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = h.add_session("ses_known", status="done")
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", FoundNothingSupervisor)
+
+    result = h.invoke("resume", sid)
+
+    assert_exit(result, 1)
+    output = flat(result.output)
+    assert "No hypotheses were produced" in output
+    assert "Done." not in output
+
+
+class _SpyLog:
+    """`cli.log` is cached on first use, before a test's output is captured: spy on the call."""
+
+    def __init__(self) -> None:
+        self.errors: list[tuple[str, dict[str, Any]]] = []
+
+    def error(self, event: str, **fields: Any) -> None:
+        self.errors.append((event, fields))
+
+
+@pytest.mark.parametrize("command", [["run", "a goal"], ["resume", "ses_known"]])
+def test_a_run_that_raises_says_what_stopped_it_in_two_lines(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    """A backend error printed a screen of traceback, with the reason on its last line."""
+    h.add_session("ses_known", status="done")
+    spy = _SpyLog()
+    monkeypatch.setattr(cli_mod, "log", spy)
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", RaisingSupervisor)
+
+    result = h.invoke(*command)
+
+    assert_exit(result, 1)
+    output = flat(result.output)
+    assert (
+        "The run stopped: RuntimeError: claude error [error_during_execution]: invalid model name"
+        in output
+    )
+    assert "doctor" in output
+    assert "Traceback" not in output
+    (event, fields), = spy.errors
+    assert event == "run_failed", "the traceback goes to the log"
+    assert isinstance(fields["exc_info"], RuntimeError)
+
+
+def test_verbose_leaves_the_traceback_of_a_run_that_raises(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", RaisingSupervisor)
+
+    result = h.invoke("-v", "run", "a goal")
+
+    assert isinstance(result.exception, RuntimeError)
+    assert "The run stopped" not in result.output
+
+
 def test_resume_hands_a_known_session_to_the_supervisor(
     h: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:

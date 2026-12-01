@@ -67,21 +67,22 @@ async def test_sessions_roundtrip(conn) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["done", "failed"])
 @pytest.mark.parametrize(
-    ("before", "changed", "after"),
-    [("running", True, "done"), ("paused", True, "done"), ("aborted", False, "aborted")],
+    ("before", "changed"), [("running", True), ("paused", True), ("aborted", False)]
 )
-async def test_mark_done_ends_a_session_but_never_undoes_an_abort(
-    conn, before: str, changed: bool, after: str
+async def test_an_ending_marks_a_session_but_never_undoes_an_abort(
+    conn, ending: str, before: str, changed: bool
 ) -> None:
+    mark = {"done": sess_repo.mark_done, "failed": sess_repo.mark_failed}[ending]
     s = await _make_session(conn)
     await sess_repo.set_status(conn, s.id, before)
 
-    assert await sess_repo.mark_done(conn, s.id) is changed
+    assert await mark(conn, s.id) is changed
 
     session = await sess_repo.fetch(conn, s.id)
-    assert session is not None and session.status == after
-    assert await sess_repo.mark_done(conn, "ses_missing") is False
+    assert session is not None and session.status == (ending if changed else "aborted")
+    assert await mark(conn, "ses_missing") is False
 
 
 @pytest.mark.asyncio
