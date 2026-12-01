@@ -285,6 +285,27 @@ def test_a_launch_directory_the_server_cannot_be_told_is_left_out(
     assert "COSCI_LAUNCH_DIR" not in server["env"]
 
 
+@pytest.mark.parametrize("what", ["command", "COSCI_CAPTURE_DIR"])
+def test_a_path_the_server_config_cannot_carry_is_refused_not_garbled(
+    provider: ClaudeCliProvider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str
+) -> None:
+    """Unlike the launch directory, the interpreter and the capture directory cannot be left
+    out. Written with a surrogate in it, the path is one that does not exist (codex reads the
+    escape back as text, Claude Code makes it U+FFFD): the server never starts and the call runs
+    without its tools. The call says what is wrong instead."""
+    folder = "/x/Donn" + chr(0xDCE9) + "es"      # a Latin-1 name on Linux
+    capture = tmp_path
+    if what == "command":
+        monkeypatch.setattr(sys, "executable", folder + "/bin/python")
+    else:
+        capture = Path(folder) / "cosci-capture"
+
+    with pytest.raises(CliBackendError, match=rf"{what} is .* not valid UTF-8"):
+        provider.mcp_config(
+            capture_dir=capture, record_tools=["record_hypothesis"], agent="generation", ctx=_ctx()
+        )
+
+
 def test_calls_without_research_tools_expose_none_to_the_server(
     provider: ClaudeCliProvider, tmp_path: Path
 ) -> None:

@@ -441,6 +441,20 @@ class AgentCliProvider(ABC):
         launch_dir = _launch_dir()
         if launch_dir:
             env["COSCI_LAUNCH_DIR"] = launch_dir
+        # Neither JSON nor TOML can carry a lone surrogate, which is what a folder name that is
+        # not UTF-8 becomes on Linux. Codex reads a `command` written that way back as the
+        # escape's own text and Claude Code makes it U+FFFD: either way the server's path does not
+        # exist, it never starts, and the call runs without its tools. Only the launch directory
+        # can be left out; these have to be there.
+        for name, value in (("command", sys.executable), *env.items()):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise CliBackendError(
+                    f"{name} is {value!r}, which is not valid UTF-8, so the {self.backend_name} "
+                    "backend cannot hand it to its CLI. Move it to a path with a UTF-8 name: the "
+                    "Python install, or the directory TMPDIR names."
+                ) from None
         return {
             "mcpServers": {
                 self.server_label: {

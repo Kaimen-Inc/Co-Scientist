@@ -19,6 +19,7 @@ import pytest
 from co_scientist.config import Config
 from co_scientist.llm.budgets import TokenBudget
 from co_scientist.llm.cli_backend.codex import CodexCliProvider, _toml_string, _toml_value
+from co_scientist.llm.retry import CliBackendError
 from co_scientist.llm.routing import PRICE_TABLE, ModelRoute
 from co_scientist.llm.types import AgentCallSpec, CachedBlock, CallContext
 
@@ -110,6 +111,9 @@ def _mcp_settings(cfg: Config, capture: Path) -> dict[str, Any]:
     mcp: dict[str, Any] = {}
     for flag, value in zip(inv.argv, inv.argv[1:], strict=False):
         if flag == "-c" and value.startswith("mcp_servers."):
+            # Codex refuses an argument that is not UTF-8, and a locale decides the bytes of a
+            # non-ASCII one: what reaches argv has to be ASCII, not only to read back as written.
+            assert value.isascii(), value
             key, _, literal = value.partition("=")
             mcp[key] = tomllib.loads(f"v = {literal}")["v"]
     return mcp
@@ -149,6 +153,36 @@ def test_the_codex_mcp_server_is_started_as_a_module_run_that_ignores_the_projec
 
     assert mcp["mcp_servers.cosci.command"] == sys.executable
     assert mcp["mcp_servers.cosci.args"] == ["-P", "-m", "co_scientist.mcp.server"]
+
+
+def test_a_python_path_with_non_ascii_characters_reaches_codex_as_ascii(
+    codex_cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The command is a `-c` value like the rest: a virtualenv under a folder called `Données`
+    is 0xE9 in a Latin-1 locale, which codex refuses, so it is written in escapes and read back
+    as the same path (`_mcp_settings` checks that what reaches argv is ASCII)."""
+    python = "/home/Donn" + chr(0xE9) + "es/" + chr(0x1F9EA) + "/bin/python"
+    monkeypatch.setattr(sys, "executable", python)
+    capture = tmp_path / "capture"
+    capture.mkdir()
+
+    mcp = _mcp_settings(codex_cfg, capture)
+
+    assert mcp["mcp_servers.cosci.command"] == python
+
+
+def test_a_python_path_that_is_not_utf8_stops_the_call_before_codex_is_started(
+    codex_cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lone surrogate (a Latin-1 folder name on Linux) has no TOML escape. Written anyway, codex
+    exits 0 on `mcp get` and reads the command back as the escape's text: the server never starts
+    and the call runs without its tools, with nothing to say why. The call raises instead."""
+    monkeypatch.setattr(sys, "executable", "/x/Donn" + chr(0xDCE9) + "es/bin/python")
+    capture = tmp_path / "capture"
+    capture.mkdir()
+
+    with pytest.raises(CliBackendError, match=r"command is .* not valid UTF-8"):
+        _mcp_settings(codex_cfg, capture)
 
 
 async def test_cached_input_is_priced_once_not_twice(codex_cfg: Config) -> None:
