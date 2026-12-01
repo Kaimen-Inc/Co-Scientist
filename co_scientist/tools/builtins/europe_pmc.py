@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 
 from ..base import ToolCtx, ToolResult
+from ._http import get_with_retry
 
 EUROPE_PMC_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
 
@@ -43,11 +44,11 @@ class EuropePMCSearchTool:
 
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
-                r = await client.get(
+                r = await get_with_retry(
+                    client,
                     EUROPE_PMC_URL,
                     params={"query": q, "format": "json", "pageSize": n, "resultType": "core"},
                 )
-                r.raise_for_status()
                 data = r.json()
         except httpx.HTTPError as e:
             return ToolResult(is_error=True, error_message=f"europe_pmc failed: {e}")

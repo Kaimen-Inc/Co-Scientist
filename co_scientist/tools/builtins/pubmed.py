@@ -18,6 +18,7 @@ import httpx
 
 from ...config import Config
 from ..base import ToolCtx, ToolResult
+from ._http import get_with_retry
 
 ESEARCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
 EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
@@ -101,8 +102,7 @@ class PubmedSearchTool:
         }
         if api_key:
             params["api_key"] = api_key
-        r = await client.get(ESEARCH, params=params)
-        r.raise_for_status()
+        r = await get_with_retry(client, ESEARCH, params)
         data = r.json()
         return data.get("esearchresult", {}).get("idlist", [])
 
@@ -112,8 +112,7 @@ class PubmedSearchTool:
         params = {"db": "pubmed", "id": ",".join(pmids), "rettype": "abstract", "retmode": "xml"}
         if api_key:
             params["api_key"] = api_key
-        r = await client.get(EFETCH, params=params)
-        r.raise_for_status()
+        r = await get_with_retry(client, EFETCH, params)
         return await asyncio.to_thread(_parse_pubmed_xml, r.text)
 
 
