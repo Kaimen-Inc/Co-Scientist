@@ -41,6 +41,7 @@ from co_scientist.models import (
 )
 from co_scientist.models.session import SessionStatus
 from co_scientist.storage import db as db_mod
+from co_scientist.storage.repos import events as events_repo
 from co_scientist.storage.repos import feedback as fb_repo
 from co_scientist.storage.repos import hypotheses as hyp_repo
 from co_scientist.storage.repos import sessions as sess_repo
@@ -235,6 +236,129 @@ def test_list_shows_the_goal_verbatim(h: Harness) -> None:
 
     assert_exit(result, 0)
     assert goal in result.output
+
+
+@pytest.mark.parametrize(
+    ("goal", "shown"),
+    [("short", "short"), ("x" * 80, "x" * 80), ("x" * 81, "x" * 77 + "..."), ("", "")],
+)
+def test_the_goal_in_list_is_whole_to_eighty_characters_and_says_when_it_is_cut(
+    goal: str, shown: str
+) -> None:
+    """A longer goal was cut at 80 characters, in the middle of a word, with nothing to say so."""
+    assert cli_mod._goal_preview(goal) == shown
+
+
+def test_list_marks_a_goal_it_has_cut(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    h.add_session("ses_long", goal="word " * 40)
+    monkeypatch.setattr(cli_mod.console, "_width", 200)
+
+    out = flat(h.invoke("list").output)
+
+    assert "..." in out
+
+
+@pytest.mark.parametrize("width", [40, 60, 80, 100, 120, 129, 130, 200])
+def test_list_never_cuts_the_session_id(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, width: int
+) -> None:
+    """`status`, `report` and `resume` take the id from this table. It was cut with an ellipsis at
+    every width up to 120 columns, where a real run's id (30 characters) sits beside a goal and a
+    32-character timestamp."""
+    ids = ["ses_01M8QM54X3R21C0VBK492MC2VA", "ses_01M8QM51T8N6NWSTF9RVMNSB0X"]
+    for sid in ids:
+        h.add_session(
+            sid, goal="How could alpha-synuclein aggregation be slowed in early Parkinson's?",
+            status="done",
+        )
+    monkeypatch.setattr(cli_mod.console, "_width", width)
+
+    result = h.invoke("list")
+
+    assert_exit(result, 0)
+    for sid in ids:
+        assert sid in result.output, result.output
+
+
+@pytest.mark.parametrize("width", [80, 100, 110, 120, 129, 130, 140, 200])
+def test_list_leaves_the_goal_room_to_be_read(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, width: int
+) -> None:
+    """With all seven columns at 110 the goal had 9 characters and wrapped over ten lines."""
+    h.add_session(
+        "ses_01M8QM54X3R21C0VBK492MC2VA",
+        goal="How could alpha-synuclein aggregation be slowed in early Parkinson's?",
+        status="done",
+    )
+    monkeypatch.setattr(cli_mod.console, "_width", width)
+
+    out = flat(h.invoke("list").output)
+
+    assert "alpha-synuclein" in out        # the longest word of the goal is not folded across lines
+
+
+def test_list_keeps_what_finds_a_session_on_an_80_column_terminal(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At the width a terminal opens with, the goal was squeezed out of the table altogether and
+    the numbers left unreadable. The numbers and the time are in `status`."""
+    h.add_session(
+        "ses_01M8QM54X3R21C0VBK492MC2VA",
+        goal="How could alpha-synuclein aggregation be slowed in early Parkinson's?",
+        status="done",
+    )
+    monkeypatch.setattr(cli_mod.console, "_width", 80)
+
+    narrow = flat(h.invoke("list").output)
+    monkeypatch.setattr(cli_mod.console, "_width", 200)
+    wide = flat(h.invoke("list").output)
+
+    assert "ses_01M8QM54X3R21C0VBK492MC2VA" in narrow
+    assert "alpha-synuclein" in narrow and "done" in narrow
+    assert not any(name in narrow for name in ("hyps", "top Elo", "cost / budget", "updated"))
+    assert all(name in wide for name in ("hyps", "top Elo", "cost / budget", "updated (UTC)"))
+
+
+def test_list_shows_the_time_to_the_minute_and_a_dash_for_no_ranking(h: Harness) -> None:
+    h.add_session("ses_none", status="failed")
+
+    result = h.invoke("list")
+
+    assert_exit(result, 0)
+    assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} ", result.output), result.output
+    assert "+00:00" not in result.output and "T" not in re.sub(r"[A-Za-z]{2,}", "", result.output)
+    assert "\u2014" not in result.output          # the em dash stopped `list` under an ASCII default
+
+
+def test_report_of_a_failed_session_says_it_will_not_get_an_overview(h: Harness) -> None:
+    sid = h.add_session("ses_failed", status="failed")
+
+    result = h.invoke("report", sid)
+
+    assert_exit(result, 1)
+    assert flat(result.output) == "No final overview for ses_failed: the session is failed."
+
+
+@pytest.mark.parametrize("status", ["running", "paused"])
+def test_report_of_a_session_that_is_still_going_says_it_has_none_yet(
+    h: Harness, status: SessionStatus
+) -> None:
+    sid = h.add_session("ses_live", status=status)
+
+    result = h.invoke("report", sid)
+
+    assert_exit(result, 1)
+    assert flat(result.output) == f"No final overview yet for ses_live: the session is {status}."
+
+
+def test_report_of_a_session_that_does_not_exist_says_so_verbatim(h: Harness) -> None:
+    """It said "No final overview yet" for an id that was only mistyped."""
+    h.init_db()
+
+    result = h.invoke("report", "ses_[x]")
+
+    assert_exit(result, 1)
+    assert "No session ses_[x]" in result.output
 
 
 def test_unknown_session_message_echoes_the_id_verbatim(h: Harness) -> None:
@@ -988,7 +1112,7 @@ def test_load_config_names_the_malformed_file(h: Harness) -> None:
     [
         pytest.param(["list"], 0, "No sessions yet", id="list"),
         pytest.param(["status", "ses_x"], 1, "No session ses_x", id="status"),
-        pytest.param(["report", "ses_x"], 1, "No final overview yet for ses_x", id="report"),
+        pytest.param(["report", "ses_x"], 1, "No session ses_x", id="report"),
         pytest.param(["pause", "ses_x"], 1, "No session ses_x", id="pause"),
         pytest.param(["abort", "ses_x"], 1, "No session ses_x", id="abort"),
         pytest.param(["resume", "ses_x"], 1, "No session ses_x", id="resume"),
@@ -1238,6 +1362,133 @@ def test_run_applies_migrations_before_the_supervisor_starts(
 
     assert_exit(result, 0)
     assert "Done." in result.output
+
+
+def _stopped_by(reason: str | None) -> type[FakeSupervisor]:
+    """A supervisor whose run ends the way the real one records it: a `session_done` event."""
+
+    class Stopped(FakeSupervisor):
+        async def run_session(
+            self, goal: str, *, resume_session_id: str | None = None, **kwargs: Any
+        ) -> str:
+            session_id: str = await super().run_session(
+                goal, resume_session_id=resume_session_id, **kwargs
+            )
+            conn = await db_mod.connect(self.cfg)
+            try:
+                await events_repo.emit(
+                    conn, session_id=session_id, task_id=None, agent=None,
+                    event="session_done", payload={"stop_reason": reason},
+                )
+            finally:
+                await conn.close()
+            return session_id
+
+    return Stopped
+
+
+def test_run_says_when_the_wall_clock_ended_it(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run cut short at the wall clock printed the same `Done.` as one whose ranking had settled,
+    and under a subscription the wall clock is the usual way a run ends. `resume` carries on."""
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", _stopped_by("wall_clock"))
+
+    result = h.invoke("run", "a goal")
+
+    assert_exit(result, 0)
+    out = flat(result.output)
+    assert "Stopped at the wall-clock limit, before the ranking settled." in out
+    assert "`co-scientist resume ses_fake` carries on." in out
+    assert out.index("Done.") < out.index("Stopped at") < out.index("View report")
+
+
+def test_run_does_not_promise_a_resume_that_a_spent_budget_would_stop_at_once(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`resume` gives a run a fresh wall clock but not a fresh budget, which is the whole
+    session's, so a session that stopped at its budget stops again at once."""
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", _stopped_by("budget"))
+
+    result = h.invoke("run", "a goal")
+
+    assert_exit(result, 0)
+    out = flat(result.output)
+    assert "Stopped at the budget, before the ranking settled." in out
+    assert "whole session" in out and "stop again at once" in out
+    assert "carries on" not in out
+    assert out.index("Done.") < out.index("Stopped at") < out.index("View report")
+
+
+@pytest.mark.parametrize("reason", ["elo_stable", "idle", "external", None])
+def test_run_says_nothing_extra_when_the_ranking_settled_or_it_was_stopped_by_hand(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, reason: str | None
+) -> None:
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", _stopped_by(reason))
+
+    result = h.invoke("run", "a goal")
+
+    assert_exit(result, 0)
+    assert "Stopped at" not in result.output
+
+
+def test_resume_says_when_a_limit_ended_it_too(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = h.add_session("ses_known", status="done")
+    monkeypatch.setattr(cli_mod, "_require_backend", lambda cfg: None)
+    monkeypatch.setattr("co_scientist.agents.supervisor.Supervisor", _stopped_by("wall_clock"))
+
+    result = h.invoke("resume", sid)
+
+    assert_exit(result, 0)
+    assert "Stopped at the wall-clock limit" in flat(result.output)
+
+
+def test_status_records_why_the_last_run_stopped(h: Harness) -> None:
+    sid = h.add_session("ses_done", status="done")
+    bare = json.loads(h.invoke("status", sid).output)
+    h.query(
+        lambda conn: events_repo.emit(
+            conn, session_id=sid, task_id=None, agent=None,
+            event="session_done", payload={"stop_reason": "budget"},
+        )
+    )
+
+    stopped = json.loads(h.invoke("status", sid).output)
+    # A session that was resumed has one `session_done` per run: the last run's is the one.
+    h.query(
+        lambda conn: events_repo.emit(
+            conn, session_id=sid, task_id=None, agent=None,
+            event="session_done", payload={"stop_reason": "elo_stable"},
+        )
+    )
+    resumed = json.loads(h.invoke("status", sid).output)
+
+    assert bare["stop_reason"] is None
+    assert stopped["stop_reason"] == "budget"
+    assert resumed["stop_reason"] == "elo_stable"
+
+
+@pytest.mark.parametrize("state", ["running", "failed", "paused"])
+def test_status_gives_no_stop_reason_for_a_session_that_is_not_done(
+    h: Harness, state: SessionStatus
+) -> None:
+    """A session resumed after a run that hit its wall clock is `running` and still has that run's
+    `session_done`; one whose next run failed is `failed` with it too. A reader of `--json` could
+    not tell that reason from the current one."""
+    sid = h.add_session("ses_again", status=state)
+    h.query(
+        lambda conn: events_repo.emit(
+            conn, session_id=sid, task_id=None, agent=None,
+            event="session_done", payload={"stop_reason": "wall_clock"},
+        )
+    )
+
+    assert json.loads(h.invoke("status", sid).output)["stop_reason"] is None
 
 
 class FoundNothingSupervisor(FakeSupervisor):

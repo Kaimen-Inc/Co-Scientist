@@ -163,6 +163,23 @@ async def test_resume_unpauses_a_paused_session(conn, at_loop_entry) -> None:
     assert seen["session"].status == "running"
 
 
+async def test_a_session_records_the_wall_clock_it_ran_with(tmp_cfg: Config, conn) -> None:
+    """`--wall-clock 150` set the deadline but the stored config said 7200, which is not what the
+    session got, and `status` shows the stored config."""
+    sup = Supervisor(tmp_cfg)
+
+    given = await sup._create_session(conn, "a goal", None, 150)
+    default = await sup._create_session(conn, "a goal", None, None)
+
+    assert given.wall_deadline is not None and default.wall_deadline is not None
+    assert given.config_snapshot["run"]["wall_clock_seconds"] == 150
+    assert (given.wall_deadline - given.created_at).total_seconds() == pytest.approx(150)
+    assert default.config_snapshot["run"]["wall_clock_seconds"] == tmp_cfg.run.wall_clock_seconds
+    assert (default.wall_deadline - default.created_at).total_seconds() == pytest.approx(
+        tmp_cfg.run.wall_clock_seconds
+    )
+
+
 async def test_resume_gives_the_run_a_fresh_wall_clock(conn, at_loop_entry) -> None:
     """A session resumed after its deadline stopped at once, and finalizing
     cancelled every pending task."""

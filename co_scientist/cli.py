@@ -356,6 +356,15 @@ def init(ctx: typer.Context) -> None:
         console.print("[dim]Run `co-scientist doctor` for the full check.[/dim]")
 
 
+_GOAL_PREVIEW = 80
+
+
+def _goal_preview(goal: str) -> str:
+    """The goal as `list` shows it: whole up to 80 characters, else cut with `...`, so that a word
+    cut in half is not taken for the goal."""
+    return goal if len(goal) <= _GOAL_PREVIEW else goal[: _GOAL_PREVIEW - 3] + "..."
+
+
 @app.command(name="list")
 def list_sessions(ctx: typer.Context) -> None:
     """List all sessions in the local database."""
@@ -383,24 +392,31 @@ def list_sessions(ctx: typer.Context) -> None:
         console.print("[dim]No sessions yet. Try:  co-scientist run \"your research goal\"[/dim]")
         return
 
+    # `status`, `report` and `resume` take the id from here, so it is never cut. Under 130 columns
+    # the numbers and the time do not fit beside a 30-character id and a goal that can be read (at
+    # 110 the goal had 9 characters), and `status` has them: the table keeps what finds the
+    # session. With every column free to shrink, the id was cut with an ellipsis at every width up
+    # to 120 columns.
+    wide = console.width >= 130
     tbl = Table(title="Sessions")
-    tbl.add_column("id")
-    tbl.add_column("status")
+    tbl.add_column("id", no_wrap=True, min_width=max(len(r["id"]) for r in rows))
+    tbl.add_column("status", no_wrap=True)
     tbl.add_column("goal", overflow="fold", max_width=60)
-    tbl.add_column("hyps", justify="right")
-    tbl.add_column("top Elo", justify="right")
-    tbl.add_column("$ used / $ budget", justify="right")
-    tbl.add_column("updated")
+    if wide:
+        tbl.add_column("hyps", justify="right", no_wrap=True)
+        tbl.add_column("top Elo", justify="right", no_wrap=True)
+        tbl.add_column("cost / budget", justify="right", no_wrap=True)
+        tbl.add_column("updated (UTC)", no_wrap=True)
     for r in rows:
-        tbl.add_row(
-            r["id"],
-            r["status"],
-            escape((r["research_goal"] or "")[:80]),
-            str(r["n_hyps"]),
-            f"{r['top_elo']:.0f}" if r["top_elo"] is not None else "—",
-            f"${r['budget_used_usd']:.2f} / ${r['budget_usd']:.2f}",
-            r["updated_at"],
-        )
+        cells = [r["id"], r["status"], escape(_goal_preview(r["research_goal"] or ""))]
+        if wide:
+            cells += [
+                str(r["n_hyps"]),
+                f"{r['top_elo']:.0f}" if r["top_elo"] is not None else "-",
+                f"${r['budget_used_usd']:.2f} / ${r['budget_usd']:.2f}",
+                r["updated_at"][:16].replace("T", " "),
+            ]
+        tbl.add_row(*cells)
     console.print(tbl)
 
 
@@ -433,6 +449,10 @@ def status(ctx: typer.Context, session_id: str = typer.Argument(...)) -> None:
                 (session_id,),
             ) as cur:
                 out["hypothesis_states"] = {r["state"]: r["n"] for r in await cur.fetchall()}
+            # A finished run's. A resumed session keeps the last run's event while it goes on, and
+            # one that failed may carry an earlier run's: neither is why it is in that state.
+            done = out["status"] == "done"
+            out["stop_reason"] = await _stop_reason(cfg, session_id) if done else None
             return out
         finally:
             await conn.close()
@@ -499,7 +519,7 @@ def run(
     except Exception as e:
         _run_stopped(ctx, e)
     _exit_if_failed(cfg, session_id)
-    console.print(f"[green]Done.[/green] session={session_id}")
+    _say_done(cfg, session_id)
     console.print(f"View report:  co-scientist report {session_id}")
 
 
@@ -513,6 +533,43 @@ async def _session_status(cfg, session_id: str) -> str | None:
     finally:
         await conn.close()
     return session.status if session else None
+
+
+async def _stop_reason(cfg, session_id: str) -> str | None:
+    """Why the session's last run stopped, as its `session_done` event records it, or None."""
+    conn = await db_mod.connect(cfg)
+    try:
+        async with conn.execute(
+            "SELECT payload FROM events WHERE session_id = ? AND event = 'session_done' "
+            "ORDER BY ts DESC, id DESC LIMIT 1",
+            (session_id,),
+        ) as cur:
+            row = await cur.fetchone()
+    finally:
+        await conn.close()
+    try:
+        return json.loads(row["payload"])["stop_reason"] if row else None
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def _say_done(cfg, session_id: str) -> None:
+    """`Done.`, and when a limit ended the run, which one: the output was the same for a ranking
+    that had settled and for one cut short at the wall clock or the budget."""
+    console.print(f"[green]Done.[/green] session={session_id}")
+    reason = asyncio.run(_stop_reason(cfg, session_id))
+    # The two stops that are a limit and not a conclusion: the ranking had not settled.
+    if reason == "wall_clock":
+        console.print(
+            "Stopped at the wall-clock limit, before the ranking settled. "
+            f"`co-scientist resume {session_id}` carries on."
+        )
+    elif reason == "budget":
+        # `resume` gives a run a fresh wall clock, but the budget is the whole session's.
+        console.print(
+            "Stopped at the budget, before the ranking settled. "
+            "The budget is for the whole session, so `resume` would stop again at once."
+        )
 
 
 def _exit_if_failed(cfg, session_id: str) -> None:
@@ -605,7 +662,7 @@ def resume(
     except Exception as e:
         _run_stopped(ctx, e)
     _exit_if_failed(cfg, sid)
-    console.print(f"[green]Done.[/green] session={sid}")
+    _say_done(cfg, sid)
 
 
 def _move_session(
@@ -753,22 +810,31 @@ def report(
     cfg, _ = ctx.obj
     _ensure_db(cfg)
 
-    async def _path() -> Path | None:
+    async def _overview() -> tuple[str | None, Path | None]:
+        """The session's status (None if there is no such session) and its overview, if written."""
         conn = await db_mod.connect(cfg)
         try:
             async with conn.execute(
-                "SELECT final_overview FROM sessions WHERE id = ?", (session_id,)
+                "SELECT status, final_overview FROM sessions WHERE id = ?", (session_id,)
             ) as cur:
                 row = await cur.fetchone()
-            if not row or not row["final_overview"]:
-                return None
-            return cfg.data_dir / row["final_overview"]
+            if row is None:
+                return None, None
+            written = row["final_overview"]
+            return row["status"], (cfg.data_dir / written if written else None)
         finally:
             await conn.close()
 
-    p = asyncio.run(_path())
+    status, p = asyncio.run(_overview())
+    if status is None:
+        raise _no_such_session(session_id)
     if p is None:
-        console.print(f"[red]No final overview yet for {escape(session_id)}[/red]")
+        # A session that is still going will have one. One that ended without never will.
+        yet = " yet" if status in ("running", "paused") else ""
+        console.print(
+            f"[red]No final overview{yet} for {escape(session_id)}: "
+            f"the session is {escape(status)}.[/red]"
+        )
         raise typer.Exit(1)
     text = p.read_text(encoding="utf-8")
     if format == "json":

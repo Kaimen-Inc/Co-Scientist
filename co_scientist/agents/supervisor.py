@@ -251,6 +251,7 @@ class Supervisor:
 
         plan = ResearchPlan(objective=goal.strip(), preferences=[], idea_attributes=[])
         snap: dict[str, Any] = json.loads(json.dumps(self.cfg.model_dump(exclude={"secrets"})))
+        snap["run"]["wall_clock_seconds"] = wall     # what it was created with, not the default
         s = Session(
             id=sid, created_at=now, updated_at=now, status="running",
             research_goal=goal, research_plan=plan,
