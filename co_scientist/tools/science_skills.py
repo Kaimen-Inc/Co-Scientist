@@ -53,7 +53,9 @@ def parse_skill_md(skill_dir: Path) -> SkillMeta | None:
     skill_md = skill_dir / "SKILL.md"
     if not skill_md.exists():
         return None
-    body = skill_md.read_text(errors="ignore")
+    # `utf-8-sig` drops a byte order mark, which some Windows editors write and which would
+    # otherwise sit before the `---` that opens the front matter.
+    body = skill_md.read_text(encoding="utf-8-sig", errors="ignore")
 
     # Try YAML-ish front matter first; fall back to first-paragraph description.
     front: dict[str, Any] = {}

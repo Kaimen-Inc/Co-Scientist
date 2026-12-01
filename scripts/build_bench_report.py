@@ -119,9 +119,9 @@ def _load_session_hypotheses(session_id: str | None) -> list[dict]:
     out: list[dict] = []
     for p in sorted(glob.glob(str(pat))):
         try:
-            with open(p) as f:
+            with open(p, encoding="utf-8") as f:
                 d = json.load(f)
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
             continue
         rec = d.get("record") or {}
         rec.setdefault("id", Path(p).stem)
@@ -539,7 +539,7 @@ def build_report(db_path: Path, out_path: Path) -> None:
         sections.append(_bench_section(con, b))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text("\n".join(sections))
+    out_path.write_text("\n".join(sections), encoding="utf-8")
     print(f"wrote {out_path} ({out_path.stat().st_size} bytes, {len(benches)} benches)")
 
 

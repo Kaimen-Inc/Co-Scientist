@@ -90,7 +90,8 @@ async def _apply_pending(conn: aiosqlite.Connection) -> None:
         if version in applied:
             continue
         # v1 special-case: load the canonical schema.sql to avoid duplication.
-        sql = SCHEMA_PATH.read_text() if version == 1 else path.read_text()
+        source = SCHEMA_PATH if version == 1 else path
+        sql = source.read_text(encoding="utf-8")
         await _apply_one(conn, version, name, sql)
 
 
