@@ -502,8 +502,8 @@ def _probe(subprocess_mod, argv: list[str]) -> tuple[int | None, str]:
 
     try:
         out = subprocess_mod.run(
-            argv, capture_output=True, text=True, timeout=20, check=False,
-            env=sanitized_env(),
+            argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=20, check=False, env=sanitized_env(),
         )
     except (OSError, ValueError, subprocess_mod.SubprocessError):
         return None, ""

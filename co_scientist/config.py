@@ -6,6 +6,7 @@ Secrets come from environment variables only.
 
 from __future__ import annotations
 
+import codecs
 import os
 import tomllib
 from difflib import get_close_matches
@@ -540,14 +541,18 @@ class ConfigError(ValueError):
     """A config file exists but cannot be used. The message names the file."""
 
 
+_BOM = codecs.BOM_UTF8.decode("utf-8")     # U+FEFF: what an editor's byte order mark reads as
+
+
 def _read_toml(path: Path, *, required: bool = False) -> dict[str, Any]:
     if not path.exists():
         if required:
             raise FileNotFoundError(f"co-scientist is missing its default config: {path}")
         return {}
     try:
-        with path.open("rb") as f:
-            return tomllib.load(f)
+        # Some Windows editors save UTF-8 with a byte order mark. tomllib does not skip it: it
+        # stops with "Invalid statement (at line 1, column 1)" and says nothing about the mark.
+        return tomllib.loads(path.read_bytes().decode("utf-8").removeprefix(_BOM))
     except tomllib.TOMLDecodeError as e:
         # tomllib reports the line and column but not which of the layered
         # files it was reading.

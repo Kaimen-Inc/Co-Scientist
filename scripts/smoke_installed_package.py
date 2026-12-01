@@ -27,7 +27,7 @@ def run_cli(cli: str, args: list[str], *, home: str) -> str:
     """Run `co-scientist <args>` as a user would; return its stdout, or fail showing both streams."""
     proc = subprocess.run(
         [cli, *args], env={**os.environ, "HOME": home}, cwd=home,
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
     )
     assert proc.returncode == 0, (
         f"`co-scientist {' '.join(args)}` exited {proc.returncode}\n"

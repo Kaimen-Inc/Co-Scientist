@@ -80,7 +80,7 @@ class FaissStore:
         """The persisted index and its ids, or an empty index. Hold the file lock."""
         if self._index_path.exists() and self._meta_path.exists():
             idx = faiss.read_index(str(self._index_path))
-            meta = json.loads(self._meta_path.read_text())
+            meta = json.loads(self._meta_path.read_text(encoding="utf-8"))
             # `idx.d` is authoritative; meta["dim"] is only a record of what
             # wrote it, and predates this check on older indices.
             stored_dim = getattr(idx, "d", None) or meta.get("dim")
@@ -130,7 +130,9 @@ class FaissStore:
         idx_tmp = self._index_path.with_suffix(self._index_path.suffix + ".tmp")
         meta_tmp = self._meta_path.with_suffix(self._meta_path.suffix + ".tmp")
         faiss.write_index(index, str(idx_tmp))
-        meta_tmp.write_text(json.dumps({"dim": self.dim, "ordered_ids": ordered_ids}))
+        meta_tmp.write_text(
+            json.dumps({"dim": self.dim, "ordered_ids": ordered_ids}), encoding="utf-8"
+        )
         os.replace(idx_tmp, self._index_path)
         os.replace(meta_tmp, self._meta_path)
 
