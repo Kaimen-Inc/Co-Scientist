@@ -150,7 +150,8 @@ co-scientist list
 
 `init` creates `data/` (artifacts and vectors) and applies migrations to `data/co_scientist.db`.
 The output prints which backend it found and whether it is usable: a resolvable API key for an API provider, or the CLI's version and login state for a subscription backend.
-Application logs are JSONL on stdout only; there is no per-session log file.
+Application logs are JSONL on stderr, so stdout carries only what a command prints; there is no per-session log file.
+To keep them, redirect it: `co-scientist run "..." 2> run.jsonl`.
 
 ```bash
 co-scientist doctor    # backend readiness + MCP handshake, no model call

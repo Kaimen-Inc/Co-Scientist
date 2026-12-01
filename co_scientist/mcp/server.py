@@ -58,6 +58,7 @@ from ..agents.schemas import (
 )
 from ..config import load_config
 from ..ids import tool_run_id
+from ..logging import setup_logging
 from ..tools.base import ToolCtx
 from ..tools.registry import ToolRegistry
 from ..tools.urls import extract_urls
@@ -427,6 +428,10 @@ async def _amain() -> None:
 
 
 def main() -> None:
+    # Stdout is the JSON-RPC channel to the CLI that launched this process. Until logging
+    # is set up the tools' loggers print there, and a warning from `web_fetch` lands in
+    # the middle of the stream. Logs go to stderr.
+    setup_logging()
     try:
         asyncio.run(_amain())
     except KeyboardInterrupt:                        # pragma: no cover
