@@ -83,6 +83,15 @@ async def list_for_session(
     return [_row_to_hyp(r) for r in rows]
 
 
+async def count_for_session(conn: aiosqlite.Connection, session_id: str) -> int:
+    """How many hypotheses the session holds, whatever their state."""
+    async with conn.execute(
+        "SELECT COUNT(*) AS n FROM hypotheses WHERE session_id=?", (session_id,)
+    ) as cur:
+        row = await cur.fetchone()
+    return int(row["n"]) if row else 0
+
+
 async def top_by_elo(
     conn: aiosqlite.Connection, session_id: str, k: int = 10
 ) -> list[Hypothesis]:

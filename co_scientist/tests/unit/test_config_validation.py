@@ -51,6 +51,25 @@ def test_a_misspelled_setting_names_the_file_the_key_and_the_likely_fix(tmp_path
     assert "did you mean `budget_usd`?" in message
 
 
+def test_a_stability_guard_above_max_ideas_is_refused(tmp_path: Path) -> None:
+    """A session holds at most `max_ideas`, so a guard above it never passes and the ranking
+    is re-judged until the wall clock ends the run."""
+    overlay = _overlay(tmp_path, "[run]\nmax_ideas = 10\n\n[termination]\nmin_ideas_before_stable = 12\n")
+
+    with pytest.raises(ConfigError) as caught:
+        load_config(overlay)
+
+    message = str(caught.value)
+    assert "min_ideas_before_stable (12) is above run.max_ideas (10)" in message
+    assert "Value error" not in message
+
+
+def test_a_stability_guard_up_to_max_ideas_is_fine(tmp_path: Path) -> None:
+    overlay = _overlay(tmp_path, "[run]\nmax_ideas = 10\n\n[termination]\nmin_ideas_before_stable = 10\n")
+
+    assert load_config(overlay).termination.min_ideas_before_stable == 10
+
+
 def test_a_misspelled_section_is_caught_too(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match=r"runn: unknown setting"):
         load_config(_overlay(tmp_path, "[runn]\nbudget_usd = 5\n"))

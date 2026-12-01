@@ -137,13 +137,15 @@ class Supervisor:
                 session_id = session.id
                 lock = self._lock(session.id)
                 bind(session_id=session.id)
+                # What the run starts: `_enqueue_initial_tasks` cuts the rest at `max_ideas`.
+                started = min(n_initial, self.cfg.run.max_ideas)
                 log.info(
                     "session_started",
                     goal=goal[:120], session_id=session.id,
-                    budget_usd=session.budget_usd, n_initial=n_initial,
+                    budget_usd=session.budget_usd, n_initial=started,
                 )
                 await self._emit(conn, session.id, "session_started", {
-                    "goal": goal[:200], "n_initial": n_initial,
+                    "goal": goal[:200], "n_initial": started,
                     "budget_usd": session.budget_usd,
                 })
                 budget = TokenBudget(
@@ -264,6 +266,10 @@ class Supervisor:
     async def _enqueue_initial_tasks(
         self, conn: aiosqlite.Connection, session_id: str, n: int
     ) -> None:
+        # Each task creates one hypothesis, and a session holds at most `max_ideas`.
+        if n > self.cfg.run.max_ideas:
+            log.warning("initial_tasks_capped", requested=n, max_ideas=self.cfg.run.max_ideas)
+            n = self.cfg.run.max_ideas
         # Idempotency keys make this safe to repeat.
         for i in range(n):
             await task_repo.enqueue(conn, Task(
@@ -680,8 +686,11 @@ class Supervisor:
 
         # If the leaderboard has matured, evolve. The maturity gate and top_k are
         # config-driven so deep runs can lower the gate to grow the pool faster.
+        # Past `max_ideas` no new hypothesis is created: the pool is ranked as it stands.
         mature = sum(1 for h in in_tournament if h.matches_played >= 3)
-        if mature >= self.cfg.evolution.min_mature and await self._enqueue_refinement(conn, Task(
+        has_room = await hyp_repo.count_for_session(conn, session.id) < self.cfg.run.max_ideas
+        evolve = has_room and mature >= self.cfg.evolution.min_mature
+        if evolve and await self._enqueue_refinement(conn, Task(
             id=ids.task_id(), session_id=session.id,
             created_at=datetime.now(UTC),
             agent="evolution", action="EvolveTopHypotheses",

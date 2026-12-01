@@ -22,6 +22,7 @@ from pydantic import (
     StringConstraints,
     ValidationError,
     field_validator,
+    model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -86,7 +87,8 @@ WALL_CLOCK_CEILING_SECONDS = 365 * 24 * 3600
 
 class RunCfg(_Section):
     concurrency: PositiveInt = 4
-    # The next two size the cost estimate (llm/estimator.py). No run stops at either.
+    # `max_ideas` caps the hypotheses a session holds. `max_matches_per_idea` only sizes
+    # the cost estimate (llm/estimator.py): no run stops at it.
     max_ideas: PositiveInt = 60
     max_matches_per_idea: PositiveInt = 12
     wall_clock_seconds: int = Field(default=7200, gt=0, le=WALL_CLOCK_CEILING_SECONDS)
@@ -483,6 +485,18 @@ class Config(_Section):
     web_ui: WebUICfg = Field(default_factory=WebUICfg)
     secrets: Secrets = Field(default_factory=Secrets)
 
+    @model_validator(mode="after")
+    def _the_ranking_can_become_stable(self) -> Config:
+        """A session holds at most `run.max_ideas`, so a guard above it would never pass."""
+        guard = self.termination.min_ideas_before_stable
+        if guard > self.run.max_ideas:
+            raise ValueError(
+                f"termination.min_ideas_before_stable ({guard}) is above run.max_ideas "
+                f"({self.run.max_ideas}): a session never holds that many ideas, so its "
+                "ranking could never be called stable"
+            )
+        return self
+
     @property
     def data_dir(self) -> Path:
         p = Path(self.storage.data_dir).expanduser()
@@ -574,6 +588,9 @@ def _problems(error: ValidationError, source: str) -> list[str]:
         loc = err["loc"]
         dotted = ".".join(map(str, loc))
         message = err["msg"]
+        if not loc:  # a rule across sections: its message names the settings
+            lines.append(f"{source}: {message.removeprefix('Value error, ')}")
+            continue
         if err["type"] == "extra_forbidden":
             message = (
                 "no longer exists (nothing ever read it): delete it"
