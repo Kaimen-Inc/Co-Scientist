@@ -300,9 +300,31 @@ def test_a_path_the_server_config_cannot_carry_is_refused_not_garbled(
     else:
         capture = Path(folder) / "cosci-capture"
 
-    with pytest.raises(CliBackendError, match=rf"{what} is .* not valid UTF-8"):
+    with pytest.raises(CliBackendError, match=rf"{what} is .* not valid UTF-8") as refused:
         provider.mcp_config(
             capture_dir=capture, record_tools=["record_hypothesis"], agent="generation", ctx=_ctx()
+        )
+    # The message is printed and logged as it stands: it names the path with its escapes, not with
+    # the lone surrogate, which no UTF-8 stream can write.
+    assert str(refused.value).encode("utf-8")
+
+
+@pytest.mark.parametrize("executable", [None, ""])
+def test_a_python_that_cannot_name_its_executable_stops_the_call(
+    provider: ClaudeCliProvider,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    executable: str | None,
+) -> None:
+    """`sys.executable` is None or empty when Python cannot find its own binary (an embedded one).
+    An empty `command` is one codex reads back without complaint and never starts, and None came
+    out of the guard as an AttributeError instead of the error every other path it cannot carry
+    gets."""
+    monkeypatch.setattr(sys, "executable", executable)
+
+    with pytest.raises(CliBackendError, match=r"sys\.executable is empty"):
+        provider.mcp_config(
+            capture_dir=tmp_path, record_tools=["record_hypothesis"], agent="generation", ctx=_ctx()
         )
 
 
@@ -646,6 +668,29 @@ async def test_failed_call_releases_its_budget_reservation(
 
     assert response.capture is not None
     assert response.capture.records == [("record_hypothesis", {"title": "T"})]
+
+
+async def test_a_call_that_cannot_make_its_capture_directory_releases_its_reservation(
+    provider: ClaudeCliProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reservation was made before the directory, and only the `try` after it gave it back: a
+    full disk or an unwritable TMPDIR kept the tokens and dollars reserved for good, and the
+    agent's next call found its share smaller."""
+    import errno
+    import tempfile
+
+    def refuse(*args: object, **kwargs: object) -> str:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(tempfile, "mkdtemp", refuse)
+
+    with pytest.raises(OSError, match="No space left"):
+        await provider.call(_spec(), _ctx())
+
+    snap = provider._budget.snapshot()
+    assert snap["_global"]["reserved_tokens"] == 0
+    assert snap["_global"]["reserved_usd"] == 0
+    assert snap["generation"]["reserved_tokens"] == 0
 
 
 async def test_unparseable_output_is_reported_not_swallowed(

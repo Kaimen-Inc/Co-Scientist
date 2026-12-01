@@ -181,8 +181,10 @@ def test_a_python_path_that_is_not_utf8_stops_the_call_before_codex_is_started(
     capture = tmp_path / "capture"
     capture.mkdir()
 
-    with pytest.raises(CliBackendError, match=r"command is .* not valid UTF-8"):
+    with pytest.raises(CliBackendError, match=r"command is .* not valid UTF-8") as refused:
         _mcp_settings(codex_cfg, capture)
+    # It is printed and logged as it stands, so it must not carry the lone surrogate itself.
+    assert str(refused.value).encode("utf-8")
 
 
 async def test_cached_input_is_priced_once_not_twice(codex_cfg: Config) -> None:

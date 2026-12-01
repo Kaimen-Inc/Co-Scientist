@@ -176,8 +176,11 @@ class AgentCliProvider(ABC):
 
         started = datetime.now(UTC)
         t0 = time.monotonic()
-        capture_root = Path(tempfile.mkdtemp(prefix="cosci-capture-"))
+        capture_root: Path | None = None
         try:
+            # Made inside the `try`, like everything else after the reservation: a full disk or an
+            # unwritable TMPDIR must give the reservation back too.
+            capture_root = Path(tempfile.mkdtemp(prefix="cosci-capture-"))
             outcome, invocation, capture = await self._run_with_retry(
                 spec, ctx, capture_root
             )
@@ -198,7 +201,8 @@ class AgentCliProvider(ABC):
             await self._budget.release(ctx.agent, est_tokens=est_in + est_out, est_usd=est_cost)
             raise
         finally:
-            shutil.rmtree(capture_root, ignore_errors=True)
+            if capture_root is not None:
+                shutil.rmtree(capture_root, ignore_errors=True)
 
         finished = datetime.now(UTC)
 
@@ -441,6 +445,11 @@ class AgentCliProvider(ABC):
         launch_dir = _launch_dir()
         if launch_dir:
             env["COSCI_LAUNCH_DIR"] = launch_dir
+        if not sys.executable:       # Python could not find its own binary (an embedded one): None or ""
+            raise CliBackendError(
+                "sys.executable is empty, so the MCP server the "
+                f"{self.backend_name} backend starts for each call has no command to run."
+            )
         # Neither JSON nor TOML can carry a lone surrogate, which is what a folder name that is
         # not UTF-8 becomes on Linux. Codex reads a `command` written that way back as the
         # escape's own text and Claude Code makes it U+FFFD: either way the server's path does not

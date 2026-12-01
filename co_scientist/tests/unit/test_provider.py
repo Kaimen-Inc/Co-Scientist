@@ -34,6 +34,7 @@ from co_scientist.llm.provider import (
     API_PROVIDERS,
     KNOWN_PROVIDERS,
     OPENAI_COMPAT_PRESETS,
+    _probe,
     check_backend,
     get_provider,
 )
@@ -1063,6 +1064,18 @@ def test_codex_cli_says_why_a_metered_login_is_refused(tmp_path: Path) -> None:
     assert not status.authenticated
     assert "ChatGPT" in status.detail
     assert "codex login" in status.detail
+
+
+def test_a_status_command_that_prints_bytes_that_are_not_utf8_is_still_read(tmp_path: Path) -> None:
+    """A CLI can print a path or a name in the machine's own encoding. Decoded strictly that
+    raised, `_probe` took it for a CLI that cannot run, and `doctor` said so."""
+    import subprocess
+
+    status = tmp_path / "status"
+    status.write_text("#!/bin/sh\nprintf 'codex 0.167.0 caf\\351 ok\\n'\n", encoding="utf-8")
+    status.chmod(0o755)
+
+    assert _probe(subprocess, [str(status)]) == (0, "codex 0.167.0 caf" + chr(0xFFFD) + " ok")
 
 
 def test_codex_login_is_read_under_the_environment_a_call_would_get(
