@@ -220,16 +220,55 @@ def test_the_scan_flags_a_text_open_with_no_encoding_and_nothing_else(
     assert bool(_default_encoding_lines(source)) is flagged
 
 
+def _sources(root: Path) -> list[Path]:
+    """The package's own files and the maintainer scripts under `root`, not its tests."""
+    return [
+        *(
+            p
+            for p in sorted((root / "co_scientist").rglob("*.py"))
+            if "tests" not in p.relative_to(root).parts
+        ),
+        *sorted((root / "scripts").glob("*.py")),
+    ]
+
+
+def test_the_scan_reaches_the_package_whatever_the_checkout_is_called(tmp_path: Path) -> None:
+    """The filter that leaves the tests out read the whole path, so a clone under a directory
+    named `tests` (or a CI workspace of that name) dropped every package file, scanned only
+    `scripts/`, and passed."""
+    root = tmp_path / "tests" / "work"
+    for rel in (
+        "co_scientist/cli.py",
+        "co_scientist/pkg/mod.py",
+        "co_scientist/tests/unit/test_x.py",
+        "scripts/tool.py",
+    ):
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
+
+    assert [str(p.relative_to(root)) for p in _sources(root)] == [
+        "co_scientist/cli.py",
+        "co_scientist/pkg/mod.py",
+        "scripts/tool.py",
+    ]
+
+
 def test_no_text_file_or_pipe_in_the_package_or_its_scripts_uses_the_default_encoding() -> None:
     """That default is ASCII under `LC_ALL=C PYTHONUTF8=0` and cp1252 on Windows, and an em dash
     or a Greek letter is not in either. Three reads of the package's own files and a maintainer's
-    script had missed it; this keeps the next from coming back. Name `encoding="utf-8"`."""
+    script had missed it; this keeps the next from coming back. Name `encoding="utf-8"`.
+
+    It reads `open`, `Path.open`, `read_text`, `write_text` and a `subprocess` call in text mode.
+    It does not see `io.open`, `os.fdopen`, `tempfile.NamedTemporaryFile("w")`,
+    `io.TextIOWrapper`, a `subprocess` call that is in text mode through `errors=` alone or a
+    `text=` held in a variable, or a `Path.open` mode held in a variable (a builtin `open` with
+    one is flagged, whatever the mode proves to be). The package leaves the default encoding in
+    none of them today, and `python -X warn_default_encoding -m pytest` names any that appears,
+    at run time."""
     root = Path(co_scientist.__file__).resolve().parent.parent
-    sources = [
-        *(p for p in sorted((root / "co_scientist").rglob("*.py")) if "tests" not in p.parts),
-        *sorted((root / "scripts").glob("*.py")),
-    ]
-    assert sources, "found no source to scan"
+    sources = _sources(root)
+    assert root / "co_scientist" / "cli.py" in sources, "the scan did not reach the package"
 
     found = [
         f"{path.relative_to(root)}:{line}"

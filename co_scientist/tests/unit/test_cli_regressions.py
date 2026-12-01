@@ -343,6 +343,25 @@ def test_doctor_shows_cli_probe_output_verbatim(
         assert text in result.output
 
 
+def test_doctor_reads_a_server_whose_output_is_not_utf8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A traceback can quote a path or a message in the machine's own encoding. Decoded strictly
+    that raised out of `doctor` instead of reporting the server."""
+    server = tmp_path / "python"
+    server.write_text(
+        "#!/bin/sh\n"
+        "cat > /dev/null\n"
+        'printf \'{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"record_hypothesis"}]}}\\n\'\n'
+        "printf 'caf\\351 \\377\\n' >&2\n",
+        encoding="utf-8",
+    )
+    server.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(server))
+
+    assert cli_mod._check_mcp() == (True, "record_hypothesis")
+
+
 def test_doctor_shows_the_end_of_the_output_of_a_server_that_would_not_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
