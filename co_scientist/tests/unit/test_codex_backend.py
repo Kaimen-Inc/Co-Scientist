@@ -9,6 +9,8 @@ why a wrong translation shows up as a Codex session stopping early.
 from __future__ import annotations
 
 import json
+import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +18,7 @@ import pytest
 
 from co_scientist.config import Config
 from co_scientist.llm.budgets import TokenBudget
-from co_scientist.llm.cli_backend.codex import CodexCliProvider
+from co_scientist.llm.cli_backend.codex import CodexCliProvider, _toml_string, _toml_value
 from co_scientist.llm.routing import PRICE_TABLE, ModelRoute
 from co_scientist.llm.types import AgentCallSpec, CachedBlock, CallContext
 
@@ -55,6 +57,98 @@ def codex_cfg(tmp_path: Path) -> Config:
 def _provider(cfg: Config, budget: TokenBudget | None = None) -> CodexCliProvider:
     budget = budget or TokenBudget(cfg=cfg, budget_tokens=10**9, budget_usd=1e9)
     return CodexCliProvider(cfg, db=None, budget=budget)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/Users/me/project",
+        "/Users/me/\U0001F9EA lab",          # outside the BMP: JSON writes it as a surrogate pair
+        "/Users/me/\u7814\u7a76",
+        'a "quoted" \\ name',
+        "line\nbreak\ttab",
+        "del\x7fchar",
+    ],
+)
+def test_a_toml_value_reads_back_as_what_was_written(text: str) -> None:
+    """Codex reads a `-c` value that is not TOML as a plain string and then refuses to start
+    (`invalid type: string, expected a map`), so every character has to survive the encoding."""
+    value = {text: [text, {"k": text}]}
+
+    assert tomllib.loads(f"x = {_toml_value(value)}")["x"] == value
+    assert tomllib.loads(f"x = {_toml_value(Path(text))}")["x"] == str(Path(text))   # any other type
+
+
+def test_a_toml_string_is_ascii_and_reads_back_for_any_character() -> None:
+    """Codex refuses an argument that is not UTF-8, and the locale decides the bytes of a
+    non-ASCII one (a folder called `Données` in a Latin-1 locale is 0xE9), so the argument
+    has to be ASCII whatever the characters are."""
+    scalars = [
+        *range(0x400),               # ASCII, the controls, DEL, Latin-1, Greek and Cyrillic
+        0x7FF, 0x800, 0x2028, 0x2029, 0xD7FF, 0xE000, 0xFEFF, 0xFFFD, 0xFFFE, 0xFFFF,
+        0x10000, 0x1F9EA, 0x10FFFF,  # and the edges of the BMP, then outside it
+    ]
+    text = "".join(map(chr, scalars))
+
+    encoded = _toml_string(text)
+
+    assert encoded.isascii()
+    assert tomllib.loads(f"x = {encoded}")["x"] == text
+
+
+def _mcp_settings(cfg: Config, capture: Path) -> dict[str, Any]:
+    """The `-c mcp_servers.*` flags of one codex call, read back the way codex reads them."""
+    record = {"name": "record_hypothesis", "description": "r", "input_schema": {"type": "object"}}
+    spec = AgentCallSpec(
+        route=ModelRoute(agent="generation", mode="literature", model=MODEL),
+        user_blocks=[CachedBlock("go")], tools=[record],
+    )
+    ctx = CallContext(session_id="ses_x", task_id=None, agent="generation", action="Create")
+
+    inv = _provider(cfg).build_invocation(spec, ctx, capture)
+
+    mcp: dict[str, Any] = {}
+    for flag, value in zip(inv.argv, inv.argv[1:], strict=False):
+        if flag == "-c" and value.startswith("mcp_servers."):
+            key, _, literal = value.partition("=")
+            mcp[key] = tomllib.loads(f"v = {literal}")["v"]
+    return mcp
+
+
+def test_the_codex_mcp_server_is_told_where_the_run_started(
+    codex_cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex honors a `cwd` and Claude Code does not, so both servers are told through the
+    environment: the same `.env` and `co-scientist.toml` as the rest of the run. The directory
+    is in a TOML table codex parses, and a folder with an emoji in its name made it invalid."""
+    lab = tmp_path / 'lab \U0001F9EA "q"'
+    try:
+        lab.mkdir()
+    except (UnicodeEncodeError, OSError):
+        pytest.skip("this filesystem cannot hold an emoji and a double quote in a name")
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    monkeypatch.chdir(lab)
+
+    mcp = _mcp_settings(codex_cfg, capture)
+
+    assert mcp["mcp_servers.cosci.env"]["COSCI_LAUNCH_DIR"] == str(Path.cwd())
+    assert "mcp_servers.cosci.cwd" not in mcp
+
+
+def test_the_codex_mcp_server_is_started_as_a_module_run_that_ignores_the_project(
+    codex_cfg: Config, tmp_path: Path
+) -> None:
+    """Codex starts the server in the person's project, and `python -m` puts that directory first
+    on the import path: a `json.py` there replaced the standard library's and the server died
+    with no tools. `-P` keeps the directory off the path, so it has to reach codex's command."""
+    capture = tmp_path / "capture"
+    capture.mkdir()
+
+    mcp = _mcp_settings(codex_cfg, capture)
+
+    assert mcp["mcp_servers.cosci.command"] == sys.executable
+    assert mcp["mcp_servers.cosci.args"] == ["-P", "-m", "co_scientist.mcp.server"]
 
 
 async def test_cached_input_is_priced_once_not_twice(codex_cfg: Config) -> None:

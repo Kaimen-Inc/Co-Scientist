@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -340,6 +341,40 @@ def test_doctor_shows_cli_probe_output_verbatim(
     assert_exit(result, 1)
     for text in ("/opt/[x]/claude", "1.0 [beta]", stderr):
         assert text in result.output
+
+
+def test_doctor_shows_the_end_of_the_output_of_a_server_that_would_not_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A traceback says what went wrong on its last lines, and `doctor` has room for 200 characters."""
+    broken = tmp_path / "python"
+    broken.write_text("#!/bin/sh\nprintf '%0400d\\nImportError: THE REASON\\n' 0 >&2\nexit 1\n")
+    broken.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(broken))
+
+    ok, detail = cli_mod._check_mcp()
+
+    assert not ok
+    assert "THE REASON" in detail
+
+
+def test_doctor_starts_the_server_from_a_directory_that_shadows_the_standard_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`doctor` starts the server in the directory it was run from, which is where codex starts
+    one for a call. A `json.py` there used to stop it."""
+    import co_scientist
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "json.py").write_text("raise SystemExit('the project json.py was imported')\n")
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PYTHONPATH", str(Path(co_scientist.__file__).resolve().parent.parent))
+
+    ok, detail = cli_mod._check_mcp()
+
+    assert ok, detail
 
 
 @pytest.mark.parametrize("model", ["anthropic/opus[/x]", "anthropic/opus[gene]"])

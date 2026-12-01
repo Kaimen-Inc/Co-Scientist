@@ -2,7 +2,10 @@
 
 Launched by a CLI backend for the duration of one LLM call:
 
-    python -m co_scientist.mcp.server
+    python -P -m co_scientist.mcp.server
+
+(`-P`: the directory the CLI starts it in is the person's project, and a `json.py` there
+must not replace the standard library's.)
 
 Everything is configured through the environment so the command line stays
 identical across calls (and so nothing sensitive lands in a process listing):
@@ -13,6 +16,7 @@ identical across calls (and so nothing sensitive lands in a process listing):
     COSCI_SESSION_ID    session id, threaded into ToolCtx
     COSCI_TASK_ID       task id, threaded into ToolCtx
     COSCI_TOOL_TIMEOUT  per-tool timeout in seconds (default 30)
+    COSCI_LAUNCH_DIR    optional — where co-scientist was started; the server runs there
 
 Two families of tools are served:
 
@@ -412,7 +416,28 @@ def _write_json(path: Path, payload: Any) -> None:
         raise
 
 
+def _enter_launch_dir() -> None:
+    """Run where the person's `co-scientist` was started.
+
+    The CLI that launched this process may start it anywhere: Claude Code ignores the `cwd` of
+    an MCP server, and the call itself runs in an empty directory. The tools read a `.env` and
+    a `co-scientist.toml` by relative path, as the rest of the run does, and `web_search` is
+    registered only when a key is found.
+    """
+    launch_dir = os.environ.get("COSCI_LAUNCH_DIR")
+    if not launch_dir:
+        return
+    try:
+        os.chdir(launch_dir)
+    except OSError as e:
+        # Carry on where the CLI started us: the tools still run, without the `.env` that was
+        # meant to be read. Stderr is all the server has to say so with (stdout is the protocol),
+        # and a CLI shows it only in its debug output.
+        log(f"[mcp] could not enter COSCI_LAUNCH_DIR {launch_dir!r}: {e}")
+
+
 async def _amain() -> None:
+    _enter_launch_dir()
     server = CoScientistMcpServer()
     log(
         f"[mcp] serving records={sorted(server.record_tools)} "

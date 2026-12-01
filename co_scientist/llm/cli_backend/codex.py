@@ -140,8 +140,6 @@ def _mcp_overrides(label: str, server: dict[str, Any]) -> list[str]:
         "-c", _toml_kv(f"{prefix}.command", server["command"]),
         "-c", f'{prefix}.args={_toml_value(server["args"])}',
     ]
-    if server.get("cwd"):
-        argv += ["-c", _toml_kv(f"{prefix}.cwd", server["cwd"])]
     if server.get("env"):
         argv += ["-c", f'{prefix}.env={_toml_value(server["env"])}']
     return argv
@@ -149,6 +147,31 @@ def _mcp_overrides(label: str, server: dict[str, Any]) -> list[str]:
 
 def _toml_kv(key: str, value: Any) -> str:
     return f"{key}={_toml_value(value)}"
+
+
+def _toml_string(value: str) -> str:
+    """A TOML basic string, written in ASCII.
+
+    The argument reaches codex in whatever encoding the locale gives it, and codex refuses bytes
+    that are not UTF-8 (exit 2). A folder called `Données` in a Latin-1 locale would send 0xE9,
+    so every character but printable ASCII is escaped. JSON's escapes are not used because
+    `json.dumps` writes a character outside the BMP (an emoji in a folder name) as a surrogate
+    pair, which TOML rejects and codex then refuses to start over, and leaves DEL as it is,
+    which TOML wants escaped.
+    """
+    out = ['"']
+    for char in value:
+        code = ord(char)
+        if char in '"\\':
+            out.append("\\" + char)
+        elif 0x20 <= code < 0x7F:
+            out.append(char)
+        elif code <= 0xFFFF:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(f"\\U{code:08x}")
+    out.append('"')
+    return "".join(out)
 
 
 def _toml_value(value: Any) -> str:
@@ -159,7 +182,7 @@ def _toml_value(value: Any) -> str:
     once keys are quoted).
     """
     if isinstance(value, str):
-        return json.dumps(value)
+        return _toml_string(value)
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
@@ -168,9 +191,9 @@ def _toml_value(value: Any) -> str:
         return "[" + ", ".join(_toml_value(v) for v in value) + "]"
     if isinstance(value, dict):
         return "{" + ", ".join(
-            f"{json.dumps(str(k))} = {_toml_value(v)}" for k, v in value.items()
+            f"{_toml_string(str(k))} = {_toml_value(v)}" for k, v in value.items()
         ) + "}"
-    return json.dumps(str(value))
+    return _toml_string(str(value))
 
 
 def _forced_record_tool(spec: AgentCallSpec, record_tools: list[str]) -> str | None:

@@ -334,7 +334,7 @@ subscription you already pay for. No API key is involved:
 
 | `[llm] provider` | Drives | Auth | `[models]` values |
 | --- | --- | --- | --- |
-| `claude_cli` | `claude -p` (Claude Code) | OAuth login — run `claude` once | full ids (`claude-opus-4-7`) or aliases (`opus`, `sonnet`, `haiku`) |
+| `claude_cli` | `claude -p` (Claude Code 2.1.323 or newer) | OAuth login — run `claude` once | full ids (`claude-opus-4-7`) or aliases (`opus`, `sonnet`, `haiku`) |
 | `codex_cli` | `codex exec` (Codex) | `codex login` (ChatGPT account) | Codex model ids your account is entitled to |
 
 ```toml
@@ -371,6 +371,13 @@ That covers API keys, custom endpoints, and the Bedrock, Vertex, Foundry, Mantle
 `CLAUDE_CODE_OAUTH_TOKEN`, the subscription token, is kept.
 A test asserts this.
 
+Every `claude` call also runs with `--setting-sources project`, `--strict-mcp-config` and `--no-session-persistence`, in its own empty working directory.
+Your own Claude Code hooks, MCP servers (the claude.ai connectors included), skills and `CLAUDE.md` stay out of the research prompts, so a benchmark runs the same call on every machine and your personal instructions are not sent to the model.
+Nothing is added to your `claude --resume` list.
+On one machine with 33 connector servers and three hooks, a one-word call with no tools read 66,109 input tokens without these flags and 647 with them, and a call with the four tool schemas of a generation task read 5,917 without and 2,617 with.
+`--safe-mode` is not used: it also disables the `--mcp-config` server the record tools live in.
+These flags are checked against Claude Code 2.1.323 and newer, and `doctor` and `run` refuse an older release.
+
 ### How structured output survives without an API
 
 The agents depend on forced tool use (`record_hypothesis`, `record_review`, …),
@@ -385,6 +392,13 @@ call and wires in via `--mcp-config`:
   registry, with every result's URLs appended to a provenance log. That is what
   keeps the citation verifier's "you may only cite what you actually saw" rule
   enforceable.
+
+The server runs in the directory you ran `co-scientist` from, whichever directory the CLI runs the call in (a claude call runs in an empty one).
+It reads the `.env` and `co-scientist.toml` there, but not a `--config` file.
+If that directory has been deleted, or its name is not valid UTF-8, the server starts where the CLI put it instead and finds neither.
+`web_search` is offered only when a search key is found.
+Claude Code passes your shell environment to the server and codex does not, so with the codex backend keep search keys in `.env`.
+The server is started as `python -P -m co_scientist.mcp.server`, so the package has to be installed (`pip install -e .` in a checkout): it is not found in the directory you run from.
 
 `--tools ""` disables the CLI's built-in tools so every tool call flows through
 that server and lands in your transcripts.

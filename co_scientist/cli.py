@@ -286,7 +286,7 @@ def _check_mcp() -> tuple[bool, str]:
         })
         try:
             proc = subprocess.run(
-                [sys.executable, "-m", "co_scientist.mcp.server"],
+                [sys.executable, "-P", "-m", "co_scientist.mcp.server"],
                 input=payload, capture_output=True, text=True,
                 timeout=60, env=env, check=False,
             )
@@ -303,7 +303,8 @@ def _check_mcp() -> tuple[bool, str]:
         if isinstance(listed, list):
             tools = [t.get("name", "?") for t in listed]
     if not tools:
-        return False, (proc.stderr or "no tools/list response").strip()[:200]
+        # The end: a traceback says what went wrong on its last lines, after a long path.
+        return False, (proc.stderr or "no tools/list response").strip()[-200:]
     return True, ", ".join(tools)
 
 
