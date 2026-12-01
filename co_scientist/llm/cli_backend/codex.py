@@ -150,13 +150,28 @@ def _toml_kv(key: str, value: Any) -> str:
 
 
 def _toml_string(value: str) -> str:
-    """A TOML basic string.
+    """A TOML basic string, written in ASCII.
 
-    JSON's escapes are TOML's, with two exceptions. `ensure_ascii` writes a character outside
-    the BMP (an emoji in a folder name) as a surrogate pair, which TOML rejects and codex then
-    refuses to start over. And TOML wants DEL escaped, which JSON leaves as it is.
+    The argument reaches codex in whatever encoding the locale gives it, and codex refuses bytes
+    that are not UTF-8 (exit 2). A folder called `Données` in a Latin-1 locale would send 0xE9,
+    so every character but printable ASCII is escaped. JSON's escapes are not used because
+    `json.dumps` writes a character outside the BMP (an emoji in a folder name) as a surrogate
+    pair, which TOML rejects and codex then refuses to start over, and leaves DEL as it is,
+    which TOML wants escaped.
     """
-    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+    out = ['"']
+    for char in value:
+        code = ord(char)
+        if char in '"\\':
+            out.append("\\" + char)
+        elif 0x20 <= code < 0x7F:
+            out.append(char)
+        elif code <= 0xFFFF:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(f"\\U{code:08x}")
+    out.append('"')
+    return "".join(out)
 
 
 def _toml_value(value: Any) -> str:

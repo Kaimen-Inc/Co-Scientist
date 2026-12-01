@@ -268,8 +268,8 @@ def test_a_launch_directory_the_server_cannot_be_told_is_left_out(
     provider: ClaudeCliProvider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
 ) -> None:
     """A deleted directory cannot be entered. On Linux a Latin-1 folder name comes back from
-    `os.getcwd()` with a surrogate in it: codex refuses an argument that is not UTF-8 (every
-    call would fail), and Claude Code turns the surrogate into U+FFFD."""
+    `os.getcwd()` with a surrogate in it: TOML has no escape for it (codex would refuse to
+    start, and every call would fail), and Claude Code turns the surrogate into U+FFFD."""
     if how == "deleted":
         gone = tmp_path / "gone"
         gone.mkdir()

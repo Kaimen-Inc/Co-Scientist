@@ -553,8 +553,8 @@ def _launch_dir() -> str:
 
     That is when it no longer exists, or when its name is not valid UTF-8 (a Latin-1 folder on
     Linux, which `os.getcwd()` returns with a surrogate in it). The name has to travel through a
-    CLI's JSON or TOML config: codex refuses an argument that is not UTF-8, and Claude Code turns
-    the surrogate into U+FFFD, so the server could not enter it either.
+    CLI's JSON or TOML config: TOML has no escape for a lone surrogate, so codex refuses to start,
+    and Claude Code turns the surrogate into U+FFFD, so the server could not enter it either.
     """
     try:
         path = os.getcwd()
