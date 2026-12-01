@@ -436,6 +436,13 @@ that server and lands in your transcripts.
   `co-scientist doctor` reports a Codex signed in with an API key, an access token, or Amazon Bedrock credentials as not signed in, and `run`, `resume`, `bench` and `eval` (unless `--offline`) refuse to run on it.
   Those bill per token, which this backend must never do.
   Run `codex login` and sign in with ChatGPT.
+- **`claude_cli` asks the CLI who is signed in.**
+  `co-scientist doctor`, and `run`, `resume`, `bench` and `eval` (unless `--offline`) before they start, use `claude auth status`.
+  It reads the login the way a call does, so one this process cannot read shows as not signed in.
+  Over ssh and in cron or launchd jobs the macOS keychain can be locked: `~/.claude.json` still names the account while every call stops at "Not logged in".
+  It is asked as a call asks, with `--setting-sources project` and from an empty directory, so an `apiKeyHelper` or API key in your own settings does not count: a call does not load them.
+  The detail line names the kind of login (`claude.ai` for a subscription) and says so when it is one that bills per token.
+  Only the CLI answering `loggedIn: false` refuses a run; when it cannot be asked, the login files decide.
 
 ### Embeddings — independent of the backend
 

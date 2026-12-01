@@ -1108,28 +1108,115 @@ def test_codex_login_is_read_under_the_environment_a_call_would_get(
     assert status.authenticated
 
 
-def test_claude_cli_readiness_still_follows_its_login_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """`claude` has no status command; its probe is the login record, unchanged."""
-    fake = tmp_path / "claude"
-    fake.write_text('#!/bin/sh\necho "2.1.332 (Claude Code)"\n', encoding="utf-8")
-    fake.chmod(0o755)
+_SIGNED_IN = '{"loggedIn": true, "authMethod": "%s"}'
+_SIGNED_OUT = '{"loggedIn": false, "authMethod": "none"}'
+
+
+def _claude_cfg(tmp_path: Path, status: str | None, status_exit: int = 0) -> Config:
+    """A config whose `claude` answers like Claude Code 2.1.333, checked on that release: `auth
+    status` prints JSON and exits 0 when signed in, 1 when not. `status=None` is a release that
+    does not know the subcommand and exits 2 on it. It answers the question as a call asks it,
+    `--setting-sources project auth status`, and nothing else."""
+    answer = "exit 2" if status is None else f"printf '%s\\n' '{status}'\n  exit {status_exit}"
+    script = tmp_path / "claude"
+    script.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo "2.1.333 (Claude Code)"; exit 0; fi\n'
+        'if [ "$1 $2 $3 $4" = "--setting-sources project auth status" ]; then\n'
+        f"  {answer}\n"
+        "fi\n"
+        "exit 2\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
     cfg = Config()
     cfg.llm.provider = "claude_cli"
-    cfg.llm.claude_cli.binary = str(fake)
+    cfg.llm.claude_cli.binary = str(script)
+    return cfg
 
-    monkeypatch.setattr("co_scientist.llm.provider._claude_signed_in", lambda: True)
-    signed_in = check_backend(cfg)
+
+@pytest.mark.parametrize("method", ["claude.ai", "oauth_token"])
+def test_claude_cli_is_ready_on_a_subscription_login_the_cli_confirms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    # The login files are not consulted when the CLI answers.
     monkeypatch.setattr("co_scientist.llm.provider._claude_signed_in", lambda: False)
-    signed_out = check_backend(cfg)
 
-    assert signed_in.ok
-    assert signed_in.version == "2.1.332 (Claude Code)"
-    # The record is the same for a Console login, which bills per token, so the
-    # detail must not claim a subscription it did not check.
-    assert "subscription" not in signed_in.detail
-    assert not signed_out.ok
+    status = check_backend(_claude_cfg(tmp_path, _SIGNED_IN % method))
+
+    assert status.ok and status.authenticated
+    assert status.version == "2.1.333 (Claude Code)"
+    assert method in status.detail and "per token" not in status.detail
+
+
+def test_claude_cli_is_not_ready_when_the_cli_itself_finds_no_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Over ssh, in cron or in a launchd job the macOS keychain can be out of reach: `claude` stops
+    at "Not logged in" while `~/.claude.json` still names the account. The file said "signed in",
+    `doctor` passed, and `run` started a session that failed on its first call."""
+    monkeypatch.setattr("co_scientist.llm.provider._claude_signed_in", lambda: True)
+
+    status = check_backend(_claude_cfg(tmp_path, _SIGNED_OUT, status_exit=1))
+
+    assert not status.authenticated and not status.ok
+    assert "auth status" in status.detail
+    assert "keychain" in status.detail
+
+
+@pytest.mark.parametrize("method", ["api_key", "api_key_helper", "third_party"])
+def test_claude_cli_says_when_the_login_bills_per_token(tmp_path: Path, method: str) -> None:
+    status = check_backend(_claude_cfg(tmp_path, _SIGNED_IN % method))
+
+    assert method in status.detail
+    assert "per token" in status.detail
+
+
+@pytest.mark.parametrize("record", [True, False])
+def test_claude_cli_follows_its_login_files_when_status_gives_no_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record: bool
+) -> None:
+    """A release that does not know `auth status` exits 2 on it. The files are all there is then."""
+    monkeypatch.setattr("co_scientist.llm.provider._claude_signed_in", lambda: record)
+
+    status = check_backend(_claude_cfg(tmp_path, None))
+
+    assert status.ok is record
+    # The kind of account is not known on this path, so the detail must not claim one.
+    assert "subscription" not in status.detail
+
+
+def test_a_status_that_is_not_json_still_counts_by_its_exit_code(tmp_path: Path) -> None:
+    status = check_backend(_claude_cfg(tmp_path, "Logged in as someone"))
+
+    assert status.ok
+    assert "account type not checked" in status.detail
+
+
+def test_claude_login_is_read_under_the_environment_a_call_would_get(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ANTHROPIC_API_KEY exported `claude auth status` reports `api_key`, but a call never
+    sees the variable (it is stripped before the CLI starts), so the status has to be read without
+    it, or `doctor` describes a credential nothing uses."""
+    script = tmp_path / "claude"
+    script.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo "2.1.333 (Claude Code)"; exit 0; fi\n'
+        'if [ -n "$ANTHROPIC_API_KEY" ]; then echo \'{"authMethod": "api_key"}\'\n'
+        'else echo \'{"authMethod": "claude.ai"}\'; fi\n',
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    cfg = Config()
+    cfg.llm.provider = "claude_cli"
+    cfg.llm.claude_cli.binary = str(script)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sentinel-should-not-reach-the-cli")
+
+    status = check_backend(cfg)
+
+    assert "claude.ai" in status.detail
+    assert "per token" not in status.detail
 
 
 @pytest.mark.parametrize("version,ready", [
@@ -1146,7 +1233,11 @@ def test_claude_cli_needs_a_release_the_isolation_flags_are_checked_against(
     first also made Claude Code delete old conversation history, so `doctor` and the run gate
     refuse an older release up front instead of the first call finding out."""
     fake = tmp_path / "claude"
-    fake.write_text(f'#!/bin/sh\necho "{version}"\n', encoding="utf-8")
+    fake.write_text(
+        f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "{version}"; exit 0; fi\n'
+        'echo \'{"loggedIn": true, "authMethod": "claude.ai"}\'\n',
+        encoding="utf-8",
+    )
     fake.chmod(0o755)
     cfg = Config()
     cfg.llm.provider = "claude_cli"
@@ -1159,3 +1250,152 @@ def test_claude_cli_needs_a_release_the_isolation_flags_are_checked_against(
     assert status.authenticated                    # signed in either way: the release is the problem
     if not ready:
         assert "2.1.323" in status.detail and "update" in status.detail
+
+
+def test_a_claude_too_old_to_use_is_not_asked_who_is_signed_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A release that old may not know `auth status`, and one that does not know a subcommand can
+    take it for a prompt. The only thing run is `--version`; the login files answer instead."""
+    argv_log = tmp_path / "argv.log"
+    fake = tmp_path / "claude"
+    fake.write_text(
+        f'#!/bin/sh\necho "$@" >> "{argv_log}"\necho "1.0.128 (Claude Code)"\n', encoding="utf-8"
+    )
+    fake.chmod(0o755)
+    cfg = Config()
+    cfg.llm.provider = "claude_cli"
+    cfg.llm.claude_cli.binary = str(fake)
+    monkeypatch.setattr("co_scientist.llm.provider._claude_signed_in", lambda: False)
+
+    status = check_backend(cfg)
+
+    assert not status.ok and not status.authenticated
+    assert argv_log.read_text(encoding="utf-8").split() == ["--version"]
+
+
+def _claude_that_counts_an_api_key_helper(tmp_path: Path) -> Config:
+    """A `claude` that finds an `apiKeyHelper` where the real one does: in the settings of the home
+    directory unless it is asked with `--setting-sources project`, and in the `.claude/settings.json`
+    of the directory it runs in. With neither it is signed out."""
+    script = tmp_path / "claude"
+    script.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo "2.1.333 (Claude Code)"; exit 0; fi\n'
+        "helper=no\n"
+        'if [ -f "$HOME/.claude/settings.json" ] && [ "$1" != "--setting-sources" ]; then helper=yes; fi\n'
+        'if [ -f ".claude/settings.json" ]; then helper=yes; fi\n'
+        'if [ "$helper" = yes ]; then echo \'{"loggedIn": true, "authMethod": "api_key_helper"}\'; exit 0; fi\n'
+        'echo \'{"loggedIn": false, "authMethod": "none"}\'; exit 1\n',
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    cfg = Config()
+    cfg.llm.provider = "claude_cli"
+    cfg.llm.claude_cli.binary = str(script)
+    return cfg
+
+
+@pytest.mark.parametrize("where", ["home", "project"])
+def test_claude_login_is_asked_the_way_a_call_asks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """A call loads no `apiKeyHelper` from the settings in your home directory (it is started with
+    `--setting-sources project`) or from the project `co-scientist` was started in (it runs in an
+    empty directory), and plain `claude auth status` counts both. Asked that way, `doctor` passed on
+    a login that no call could use, and `run` started a session that failed on its first call."""
+    home, project = tmp_path / "home", tmp_path / "project"
+    for directory in (home, project):
+        (directory / ".claude").mkdir(parents=True)
+    holder = home if where == "home" else project
+    (holder / ".claude" / "settings.json").write_text('{"apiKeyHelper": "echo x"}', encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(project)
+    monkeypatch.setattr("co_scientist.llm.provider._claude_signed_in", lambda: True)
+
+    status = check_backend(_claude_that_counts_an_api_key_helper(tmp_path))
+
+    assert not status.authenticated and not status.ok
+    assert "auth status" in status.detail
+    assert "apiKeyHelper" in status.detail      # says why a helper the user can see does not count
+
+
+def test_a_claude_named_by_a_relative_path_is_still_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The question is asked from an empty directory, so a binary named relative to the directory
+    `doctor` was started in has to be made absolute first, or the question is never asked."""
+    (tmp_path / "bin").mkdir()
+    script = tmp_path / "bin" / "claude"
+    script.write_text(
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "2.1.333 (Claude Code)"; exit 0; fi\n'
+        'echo \'{"loggedIn": true, "authMethod": "claude.ai"}\'\n',
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("co_scientist.llm.provider._claude_signed_in", lambda: False)
+    cfg = Config()
+    cfg.llm.provider = "claude_cli"
+    cfg.llm.claude_cli.binary = "bin/claude"
+
+    status = check_backend(cfg)
+
+    assert status.authenticated and "claude.ai" in status.detail
+
+
+@pytest.mark.parametrize("record", [True, False])
+def test_an_error_from_the_status_command_is_not_taken_for_a_signed_out_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record: bool
+) -> None:
+    """Exit 1 is what a signed-out CLI gives, and also what it gives for other trouble. Only an
+    answer of `loggedIn: false` refuses a login; anything else defers to the login files, because a
+    wrong refusal stops every run and a wrong pass only moves the failure to the first call."""
+    script = tmp_path / "claude"
+    script.write_text(
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "2.1.333 (Claude Code)"; exit 0; fi\n'
+        "echo 'error: the settings file is not valid JSON' >&2\nexit 1\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    cfg = Config()
+    cfg.llm.provider = "claude_cli"
+    cfg.llm.claude_cli.binary = str(script)
+    monkeypatch.setattr("co_scientist.llm.provider._claude_signed_in", lambda: record)
+
+    status = check_backend(cfg)
+
+    assert status.ok is record
+    assert "auth status" not in status.detail    # the CLI did not say it
+
+
+def test_a_status_probe_reads_no_terminal_and_runs_where_it_is_told() -> None:
+    """A status command that stopped to ask something would hold `doctor` until the timeout."""
+    import types
+
+    from co_scientist.llm.provider import _probe
+
+    seen: dict = {}
+
+    def run(argv, **kwargs):
+        seen.update(kwargs)
+        return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    fake = types.SimpleNamespace(run=run, DEVNULL=-3, SubprocessError=Exception)
+
+    assert _probe(fake, ["x"], cwd="/somewhere") == (0, "ok")
+    assert seen["stdin"] == fake.DEVNULL and seen["cwd"] == "/somewhere"
+
+
+def test_a_claude_that_cannot_be_asked_for_want_of_a_temporary_directory_defers_to_the_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("tempfile.TemporaryDirectory", refuse)
+    monkeypatch.setattr("co_scientist.llm.provider._claude_signed_in", lambda: True)
+
+    status = check_backend(_claude_cfg(tmp_path, _SIGNED_OUT, status_exit=1))
+
+    assert status.ok          # the files say signed in, and the CLI could not be asked
