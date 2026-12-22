@@ -343,6 +343,7 @@ def test_a_misspelled_search_provider_lists_the_ones_that_exist(tmp_path: Path) 
     with pytest.raises(ConfigError) as caught:
         load_config(_overlay(tmp_path, '[web_search]\nprovider = "bravo"\n'))
 
+    assert "'keenable'" in str(caught.value)
     assert "'tavily'" in str(caught.value)
     assert "'brave'" in str(caught.value)
 

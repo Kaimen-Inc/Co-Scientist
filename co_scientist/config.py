@@ -77,7 +77,7 @@ def _lowered(value: Any) -> Any:
 # A provider the code does not know is an error here, not a quiet fallback later:
 # `bravo` would search with Tavily, and `voyge` would switch embeddings off.
 _EmbeddingsProvider = Annotated[Literal["voyage", "openai", "hash"], BeforeValidator(_lowered)]
-_SearchProvider = Annotated[Literal["tavily", "brave"], BeforeValidator(_lowered)]
+_SearchProvider = Annotated[Literal["keenable", "tavily", "brave"], BeforeValidator(_lowered)]
 
 
 # The longest wall clock a run can be given. A year is far beyond any real run, and without
@@ -243,7 +243,7 @@ class LeaseCfg(_Section):
 
 
 class WebSearchCfg(_Section):
-    provider: _SearchProvider = "tavily"
+    provider: _SearchProvider = "keenable"
     max_results: PositiveInt = 8
 
 
@@ -458,6 +458,7 @@ class Secrets(BaseSettings):
     MISTRAL_API_KEY: str = ""
     OLLAMA_API_KEY: str = ""
     VOYAGE_API_KEY: str = ""
+    KEENABLE_API_KEY: str = ""
     TAVILY_API_KEY: str = ""
     BRAVE_API_KEY: str = ""
     NCBI_API_KEY: str = ""

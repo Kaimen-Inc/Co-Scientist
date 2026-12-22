@@ -61,7 +61,8 @@ class ToolRegistry:
         # PubMed / arxiv / Europe PMC.
         import os
         if (
-            self._cfg.secrets.TAVILY_API_KEY or os.environ.get("TAVILY_API_KEY")
+            self._cfg.secrets.KEENABLE_API_KEY or os.environ.get("KEENABLE_API_KEY")
+            or self._cfg.secrets.TAVILY_API_KEY or os.environ.get("TAVILY_API_KEY")
             or self._cfg.secrets.BRAVE_API_KEY or os.environ.get("BRAVE_API_KEY")
         ):
             self._register(WebSearchTool(self._cfg))

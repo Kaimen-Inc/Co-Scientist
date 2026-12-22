@@ -23,7 +23,7 @@ _AGENT_CLIS = ("claude", "codex")
 
 # Secrets that no LLM backend reads: the embedding and data-source keys.
 _NON_LLM_SECRETS = (
-    "VOYAGE_API_KEY", "TAVILY_API_KEY", "BRAVE_API_KEY", "NCBI_API_KEY", "OPENALEX_API_KEY",
+    "VOYAGE_API_KEY", "KEENABLE_API_KEY", "TAVILY_API_KEY", "BRAVE_API_KEY", "NCBI_API_KEY", "OPENALEX_API_KEY",
 )
 
 # The provider keys the `keyless` fixture clears: every other secret, so a provider
