@@ -282,6 +282,7 @@ _ALLOWED_ENV_KEYS = {
     # metered billing through the back door.
     "NCBI_API_KEY",
     "OPENALEX_API_KEY",
+    "KEENABLE_API_KEY",
     "TAVILY_API_KEY",
     "BRAVE_API_KEY",
 }
@@ -297,6 +298,7 @@ def _sanitized_env(cfg: Config, extra_required: list[str]) -> dict[str, str]:
             env[k] = v
     # also export any secrets present on the cfg.secrets object
     for sk in (
+        "KEENABLE_API_KEY",
         "TAVILY_API_KEY",
         "BRAVE_API_KEY",
         "NCBI_API_KEY",

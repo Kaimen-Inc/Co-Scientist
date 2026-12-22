@@ -91,7 +91,7 @@ This is an independent re-implementation in Python on top of pluggable LLM provi
                    or subscription CLI (claude_cli `claude -p`,
                    codex_cli `codex exec`) over OAuth, no key
   • ToolRegistry ─ web_fetch + pubmed_search / arxiv_search / europe_pmc_search;
-                   web_search auto-registered iff TAVILY/BRAVE key set;
+                   web_search auto-registered iff KEENABLE/TAVILY/BRAVE key set;
                    science-skills discovered via SKILL.md frontmatter
   • MCP server   ─ record_* schemas + research tools served to the CLI backends;
                    captures structured output and URL provenance
@@ -396,7 +396,7 @@ call and wires in via `--mcp-config`:
 The server runs in the directory you ran `co-scientist` from, whichever directory the CLI runs the call in (a claude call runs in an empty one).
 It reads the `.env` and `co-scientist.toml` there, but not a `--config` file.
 If that directory has been deleted, or its name is not valid UTF-8, the server is not told about it and stays where the CLI started it: for claude that is the empty directory, so it finds neither file.
-`web_search` is offered only when a search key is found.
+`web_search` is offered only when a search key is found (`KEENABLE_API_KEY`, `TAVILY_API_KEY` or `BRAVE_API_KEY`).
 Claude Code passes your shell environment to the server and codex does not, so with the codex backend keep search keys in `.env`.
 The server is started as `python -P -m co_scientist.mcp.server`, so the package has to be installed (`pip install -e .` in a checkout): it is not found in the directory you run from.
 

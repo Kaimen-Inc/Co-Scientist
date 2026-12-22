@@ -3,7 +3,7 @@
 # Secrets: env vars only (see .env.example). The default provider is OpenRouter,
 # so a run needs OPENROUTER_API_KEY. The subscription CLI backends (claude_cli,
 # codex_cli) need no LLM key. Embeddings use VOYAGE_API_KEY or OPENAI_API_KEY
-# (else a local hash fallback), and TAVILY/BRAVE/NCBI keys are for data sources.
+# (else a local hash fallback), and KEENABLE/TAVILY/BRAVE/NCBI keys are for data sources.
 
 [run]
 concurrency = 4
@@ -179,7 +179,7 @@ default_seconds      = 300
 max_attempts         = 3
 
 [web_search]
-provider = "tavily"                  # tavily | brave
+provider = "keenable"                # keenable | tavily | brave; without its key, any other key set is used
 max_results = 8
 
 [web_fetch]
